@@ -143,8 +143,8 @@ open(sys.argv[2], "wb").write(data[at + 8:at + 8 + 60 * 48000 * 4])
 PY
         fi
     done <<'END'
-loading:Afternoon Chocolate
-loading-christmas:Magical Snowy Evening
+loading:afternoon_chocolate
+loading-christmas:magical_snowy_evening
 END
 }
 
