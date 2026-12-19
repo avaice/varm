@@ -1,0 +1,355 @@
+{
+"ho_op_banner_0": {
+"size": 1024,
+"bump": 0.4
+},
+"ho_op_banner_1": {
+"size": 1024,
+"bump": 0.4
+},
+"ho_op_banner_2": {
+"size": 1024,
+"bump": 0.4
+},
+"ho_op_photo_open": {
+"size": 1024,
+"bump": 0.2
+},
+"ho_op_flyer": {
+"size": 512,
+"bump": 0.2
+},
+"ho_op_notice": {
+"size": 512,
+"bump": 0.2
+},
+"ho_op_board_guide": {
+"size": 1024,
+"bump": 0.2
+},
+"ho_op_board_hours": {
+"size": 512,
+"bump": 0.2
+},
+"ho_op_poster_hands": {
+"size": 512,
+"bump": 0.2
+},
+"ho_op_poster_tb": {
+"size": 512,
+"bump": 0.2
+},
+"ho_op_eyechart": {
+"size": 512,
+"bump": 0.2
+},
+"ho_op_xray_chest": {
+"size": 512,
+"bump": 0.2
+},
+"ho_op_xray_hand": {
+"size": 512,
+"bump": 0.2
+},
+"ho_op_gate_plate": {
+"size": 512,
+"bump": 0.2
+},
+"ho_op_facade_name": {
+"size": 1024,
+"bump": 0.2
+},
+"ho_op_sign_emerg": {
+"size": 512,
+"bump": 0.2
+},
+"ho_op_sign_parking": {
+"size": 512,
+"bump": 0.2
+},
+"ho_op_sign_iso": {
+"size": 512,
+"bump": 0.2
+},
+"ho_op_sign_surgery": {
+"size": 256,
+"bump": 0.2
+},
+"ho_op_ambulance": {
+"size": 1024,
+"bump": 0.2
+},
+"ho_op_n_pedwait": {
+"size": 256,
+"bump": 0.2
+},
+"ho_op_n_med1": {
+"size": 256,
+"bump": 0.2
+},
+"ho_op_n_minor": {
+"size": 256,
+"bump": 0.2
+},
+"ho_op_n_ob": {
+"size": 256,
+"bump": 0.2
+},
+"ho_op_n_derm": {
+"size": 256,
+"bump": 0.2
+},
+"ho_op_n_waiting": {
+"size": 256,
+"bump": 0.2
+},
+"ho_op_n_urine": {
+"size": 256,
+"bump": 0.2
+},
+"ho_op_n_dark": {
+"size": 256,
+"bump": 0.2
+},
+"ho_op_n_or3": {
+"size": 256,
+"bump": 0.2
+},
+"ho_op_n_stairs": {
+"size": 256,
+"bump": 0.2
+},
+"ho_op_drape": {
+"size": 256,
+"meters": 1.0,
+"bump": 0.8
+},
+"ho_op_asphalt": {
+"size": 512,
+"meters": 4.0,
+"bump": 1.5
+},
+"ho_op_line": {
+"size": 256,
+"meters": 1.0,
+"bump": 0.8
+},
+"ho_op_shrub": {
+"size": 256,
+"meters": 1.5,
+"bump": 2.0
+},
+"ho_op_paving": {
+"size": 512,
+"meters": 3.0,
+"bump": 1.0
+},
+"ho_op_n_ped": {
+"size": 256,
+"bump": 0.2
+},
+"ho_op_n_pedtx": {
+"size": 256,
+"bump": 0.2
+},
+"ho_op_n_surg": {
+"size": 256,
+"bump": 0.2
+},
+"ho_op_n_surgtx": {
+"size": 256,
+"bump": 0.2
+},
+"ho_op_n_recv": {
+"size": 256,
+"bump": 0.2
+},
+"ho_op_n_acct": {
+"size": 256,
+"bump": 0.2
+},
+"ho_op_n_med2": {
+"size": 256,
+"bump": 0.2
+},
+"ho_op_n_med3": {
+"size": 256,
+"bump": 0.2
+},
+"ho_op_n_ortho": {
+"size": 256,
+"bump": 0.2
+},
+"ho_op_n_cast": {
+"size": 256,
+"bump": 0.2
+},
+"ho_op_n_vacc": {
+"size": 256,
+"bump": 0.2
+},
+"ho_op_n_pharm": {
+"size": 256,
+"bump": 0.2
+},
+"ho_op_n_blood": {
+"size": 256,
+"bump": 0.2
+},
+"ho_op_n_medtx": {
+"size": 256,
+"bump": 0.2
+},
+"ho_op_n_wc": {
+"size": 256,
+"bump": 0.2
+},
+"ho_op_n_pt": {
+"size": 256,
+"bump": 0.2
+},
+"ho_op_n_rad": {
+"size": 256,
+"bump": 0.2
+},
+"ho_op_n_pelv": {
+"size": 256,
+"bump": 0.2
+},
+"ho_op_n_eye": {
+"size": 256,
+"bump": 0.2
+},
+"ho_op_n_vision": {
+"size": 256,
+"bump": 0.2
+},
+"ho_op_n_ent": {
+"size": 256,
+"bump": 0.2
+},
+"ho_op_n_enttx": {
+"size": 256,
+"bump": 0.2
+},
+"ho_op_n_dent": {
+"size": 256,
+"bump": 0.2
+},
+"ho_op_n_ecg": {
+"size": 256,
+"bump": 0.2
+},
+"ho_op_n_eeg": {
+"size": 256,
+"bump": 0.2
+},
+"ho_op_n_lab": {
+"size": 256,
+"bump": 0.2
+},
+"ho_op_n_bact": {
+"size": 256,
+"bump": 0.2
+},
+"ho_op_n_path": {
+"size": 256,
+"bump": 0.2
+},
+"ho_op_n_darkeye": {
+"size": 256,
+"bump": 0.2
+},
+"ho_op_n_hear": {
+"size": 256,
+"bump": 0.2
+},
+"ho_op_n_headnurse": {
+"size": 256,
+"bump": 0.2
+},
+"ho_op_n_dentlab": {
+"size": 256,
+"bump": 0.2
+},
+"ho_op_n_labprep": {
+"size": 256,
+"bump": 0.2
+},
+"ho_op_n_doc": {
+"size": 256,
+"bump": 0.2
+},
+"ho_op_n_xray": {
+"size": 256,
+"bump": 0.2
+},
+"ho_op_n_ctrl": {
+"size": 256,
+"bump": 0.2
+},
+"ho_op_n_fluoro": {
+"size": 256,
+"bump": 0.2
+},
+"ho_op_n_er": {
+"size": 256,
+"bump": 0.2
+},
+"ho_op_n_duty": {
+"size": 256,
+"bump": 0.2
+},
+"ho_op_n_erdoor": {
+"size": 256,
+"bump": 0.2
+},
+"ho_op_n_or1": {
+"size": 256,
+"bump": 0.2
+},
+"ho_op_n_or2": {
+"size": 256,
+"bump": 0.2
+},
+"ho_op_n_or4": {
+"size": 256,
+"bump": 0.2
+},
+"ho_op_n_scrub": {
+"size": 256,
+"bump": 0.2
+},
+"ho_op_n_supply": {
+"size": 256,
+"bump": 0.2
+},
+"ho_op_n_iso": {
+"size": 256,
+"bump": 0.2
+},
+"ho_op_n_nurse": {
+"size": 256,
+"bump": 0.2
+},
+"ho_op_n_disinf": {
+"size": 256,
+"bump": 0.2
+},
+"ho_op_n_ev": {
+"size": 256,
+"bump": 0.2
+},
+"ho_op_bottles": {
+"size": 512,
+"bump": 0.3
+},
+"ho_op_files": {
+"size": 512,
+"bump": 0.3
+},
+"ho_op_sign_rad": {
+"size": 512,
+"bump": 0.2
+}
+}

@@ -1,0 +1,31 @@
+[package]
+name = "bomb"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+kingy = { path = "../../crates/kingy-sdk", features = ["heap"] }
+varm = { path = "../../crates/varm" }
+
+[profile.dev]
+panic = "abort" # no_std のアプリはパニック時に巻き戻さない
+opt-level = "z" # デバッグ情報を残しつつ、アプリを 4MiB 以内に収める
+
+[profile.release]
+panic = "abort" # パニックしたらその場で止まる
+opt-level = "z" # 速度よりサイズ圧縮を優先
+lto = true       # アプリ全体をまとめて最適化する（小さくなる。暗号のクレートはこれがないとコンパイラが落ちる）
+codegen-units = 1
+
+[profile.release.package."*"]
+opt-level = 3
+
+# VARM は速さを優先する。コードを分けてコンパイルすると、標準ライブラリの小さな関数が展開されない
+[profile.release.package.varm]
+opt-level = 3
+codegen-units = 1
+
+# 描画の関数の多くは、型引数を通してここでコンパイルされる
+[profile.release.package.bomb]
+opt-level = 3
+codegen-units = 1

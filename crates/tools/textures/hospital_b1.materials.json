@@ -1,0 +1,174 @@
+{
+ "ho_b1_cardboard": {
+  "size": 256,
+  "meters": 0.5,
+  "bump": 0.5
+ },
+ "ho_b1_damp": {
+  "size": 512,
+  "meters": 3.0,
+  "bump": 1.0
+ },
+ "ho_b1_danger": {
+  "size": 256,
+  "bump": 0.15
+ },
+ "ho_b1_date_27": {
+  "size": 256,
+  "bump": 0.15
+ },
+ "ho_b1_date_28": {
+  "size": 256,
+  "bump": 0.15
+ },
+ "ho_b1_date_29": {
+  "size": 256,
+  "bump": 0.15
+ },
+ "ho_b1_date_30": {
+  "size": 256,
+  "bump": 0.15
+ },
+ "ho_b1_grate": {
+  "size": 256,
+  "meters": 0.5,
+  "bump": 1.0
+ },
+ "ho_b1_hearse": {
+  "size": 256,
+  "bump": 0.15
+ },
+ "ho_b1_lbl_a": {
+  "size": 256,
+  "bump": 0.15
+ },
+ "ho_b1_lbl_b": {
+  "size": 256,
+  "bump": 0.15
+ },
+ "ho_b1_lbl_c": {
+  "size": 256,
+  "bump": 0.15
+ },
+ "ho_b1_lbl_d": {
+  "size": 256,
+  "bump": 0.15
+ },
+ "ho_b1_lbl_hayase": {
+  "size": 256,
+  "bump": 0.15
+ },
+ "ho_b1_menu": {
+  "size": 512,
+  "bump": 0.1
+ },
+ "ho_b1_pipe_g": {
+  "size": 256,
+  "meters": 0.6,
+  "bump": 0.4
+ },
+ "ho_b1_pipe_w": {
+  "size": 256,
+  "meters": 0.6,
+  "bump": 0.4
+ },
+ "ho_b1_pipe_y": {
+  "size": 256,
+  "meters": 0.6,
+  "bump": 0.4
+ },
+ "ho_b1_plate_ante": {
+  "size": 256,
+  "bump": 0.15
+ },
+ "ho_b1_plate_autopsy": {
+  "size": 256,
+  "bump": 0.15
+ },
+ "ho_b1_plate_chart": {
+  "size": 256,
+  "bump": 0.15
+ },
+ "ho_b1_plate_cssd": {
+  "size": 256,
+  "bump": 0.15
+ },
+ "ho_b1_plate_dish": {
+  "size": 256,
+  "bump": 0.15
+ },
+ "ho_b1_plate_elec": {
+  "size": 256,
+  "bump": 0.15
+ },
+ "ho_b1_plate_food": {
+  "size": 256,
+  "bump": 0.15
+ },
+ "ho_b1_plate_kitchen": {
+  "size": 256,
+  "bump": 0.15
+ },
+ "ho_b1_plate_kizai": {
+  "size": 256,
+  "bump": 0.15
+ },
+ "ho_b1_plate_laundry": {
+  "size": 256,
+  "bump": 0.15
+ },
+ "ho_b1_plate_lift": {
+  "size": 256,
+  "bump": 0.15
+ },
+ "ho_b1_plate_linen": {
+  "size": 256,
+  "bump": 0.15
+ },
+ "ho_b1_plate_mech": {
+  "size": 256,
+  "bump": 0.15
+ },
+ "ho_b1_plate_mortuary": {
+  "size": 256,
+  "bump": 0.15
+ },
+ "ho_b1_plate_serve": {
+  "size": 256,
+  "bump": 0.15
+ },
+ "ho_b1_plate_specimen": {
+  "size": 256,
+  "bump": 0.15
+ },
+ "ho_b1_plate_steril": {
+  "size": 256,
+  "bump": 0.15
+ },
+ "ho_b1_plate_store": {
+  "size": 256,
+  "bump": 0.15
+ },
+ "ho_b1_sack": {
+  "size": 256,
+  "meters": 0.6,
+  "bump": 0.6
+ },
+ "ho_b1_foodin": {
+  "size": 256,
+  "bump": 0.15
+ },
+ "ho_b1_dir_e": {
+  "size": 256,
+  "bump": 0.15
+ },
+ "ho_b1_dir_w": {
+  "size": 256,
+  "bump": 0.15
+ },
+ "ho_b1_pitwall": {
+  "size": 512,
+  "meters": 2.5,
+  "bump": 1.0
+ }
+}

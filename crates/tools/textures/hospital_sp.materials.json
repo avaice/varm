@@ -1,0 +1,174 @@
+{
+ "ho_sp_tile_blue": {
+  "size": 512,
+  "meters": 1.0,
+  "bump": 0.6
+ },
+ "ho_sp_sofa": {
+  "size": 256,
+  "meters": 1.0,
+  "bump": 0.6
+ },
+ "ho_sp_sheet": {
+  "size": 256,
+  "meters": 0.8,
+  "bump": 0.5
+ },
+ "ho_sp_tatami": {
+  "size": 512,
+  "meters": 1.82,
+  "bump": 0.8
+ },
+ "ho_sp_plate_wc_m": {
+  "size": 256,
+  "bump": 0.15
+ },
+ "ho_sp_plate_wc_f": {
+  "size": 256,
+  "bump": 0.15
+ },
+ "ho_sp_plate_bath": {
+  "size": 256,
+  "bump": 0.15
+ },
+ "ho_sp_plate_linen": {
+  "size": 256,
+  "bump": 0.15
+ },
+ "ho_sp_plate_treat": {
+  "size": 256,
+  "bump": 0.15
+ },
+ "ho_sp_plate_station": {
+  "size": 256,
+  "bump": 0.15
+ },
+ "ho_sp_plate_serve": {
+  "size": 256,
+  "bump": 0.15
+ },
+ "ho_sp_plate_dirty": {
+  "size": 256,
+  "bump": 0.15
+ },
+ "ho_sp_plate_doctor": {
+  "size": 256,
+  "bump": 0.15
+ },
+ "ho_sp_plate_rest": {
+  "size": 256,
+  "bump": 0.15
+ },
+ "ho_sp_plate_lounge": {
+  "size": 256,
+  "bump": 0.15
+ },
+ "ho_sp_plate_visit": {
+  "size": 256,
+  "bump": 0.15
+ },
+ "ho_sp_plate_cast": {
+  "size": 256,
+  "bump": 0.15
+ },
+ "ho_sp_plate_recov": {
+  "size": 256,
+  "bump": 0.15
+ },
+ "ho_sp_plate_pre": {
+  "size": 256,
+  "bump": 0.15
+ },
+ "ho_sp_plate_store": {
+  "size": 256,
+  "bump": 0.15
+ },
+ "ho_sp_plate_anes": {
+  "size": 256,
+  "bump": 0.15
+ },
+ "ho_sp_roster": {
+  "size": 1024,
+  "bump": 0.1
+ },
+ "ho_sp_nursecall": {
+  "size": 256,
+  "bump": 0.3
+ },
+ "ho_sp_roster_3": {
+  "size": 512,
+  "bump": 0.1
+ },
+ "ho_sp_nursecall_3": {
+  "size": 256,
+  "bump": 0.3
+ },
+ "ho_sp_roster_4": {
+  "size": 512,
+  "bump": 0.1
+ },
+ "ho_sp_nursecall_4": {
+  "size": 256,
+  "bump": 0.3
+ },
+ "ho_sp_roster_5": {
+  "size": 512,
+  "bump": 0.1
+ },
+ "ho_sp_nursecall_5": {
+  "size": 256,
+  "bump": 0.3
+ },
+ "ho_sp_roster_6": {
+  "size": 512,
+  "bump": 0.1
+ },
+ "ho_sp_nursecall_6": {
+  "size": 256,
+  "bump": 0.3
+ },
+ "ho_sp_board": {
+  "size": 512,
+  "bump": 0.2
+ },
+ "ho_sp_medcab": {
+  "size": 512,
+  "bump": 0.2
+ },
+ "ho_sp_glasscab": {
+  "size": 512,
+  "bump": 0.2
+ },
+ "ho_sp_karte": {
+  "size": 256,
+  "bump": 0.5
+ },
+ "ho_sp_vending": {
+  "size": 512,
+  "bump": 0.3
+ },
+ "ho_sp_phone": {
+  "size": 256,
+  "bump": 0.3
+ },
+ "ho_sp_notice_visit": {
+  "size": 512,
+  "bump": 0.1
+ },
+ "ho_sp_notice_wc": {
+  "size": 512,
+  "bump": 0.1
+ },
+ "ho_sp_notice_cast": {
+  "size": 512,
+  "bump": 0.1
+ },
+ "ho_sp_notice_or": {
+  "size": 512,
+  "bump": 0.1
+ },
+ "ho_sp_orlamp": {
+  "size": 256,
+  "bump": 0.2
+ }
+}

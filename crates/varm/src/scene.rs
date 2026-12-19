@@ -1,0 +1,642 @@
+// 焼いたマップのデータ。bake が書き、ゲームが読む
+use crate::baked::{self, BLOCK, CELLS, SHIFTS, cells, points};
+use crate::light::Sky;
+use crate::math::{Vec3, v3};
+use crate::minimap::Minimap;
+use crate::squash;
+use crate::surface::fineness;
+use alloc::string::String;
+use alloc::vec::Vec;
+use compression::deflate::Deflate;
+use compression::inflate::{Format, Inflate};
+
+const MAGIC: u32 = 0x3953_504B; // "KPS9"
+
+// 一辺 size の、並べてつながる模様。1 画素は R, G, B（平方根で詰めた反射率）と、法線の x, y
+pub struct Texture {
+    pub size: usize,
+    pub bump: f32, // 凹凸の強さ
+    pub texels: Vec<u8>,
+}
+
+impl Texture {
+    // 法線は、明るい所を高いとみなして作る。ファイルには色だけを入れる
+    pub fn new(size: usize, bump: f32, colors: &[[u8; 3]]) -> Texture {
+        let heights: Vec<f32> = colors.iter().map(|c| libm::sqrtf(c.iter().map(|v| *v as u32 * *v as u32).sum::<u32>() as f32)).collect();
+        let scale = bump.max(0.01) * 2.0 / 255.0;
+        let mut texels = Vec::with_capacity(size * size * TEXEL);
+        for y in 0..size {
+            let row = |y: usize| &heights[y % size * size..][..size];
+            let (above, line, below) = (row(y + size - 1), row(y), row(y + 1));
+            for x in 0..size {
+                let (s, t) = ((line[(x + size - 1) % size] - line[(x + 1) % size]) * scale, (above[x] - below[x]) * scale);
+                let part = 127.0 / libm::sqrtf(1.0 + s * s + t * t);
+                texels.extend(colors[y * size + x]);
+                texels.extend([(s * part + 128.0) as u8, (t * part + 128.0) as u8]);
+            }
+        }
+        Texture { size, bump, texels }
+    }
+
+    pub fn colors(&self) -> impl Iterator<Item = [u8; 3]> + '_ {
+        self.texels.chunks_exact(TEXEL).map(|texel| [texel[0], texel[1], texel[2]])
+    }
+
+    // 半分に縮めたもの。1 画素なら None
+    pub fn half(&self) -> Option<Texture> {
+        if self.size <= 1 {
+            return None;
+        }
+        let size = self.size / 2;
+        let mut texels = Vec::with_capacity(size * size * TEXEL);
+        for i in 0..size * size {
+            let first = (i / size * 2 * self.size + i % size * 2) * TEXEL;
+            let four = [0, TEXEL, self.size * TEXEL, (self.size + 1) * TEXEL].map(|at| &self.texels[first + at..][..TEXEL]);
+            for c in 0..TEXEL {
+                let values = four.map(|t| t[c] as u32);
+                texels.push(if c < 3 {
+                    libm::sqrtf(values.iter().map(|v| v * v).sum::<u32>() as f32 * 0.25) as u8
+                } else {
+                    (values.iter().sum::<u32>() / 4) as u8
+                });
+            }
+        }
+        Some(Texture { size, bump: self.bump, texels })
+    }
+
+    // data は JPEG か PNG
+    fn read(size: usize, bump: f32, data: &[u8]) -> Option<Texture> {
+        let image = image::decode(data, None).ok()?;
+        if size == 0 || image.width as usize != size || image.height as usize != size {
+            return None;
+        }
+        let colors: Vec<[u8; 3]> = image.pixels.iter().map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]).collect();
+        Some(Texture::new(size, bump, &colors))
+    }
+}
+
+pub const TEXEL: usize = 5;
+pub const MAX_FACES: usize = 0x7FFF; // 描画で、面の番号を 15 ビットで持つ
+pub const MAX_LENGTH: f32 = 200.0; // 面の一辺（m）
+
+pub struct Face {
+    pub points: Vec<Vec3>,
+    pub normal: Vec3,
+    pub distance: f32, // normal · 点
+    pub origin: Vec3,  // 面の上の座標 (0, 0) の位置
+    pub s: Vec3,
+    pub t: Vec3,
+    pub width: f32, // s 方向の長さ（m）
+    pub height: f32,
+    pub texture: usize,
+    pub uv: [f32; 4], // 模様の位置 = uv[0] + s * uv[1], uv[2] + t * uv[3]（1 で模様 1 枚分）
+    pub emit: Vec3,   // 光っている面の色
+    pub light: usize, // Scene::blocks の中の始まり
+}
+
+// 当たり判定に使う凸の立体。点 p が中にあるのは、全部の面で normal · p < distance のとき
+pub struct Solid {
+    pub planes: Vec<(Vec3, f32)>,
+    pub min: Vec3,
+    pub max: Vec3,
+}
+
+impl Solid {
+    // from から dir へ進んで、limit より手前でこの立体に入る所
+    fn enter(&self, from: Vec3, dir: Vec3, back: Vec3, limit: f32) -> Option<Hit> {
+        // 外側の箱に当たらなければ、調べない
+        let (mut near, mut far) = (0.0f32, limit);
+        for (from, back, min, max) in [(from.x, back.x, self.min.x, self.max.x), (from.y, back.y, self.min.y, self.max.y), (from.z, back.z, self.min.z, self.max.z)] {
+            let (a, b) = ((min - from) * back, (max - from) * back);
+            if back.is_infinite() {
+                if from < min || from > max {
+                    far = -1.0;
+                }
+            } else {
+                (near, far) = (near.max(a.min(b)), far.min(a.max(b)));
+            }
+        }
+        if near > far {
+            return None;
+        }
+        let (mut enter, mut exit, mut normal) = (0.0f32, limit, None);
+        for (n, d) in &self.planes {
+            let (speed, gap) = (n.dot(dir), d - n.dot(from));
+            if speed < -1e-9 {
+                if gap / speed > enter {
+                    (enter, normal) = (gap / speed, Some(*n));
+                }
+            } else if speed > 1e-9 {
+                exit = exit.min(gap / speed);
+            } else if gap < 0.0 {
+                exit = -1.0;
+            }
+        }
+        normal.filter(|_| enter < exit).map(|normal| Hit { far: enter, normal })
+    }
+}
+
+// 立体と面を、上から見た升目に分けたもの。光線の通る升や、点のある升だけを調べるのに使う
+#[derive(Default)]
+pub struct Index {
+    corner: (f32, f32), // 一番小さい x と z
+    cell: f32,          // 升の一辺
+    wide: usize,
+    tall: usize,
+    solids: Vec<Vec<u16>>, // 升ごとの番号（小さい順）
+    faces: Vec<Vec<u16>>,
+}
+
+impl Index {
+    pub fn new(solids: &[Solid], faces: &[Face]) -> Index {
+        const EDGE: f32 = 0.05; // 升の境目のものは、両方の升に入れる
+        let boxes = |points: &[Vec3]| points.iter().fold((f32::MAX, f32::MAX, f32::MIN, f32::MIN), |b, p| (b.0.min(p.x), b.1.min(p.z), b.2.max(p.x), b.3.max(p.z)));
+        let solid_boxes: Vec<_> = solids.iter().map(|s| boxes(&[s.min, s.max])).collect();
+        let face_boxes: Vec<_> = faces.iter().map(|f| boxes(&f.points)).collect();
+        let all = solid_boxes.iter().chain(&face_boxes).fold((f32::MAX, f32::MAX, f32::MIN, f32::MIN), |b, o| (b.0.min(o.0), b.1.min(o.1), b.2.max(o.2), b.3.max(o.3)));
+        if all.0 > all.2 || solids.len() > u16::MAX as usize || faces.len() > u16::MAX as usize {
+            return Index::default();
+        }
+        let corner = (all.0 - EDGE * 2.0, all.1 - EDGE * 2.0);
+        let (long, deep) = (all.2 + EDGE * 2.0 - corner.0, all.3 + EDGE * 2.0 - corner.1);
+        let cell = (long.max(deep) / 96.0).max(3.0);
+        let count = |length: f32| (length / cell) as usize + 1;
+        let mut index = Index { corner, cell, wide: count(long), tall: count(deep), solids: Vec::new(), faces: Vec::new() };
+        let fill = |boxes: &[(f32, f32, f32, f32)]| {
+            let mut lists = alloc::vec![Vec::new(); index.wide * index.tall];
+            for (i, b) in boxes.iter().enumerate() {
+                let ((left, top), (right, bottom)) = (index.cell(b.0 - EDGE, b.1 - EDGE), index.cell(b.2 + EDGE, b.3 + EDGE));
+                for z in top..=bottom {
+                    for x in left..=right {
+                        lists[z * index.wide + x].push(i as u16);
+                    }
+                }
+            }
+            lists
+        };
+        (index.solids, index.faces) = (fill(&solid_boxes), fill(&face_boxes));
+        index
+    }
+
+    // (x, z) のある升。外なら、一番近い升
+    fn cell(&self, x: f32, z: f32) -> (usize, usize) {
+        let at = |v: f32, from: f32, count: usize| (((v - from) / self.cell).max(0.0) as usize).min(count - 1);
+        (at(x, self.corner.0, self.wide), at(z, self.corner.1, self.tall))
+    }
+
+    // from から dir へ、光線の通る升を手前から順にたどり、中の立体の番号で check を呼ぶ。
+    // check は、そこまでに見つかった一番近い当たりまでの距離を返す。その先の升は調べない
+    fn walk(&self, from: Vec3, dir: Vec3, limit: f32, any: bool, check: &mut impl FnMut(usize) -> f32) {
+        // 升目の外から来る光線は、升目に入る所から始める
+        let (mut start, mut end) = (0.0f32, limit);
+        for (from, dir, low, high) in [(from.x, dir.x, self.corner.0, self.corner.0 + self.cell * self.wide as f32), (from.z, dir.z, self.corner.1, self.corner.1 + self.cell * self.tall as f32)] {
+            if dir.abs() < 1e-12 {
+                if from < low || from > high {
+                    return;
+                }
+            } else {
+                let (a, b) = ((low - from) / dir, (high - from) / dir);
+                (start, end) = (start.max(a.min(b)), end.min(a.max(b)));
+            }
+        }
+        if start > end {
+            return;
+        }
+        let (mut x, mut z) = self.cell(from.x + dir.x * start, from.z + dir.z * start);
+        // 次の升の境目までの距離と、升 1 つ分の距離
+        let side = |from: f32, dir: f32, corner: f32, at: usize| {
+            if dir.abs() < 1e-12 {
+                return (f32::MAX, f32::MAX);
+            }
+            let edge = corner + self.cell * (at + (dir > 0.0) as usize) as f32;
+            ((edge - from) / dir, self.cell / dir.abs())
+        };
+        let ((mut next_x, step_x), (mut next_z, step_z)) = (side(from.x, dir.x, self.corner.0, x), side(from.z, dir.z, self.corner.1, z));
+        // 同じ立体を 2 度調べない
+        let mut done = [0u64; 64];
+        let (mut limit, mut enter) = (limit, start);
+        // 境目の計算の誤差の分、少し先の升まで見る
+        while enter <= limit + 1e-3 {
+            for index in self.solids[z * self.wide + x].iter().map(|index| *index as usize) {
+                let (word, bit) = (index / 64 % 64, 1u64 << (index % 64));
+                if index < 64 * 64 && done[word] & bit != 0 {
+                    continue;
+                }
+                done[word] |= bit;
+                let found = check(index);
+                if found < limit {
+                    limit = found;
+                    if any {
+                        return;
+                    }
+                }
+            }
+            if next_x < next_z {
+                enter = next_x;
+                next_x += step_x;
+                x = if dir.x > 0.0 { x + 1 } else { x.wrapping_sub(1) };
+            } else {
+                enter = next_z;
+                next_z += step_z;
+                z = if dir.z > 0.0 { z + 1 } else { z.wrapping_sub(1) };
+            }
+            if x >= self.wide || z >= self.tall {
+                return;
+            }
+        }
+    }
+}
+
+pub const ROOM: f32 = 2.0; // 見える面の一覧を持つ、区画の一辺（m）
+const NONE: u32 = u32::MAX;
+
+// 目のある区画ごとの、見える面の一覧
+#[derive(Default)]
+pub struct Vis {
+    pub corner: Vec3,      // 一番小さい x, y, z
+    pub size: [usize; 3],  // 区画の数
+    pub rooms: Vec<u32>,   // 区画ごとの、一覧の番号。人のいられない区画は u32::MAX
+    pub bits: Vec<u32>,    // 一覧 1 つは、面 1 つを 1 ビットにした words 個
+}
+
+impl Vis {
+    // 一覧 1 つの長さ
+    pub fn words(faces: usize) -> usize {
+        faces.div_ceil(32)
+    }
+
+    // p のある区画の番号
+    pub fn room(&self, p: Vec3) -> Option<usize> {
+        let at = [p.x - self.corner.x, p.y - self.corner.y, p.z - self.corner.z].map(|v| libm::floorf(v / ROOM));
+        (0..3).all(|i| at[i] >= 0.0 && (at[i] as usize) < self.size[i]).then(|| (at[2] as usize * self.size[1] + at[1] as usize) * self.size[0] + at[0] as usize)
+    }
+}
+
+// 始まる場所
+pub struct Spawn {
+    pub at: Vec3, // 足元
+    pub yaw: f32,
+}
+
+// 足元が入ると、となりのマップへ移る所。両側のマップは座標が共通で、境目のまわりは同じ形
+pub struct Link {
+    pub to: String, // マップの名前
+    pub min: Vec3,
+    pub max: Vec3,
+}
+
+impl Link {
+    fn holds(&self, p: Vec3) -> bool {
+        p.x >= self.min.x && p.y >= self.min.y && p.z >= self.min.z && p.x <= self.max.x && p.y <= self.max.y && p.z <= self.max.z
+    }
+}
+
+// 弾や視線の当たった所
+pub struct Hit {
+    pub far: f32,
+    pub normal: Vec3,
+}
+
+pub struct Scene {
+    pub sun: Vec3, // 太陽の方向
+    pub sky: Sky,
+    pub attack: Vec<Spawn>, // 1 つ以上ある
+    pub defend: Vec<Spawn>,
+    pub sites: Vec<(Vec3, Vec3)>, // 爆弾を置ける場所
+    pub links: Vec<Link>,
+    pub textures: Vec<Texture>,
+    pub faces: Vec<Face>,
+    pub solids: Vec<Solid>,
+    pub blocks: Vec<u32>, // 焼いた光のまとまり。points の中の始まり（点の数）<< 3 | 点の粗さ
+    pub points: Vec<u32>, // 1 点は 3 方向で、light::squeeze した色
+    pub vis: Vis,
+    pub index: Index,
+    pub minimap: Option<Minimap>, // 手書きのミニマップ。なければ None
+}
+
+struct Reader<'a> {
+    data: &'a [u8],
+}
+
+impl<'a> Reader<'a> {
+    fn bytes(&mut self, len: usize) -> Option<&'a [u8]> {
+        let (head, rest) = self.data.split_at_checked(len)?;
+        self.data = rest;
+        Some(head)
+    }
+    fn u32(&mut self) -> Option<u32> { Some(u32::from_le_bytes(self.bytes(4)?.try_into().ok()?)) }
+    fn f32(&mut self) -> Option<f32> { Some(f32::from_bits(self.u32()?)) }
+    fn spawn(&mut self) -> Option<Spawn> { Some(Spawn { at: self.vec()?, yaw: self.f32()? }) }
+    fn vec(&mut self) -> Option<Vec3> { Some(v3(self.f32()?, self.f32()?, self.f32()?)) }
+    fn list<T>(&mut self, mut read: impl FnMut(&mut Self) -> Option<T>) -> Option<Vec<T>> {
+        let count = self.u32()?;
+        // 伸ばしながら足すと、余分に確保したまま残る
+        let mut list = Vec::with_capacity((count as usize).min(self.data.len() / 4));
+        for _ in 0..count {
+            list.push(read(self)?);
+        }
+        Some(list)
+    }
+}
+
+#[derive(Default)]
+struct Writer {
+    data: Vec<u8>,
+}
+
+impl Writer {
+    fn u32(&mut self, v: usize) { self.data.extend_from_slice(&(v as u32).to_le_bytes()) }
+    fn f32(&mut self, v: f32) { self.data.extend_from_slice(&v.to_le_bytes()) }
+    fn vec(&mut self, v: Vec3) { [v.x, v.y, v.z].into_iter().for_each(|v| self.f32(v)) }
+    fn list<T>(&mut self, list: &[T], mut write: impl FnMut(&mut Self, &T)) {
+        self.u32(list.len());
+        list.iter().for_each(|item| write(self, item));
+    }
+}
+
+// 元の長さが size の、圧縮したデータ
+fn unpack(data: &[u8], size: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(size).ok()?;
+    let (mut inflate, mut over) = (Inflate::new(Format::Zlib), false);
+    inflate.feed(data, &mut |chunk| {
+        over |= out.len() + chunk.len() > size;
+        if !over {
+            out.extend_from_slice(chunk);
+        }
+    }).ok()?;
+    inflate.finish().ok()?;
+    (!over).then_some(out)
+}
+
+impl Scene {
+    pub fn read(data: &[u8]) -> Option<Scene> {
+        let (data, minimap) = Minimap::split(data);
+        let mut r = Reader { data };
+        if r.u32()? != MAGIC {
+            return None;
+        }
+        let sun = r.vec()?;
+        let sky = Sky { horizon: r.vec()?, zenith: r.vec()?, glow: r.vec()? };
+        let (attack, defend) = (r.list(Reader::spawn)?, r.list(Reader::spawn)?);
+        let sites = r.list(|r| Some((r.vec()?, r.vec()?)))?;
+        let links = r.list(|r| {
+            let len = r.u32()? as usize;
+            Some(Link { to: core::str::from_utf8(r.bytes(len)?).ok()?.into(), min: r.vec()?, max: r.vec()? })
+        })?;
+        let pictures = r.list(|r| {
+            let size = r.u32()? as usize;
+            let (bump, len) = (r.f32()?, r.u32()? as usize);
+            Some((size, bump, r.bytes(len)?))
+        })?;
+        let (size, len) = (r.u32()? as usize, r.u32()? as usize);
+        let shape = unpack(r.bytes(len)?, size)?;
+        let light = r.data;
+        let mut r = Reader { data: &shape };
+        let mut scene = Scene {
+            sun,
+            sky,
+            attack,
+            defend,
+            sites,
+            links,
+            textures: Vec::with_capacity(pictures.len()),
+            faces: r.list(|r| {
+                Some(Face {
+                    points: r.list(Reader::vec)?,
+                    normal: r.vec()?,
+                    distance: r.f32()?,
+                    origin: r.vec()?,
+                    s: r.vec()?,
+                    t: r.vec()?,
+                    width: r.f32()?,
+                    height: r.f32()?,
+                    texture: r.u32()? as usize,
+                    uv: [r.f32()?, r.f32()?, r.f32()?, r.f32()?],
+                    emit: r.vec()?,
+                    light: r.u32()? as usize,
+                })
+            })?,
+            solids: r.list(|r| Some(Solid { planes: r.list(|r| Some((r.vec()?, r.f32()?)))?, min: r.vec()?, max: r.vec()? }))?,
+            blocks: Vec::new(),
+            points: Vec::new(),
+            vis: Vis {
+                corner: r.vec()?,
+                size: [r.u32()? as usize, r.u32()? as usize, r.u32()? as usize],
+                rooms: r.list(Reader::u32)?,
+                bits: r.list(Reader::u32)?,
+            },
+            index: Index::default(),
+            minimap,
+        };
+        let shifts = r.u32()? as usize;
+        let shifts = r.bytes(shifts)?.to_vec();
+        drop(shape);
+        scene.index = Index::new(&scene.solids, &scene.faces);
+        (scene.blocks, scene.points) = squash::read(&scene.faces, &shifts, light)?;
+        // 面の絵を作るときに、細かすぎて使わない段は持たない
+        let mut finest = alloc::vec![f32::MAX; pictures.len()];
+        for face in &scene.faces {
+            let finest = finest.get_mut(face.texture)?;
+            *finest = finest.min(fineness(&face.uv, pictures[face.texture].0));
+        }
+        for ((size, bump, data), mut fine) in pictures.into_iter().zip(finest) {
+            let mut texture = Texture::read(size, bump, data)?;
+            while fine >= 2.0 && let Some(half) = texture.half() {
+                (texture, fine) = (half, fine / 2.0);
+            }
+            scene.textures.push(texture);
+        }
+        let words = Vis::words(scene.faces.len());
+        let vis = &scene.vis;
+        let valid = !scene.attack.is_empty()
+            && vis.size.iter().try_fold(1usize, |all, size| all.checked_mul(*size)) == Some(vis.rooms.len())
+            && vis.rooms.iter().all(|room| *room == NONE || (*room as usize + 1) * words <= vis.bits.len())
+            && scene.faces.len() <= MAX_FACES
+            && scene.textures.iter().all(|t| t.size.is_power_of_two())
+            && scene.faces.iter().all(|f| f.texture < scene.textures.len() && f.points.len() >= 3 && scene.lit(f));
+        valid.then_some(scene)
+    }
+
+    // dir の向きで最初に当たる立体。dir の長さは 1
+    pub fn trace(&self, from: Vec3, dir: Vec3, limit: f32) -> Option<Hit> {
+        self.cast(from, dir, limit, false)
+    }
+
+    // any なら、最初でなくても、当たる立体が見つかったところで終わる
+    pub(crate) fn cast(&self, from: Vec3, dir: Vec3, limit: f32, any: bool) -> Option<Hit> {
+        let back = v3(1.0 / dir.x, 1.0 / dir.y, 1.0 / dir.z);
+        // 一番近い立体。同じ距離なら、番号の小さい方
+        let mut best: Option<(Hit, usize)> = None;
+        let mut check = |index: usize| {
+            let (far, first) = best.as_ref().map_or((limit, usize::MAX), |(hit, first)| (hit.far, *first));
+            // 番号が小さければ、同じ距離でも当たりにする
+            let reach = if index < first && first != usize::MAX { f32::from_bits(far.to_bits() + 1) } else { far };
+            if let Some(hit) = self.solids[index].enter(from, dir, back, reach) {
+                best = Some((hit, index));
+            }
+            best.as_ref().map_or(limit, |(hit, _)| hit.far)
+        };
+        if self.index.solids.is_empty() {
+            for index in 0..self.solids.len() {
+                if check(index) < limit && any {
+                    break;
+                }
+            }
+        } else {
+            self.index.walk(from, dir, limit, any, &mut check);
+        }
+        best.map(|(hit, _)| hit)
+    }
+
+    // 箱 low〜high に掛かるかもしれない立体の番号（小さい順）
+    pub fn near(&self, low: Vec3, high: Vec3) -> Vec<u16> {
+        if self.index.solids.is_empty() {
+            return (0..self.solids.len() as u16).collect();
+        }
+        let mut found = Vec::new();
+        let ((left, top), (right, bottom)) = (self.index.cell(low.x, low.z), self.index.cell(high.x, high.z));
+        for z in top..=bottom {
+            for x in left..=right {
+                found.extend_from_slice(&self.index.solids[z * self.index.wide + x]);
+            }
+        }
+        if (left, top) != (right, bottom) {
+            found.sort_unstable();
+            found.dedup();
+        }
+        found
+    }
+
+    // eye から見えることのある面の一覧（面 1 つが 1 ビット）。分からない場所なら None
+    pub fn visible(&self, eye: Vec3) -> Option<&[u32]> {
+        let room = *self.vis.rooms.get(self.vis.room(eye)?)?;
+        let words = Vis::words(self.faces.len());
+        (room != NONE).then(|| &self.vis.bits[room as usize * words..][..words])
+    }
+
+    // 点 p を含み、normal を向いた面と、その上での位置
+    pub fn face_at(&self, p: Vec3, normal: Vec3) -> Option<(usize, f32, f32)> {
+        // 升目があれば、p のある升に掛かる面だけ調べる
+        let all;
+        let near: &[u16] = if self.index.faces.is_empty() {
+            all = (0..self.faces.len() as u16).collect::<Vec<u16>>();
+            &all
+        } else {
+            let (x, z) = self.index.cell(p.x, p.z);
+            &self.index.faces[z * self.index.wide + x]
+        };
+        near.iter().map(|i| (*i as usize, &self.faces[*i as usize])).find_map(|(i, face)| {
+            if face.normal.dot(normal) < 0.999 || (face.normal.dot(p) - face.distance).abs() > 0.004 {
+                return None;
+            }
+            let inside = face.points.iter().zip(face.points.iter().cycle().skip(1)).all(|(a, b)| (*b - *a).cross(p - *a).dot(face.normal) > -1e-4);
+            let offset = p - face.origin;
+            inside.then(|| (i, offset.dot(face.s), offset.dot(face.t)))
+        })
+    }
+
+    // p のあたりの明るさ。真下の床に当たっている光から見積もる
+    pub fn light_at(&self, p: Vec3) -> Vec3 {
+        let down = v3(0.0, -1.0, 0.0);
+        let found = self.trace(p, down, 100.0).and_then(|hit| {
+            let (face, s, t) = self.face_at(p + down * hit.far, hit.normal)?;
+            let cell = |v: f32| (v.max(0.0) * CELLS as f32 + 0.5) as usize;
+            let light = baked::light(self, &self.faces[face], cell(s), cell(t));
+            Some(core::array::from_fn::<f32, 3, _>(|c| (light[c] + light[c + 3] + light[c + 6]) as f32 / (3.0 * 65536.0)))
+        });
+        // 直射日光の当たる床は明るすぎるので、上を抑える
+        found.map_or(v3(0.5, 0.5, 0.5), |[r, g, b]| {
+            let top = r.max(g).max(b);
+            v3(r, g, b) * if top > 1.0 { (1.0 + libm::logf(top) * 0.35) / top } else { 1.0 }
+        })
+    }
+
+    // 面の光が、最後まで揃っているか
+    fn lit(&self, face: &Face) -> bool {
+        if !(0.0..=MAX_LENGTH).contains(&face.width) || !(0.0..=MAX_LENGTH).contains(&face.height) {
+            return false;
+        }
+        let (wide, tall) = (cells(face.width), cells(face.height));
+        let columns = wide.div_ceil(BLOCK);
+        (0..tall.div_ceil(BLOCK) * columns).all(|i| {
+            let Some(block) = self.blocks.get(face.light + i) else { return false };
+            let shift = block & 7;
+            let count = points(wide, i % columns, shift) * points(tall, i / columns, shift);
+            shift <= SHIFTS && ((block >> 3) as usize + count) * 3 <= self.points.len()
+        })
+    }
+
+    // 足元が at のときに移る、となりのマップの名前
+    pub fn next(&self, at: Vec3) -> Option<&str> {
+        self.links.iter().find(|link| link.holds(at)).map(|link| link.to.as_str())
+    }
+
+    // pack は、模様の色を JPEG か PNG にする
+    pub fn write(&self, pack: impl Fn(&Texture) -> Vec<u8>) -> Vec<u8> {
+        let mut w = Writer::default();
+        w.u32(MAGIC as usize);
+        w.vec(self.sun);
+        [self.sky.horizon, self.sky.zenith, self.sky.glow].into_iter().for_each(|v| w.vec(v));
+        for spawns in [&self.attack, &self.defend] {
+            w.list(spawns, |w, s| {
+                w.vec(s.at);
+                w.f32(s.yaw);
+            });
+        }
+        w.list(&self.sites, |w, (min, max)| {
+            w.vec(*min);
+            w.vec(*max);
+        });
+        w.list(&self.links, |w, link| {
+            w.u32(link.to.len());
+            w.data.extend_from_slice(link.to.as_bytes());
+            w.vec(link.min);
+            w.vec(link.max);
+        });
+        w.list(&self.textures, |w, t| {
+            w.u32(t.size);
+            w.f32(t.bump);
+            let data = pack(t);
+            w.u32(data.len());
+            w.data.extend_from_slice(&data);
+        });
+        // 面の形から光の粗さまでは、まとめて圧縮する。模様と光は、もう縮まない
+        let mut file = core::mem::take(&mut w);
+        w.list(&self.faces, |w, f| {
+            w.list(&f.points, |w, p| w.vec(*p));
+            w.vec(f.normal);
+            w.f32(f.distance);
+            w.vec(f.origin);
+            w.vec(f.s);
+            w.vec(f.t);
+            w.f32(f.width);
+            w.f32(f.height);
+            w.u32(f.texture);
+            f.uv.iter().for_each(|v| w.f32(*v));
+            w.vec(f.emit);
+            w.u32(f.light);
+        });
+        w.list(&self.solids, |w, s| {
+            w.list(&s.planes, |w, (n, d)| {
+                w.vec(*n);
+                w.f32(*d);
+            });
+            w.vec(s.min);
+            w.vec(s.max);
+        });
+        w.vec(self.vis.corner);
+        self.vis.size.iter().for_each(|size| w.u32(*size));
+        w.list(&self.vis.rooms, |w, v| w.u32(*v as usize));
+        w.list(&self.vis.bits, |w, v| w.u32(*v as usize));
+        w.list(&self.blocks, |w, v| w.data.push(*v as u8 & 7));
+        let mut deflate = Deflate::new(Format::Zlib);
+        deflate.feed(&w.data);
+        let shape = deflate.finish();
+        file.u32(w.data.len());
+        file.u32(shape.len());
+        file.data.extend(shape);
+        file.data.extend(squash::write(&self.faces, &self.blocks, &self.points));
+        file.data
+    }
+}

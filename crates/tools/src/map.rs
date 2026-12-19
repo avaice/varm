@@ -1,0 +1,424 @@
+// マップのファイル（maps/*.json）。書き方は maps/FORMAT.md
+use crate::level::Level;
+use varm::light::Sky;
+use varm::math::{Vec3, v3};
+use varm::scene::{Link, MAX_LENGTH};
+use serde::Deserialize;
+use std::collections::BTreeMap;
+use std::path::Path;
+
+type Point = [f32; 3];
+
+fn vec([x, y, z]: Point) -> Vec3 {
+    v3(x, y, z)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct File {
+    sun: Option<Sun>,
+    sky: SkyColors,
+    areas: Vec<Area>,
+    spawns: Spawns,
+    #[serde(default)]
+    sites: Vec<Area>,
+    #[serde(default)]
+    links: Vec<Area>, // name は、となりのマップの名前
+    solids: Vec<serde_json::Value>, // 何番目が間違っているかを言えるように、後で 1 つずつ読む
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Sun {
+    direction: Point,
+    color: Point,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SkyColors {
+    horizon: Point,
+    zenith: Point,
+    #[serde(default)]
+    glow: Point,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Area {
+    name: String,
+    min: Point,
+    max: Point,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Spawns {
+    attack: Vec<Spawn>,
+    defend: Vec<Spawn>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Spawn {
+    at: Point,
+    yaw: f32,
+}
+
+#[derive(Deserialize)]
+pub(crate) enum Side {
+    #[serde(rename = "+x")]
+    East,
+    #[serde(rename = "-x")]
+    West,
+    #[serde(rename = "+z")]
+    North,
+    #[serde(rename = "-z")]
+    South,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Panel {
+    side: Side,
+    material: String,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
+enum Shape {
+    Box {
+        material: String,
+        min: Point,
+        max: Point,
+        #[serde(default)]
+        rotate: Point,
+        panel: Option<Panel>,
+    },
+    Ramp { material: String, min: Point, max: Point, up: Side },
+    Stairs { material: String, min: Point, max: Point, up: Side, steps: usize },
+    Cylinder {
+        material: String,
+        from: Point,
+        to: Point,
+        radius: f32,
+        #[serde(default = "sixteen")]
+        sides: usize,
+    },
+    Girder { material: String, from: Point, to: Point, width: f32, height: f32 },
+    Lamp { material: String, center: Point, size: [f32; 2], color: Point },
+}
+
+fn sixteen() -> usize {
+    16
+}
+
+// textures/materials.json の 1 件。模様は textures/<名前>.png
+#[derive(Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct Material {
+    pub size: usize,         // 使うときの一辺の画素数
+    pub meters: Option<f32>, // 模様 1 枚が何 m か。なければ、面 1 つに 1 枚をぴったり貼る
+    pub bump: f32,           // 凹凸の強さ
+    pub edge_tile: Option<String>, // 端をなじませる下地。半分の周期で2回繰り返す
+}
+
+pub type Materials = BTreeMap<String, Material>;
+
+pub fn materials(path: &Path) -> Result<Materials, String> {
+    let list: Materials = read(path)?;
+    for (name, m) in &list {
+        if !m.size.is_power_of_two() || m.size > 1024 || m.meters.is_some_and(|v| v <= 0.0) {
+            return Err(format!("{}: {name}: size は 1024 までの 2 の累乗、meters は正の数で書きます", path.display()));
+        }
+        if let Some(tile) = &m.edge_tile {
+            let base = list.get(tile).ok_or_else(|| format!("{name}: 下地 {tile} がありません"))?;
+            if m.size != 2 * base.size || base.edge_tile.is_some() || base.meters.is_none()
+                || m.meters != base.meters.map(|width| 2.0 * width) {
+                return Err(format!("{name}: 下地の2倍のサイズと周期が必要です"));
+            }
+        }
+    }
+    Ok(list)
+}
+
+fn read<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn ordered(min: Point, max: Point) -> Result<(Vec3, Vec3), String> {
+    if (0..3).all(|i| min[i] < max[i]) { Ok((vec(min), vec(max))) } else { Err(format!("min は max より小さくします: {min:?} {max:?}")) }
+}
+
+pub fn load(path: &Path, materials: &Materials) -> Result<Level, String> {
+    let file: File = read(path)?;
+    build(file, materials).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn build(file: File, materials: &Materials) -> Result<Level, String> {
+    let sky = Sky { horizon: vec(file.sky.horizon), zenith: vec(file.sky.zenith), glow: vec(file.sky.glow) };
+    let mut level = Level::new(materials.clone(), sky);
+    if let Some(sun) = file.sun {
+        if vec(sun.direction).length() < 1e-3 || sun.direction[1] <= 0.0 {
+            return Err("sun.direction は、上（y が正）にある太陽への向きで書きます".into());
+        }
+        (level.sun, level.sunlight) = (vec(sun.direction).unit(), vec(sun.color));
+    }
+    for area in &file.areas {
+        level.areas.push(ordered(area.min, area.max).map_err(|e| format!("areas の {}: {e}", area.name))?);
+    }
+    for (i, value) in file.solids.into_iter().enumerate() {
+        let text = value.to_string();
+        let shape = serde_json::from_value(value).map_err(|e| e.to_string());
+        shape.and_then(|shape| add(&mut level, shape)).map_err(|e| format!("solids[{i}]: {e}\n  {text}"))?;
+    }
+    if let Some(part) = level.parts.iter().find(|part| part.face.width.max(part.face.height) > MAX_LENGTH) {
+        return Err(format!("solids の中に、{MAX_LENGTH} m を超える面があります: {:?}", part.face.points));
+    }
+    for site in &file.sites {
+        level.sites.push(ordered(site.min, site.max).map_err(|e| format!("sites の {}: {e}", site.name))?);
+    }
+    for link in file.links {
+        let (min, max) = ordered(link.min, link.max).map_err(|e| format!("links の {}: {e}", link.name))?;
+        level.links.push(Link { to: link.name, min, max });
+    }
+    for (team, spawns) in [("attack", &file.spawns.attack), ("defend", &file.spawns.defend)] {
+        for (i, spawn) in spawns.iter().enumerate() {
+            let head = vec(spawn.at) + v3(0.0, 1.0, 0.0);
+            if !level.playable(head) || level.solids.iter().any(|s| s.planes.iter().all(|(n, d)| n.dot(head) < *d)) {
+                return Err(format!("spawns.{team}[{i}] が areas の外か、立体の中にあります"));
+            }
+        }
+    }
+    if file.spawns.attack.is_empty() {
+        return Err("spawns.attack が 1 つもありません".into());
+    }
+    let spawns = |list: Vec<Spawn>| list.into_iter().map(|s| varm::scene::Spawn { at: vec(s.at), yaw: s.yaw.to_radians() }).collect();
+    (level.attack, level.defend) = (spawns(file.spawns.attack), spawns(file.spawns.defend));
+    Ok(level)
+}
+
+fn add(level: &mut Level, shape: Shape) -> Result<(), String> {
+    match shape {
+        Shape::Box { material, min, max, rotate, panel } => {
+            let (min, max) = ordered(min, max)?;
+            let material = level.material(&material)?;
+            let panel = match panel {
+                Some(p) => Some((p.side, level.material(&p.material)?)),
+                None => None,
+            };
+            level.panel_box(min, max, rotate, material, panel);
+        }
+        Shape::Ramp { material, min, max, up } => {
+            let (min, max) = ordered(min, max)?;
+            let material = level.material(&material)?;
+            let corner = |x: bool, y: bool, z: bool| v3(if x { max.x } else { min.x }, if y { max.y } else { min.y }, if z { max.z } else { min.z });
+            // a = 低い側の 2 点、b = 高い側の 2 点
+            let (a, b): ([(bool, bool); 2], [(bool, bool); 2]) = match up {
+                Side::East => ([(false, false), (false, true)], [(true, false), (true, true)]),
+                Side::West => ([(true, false), (true, true)], [(false, false), (false, true)]),
+                Side::North => ([(false, false), (true, false)], [(false, true), (true, true)]),
+                Side::South => ([(false, true), (true, true)], [(false, false), (true, false)]),
+            };
+            let low = |(x, z): (bool, bool)| corner(x, false, z);
+            let high = |(x, z): (bool, bool)| corner(x, true, z);
+            level.polyhedron(vec![
+                vec![low(a[0]), low(a[1]), low(b[1]), low(b[0])],
+                vec![low(a[0]), low(a[1]), high(b[1]), high(b[0])],
+                vec![low(b[0]), low(b[1]), high(b[1]), high(b[0])],
+                vec![low(a[0]), low(b[0]), high(b[0])],
+                vec![low(a[1]), low(b[1]), high(b[1])],
+            ], material);
+        }
+        Shape::Stairs { material, min, max, up, steps } => {
+            let (min, max) = ordered(min, max)?;
+            let material = level.material(&material)?;
+            if !(1..=100).contains(&steps) {
+                return Err("steps は 1〜100 で書きます".into());
+            }
+            for i in 0..steps {
+                let part = |n: usize| n as f32 / steps as f32;
+                let (from, to) = (part(i), part(i + 1));
+                let (mut low, mut high) = (min, max);
+                high.y = min.y + (max.y - min.y) * to;
+                match up {
+                    Side::East => (low.x, high.x) = (min.x + (max.x - min.x) * from, min.x + (max.x - min.x) * to),
+                    Side::West => (low.x, high.x) = (max.x - (max.x - min.x) * to, max.x - (max.x - min.x) * from),
+                    Side::North => (low.z, high.z) = (min.z + (max.z - min.z) * from, min.z + (max.z - min.z) * to),
+                    Side::South => (low.z, high.z) = (max.z - (max.z - min.z) * to, max.z - (max.z - min.z) * from),
+                }
+                level.cuboid(low, high, [0.0; 3], material);
+            }
+        }
+        Shape::Cylinder { material, from, to, radius, sides } => {
+            let material = level.material(&material)?;
+            if (vec(to) - vec(from)).length() < 1e-3 || radius <= 0.0 || !(3..=64).contains(&sides) {
+                return Err("from と to は離し、radius は正の数、sides は 3〜64 で書きます".into());
+            }
+            level.prism((vec(from) + vec(to)) * 0.5, (vec(to) - vec(from)) * 0.5, radius, sides, material);
+        }
+        Shape::Girder { material, from, to, width, height } => {
+            let material = level.material(&material)?;
+            if (vec(to) - vec(from)).length() < 1e-3 || width < 0.05 || height < 0.06 {
+                return Err("from と to は離し、width は 0.05 以上、height は 0.06 以上で書きます".into());
+            }
+            level.girder(vec(from), vec(to), width, height, material);
+        }
+        Shape::Lamp { material, center, size, color } => {
+            let material = level.material(&material)?;
+            if size[0] <= 0.0 || size[1] <= 0.0 {
+                return Err("size は正の数で書きます".into());
+            }
+            level.lamp(vec(center), v3(size[0] * 0.5, 0.0, size[1] * 0.5), vec(color), material);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use varm::body::{Body, Place};
+    use varm::cast::{CAST, Character};
+    use varm::model::Models;
+    use varm::player::{Input, Player};
+    use crate::pack::pack;
+    use crate::trace::Tracer;
+    use varm::math::Camera;
+    use varm::render::Renderer;
+    use varm::scene::{Face, Scene, Texture};
+    use varm::work::Alone;
+
+    fn level(solids: &str) -> Result<Level, String> {
+        let text = format!(
+            r#"{{"sky": {{"horizon": [1, 1, 1], "zenith": [1, 1, 1]}}, "areas": [{{"name": "a", "min": [0, 0, 0], "max": [9, 9, 9]}}],
+                "spawns": {{"attack": [{{"at": [1, 0, 1], "yaw": 0}}], "defend": []}}, "solids": [{solids}]}}"#
+        );
+        let materials = [
+            ("wall".to_string(), Material { size: 256, meters: Some(2.0), bump: 1.0, edge_tile: None }),
+            ("panel".to_string(), Material { size: 256, meters: None, bump: 0.0, edge_tile: None }),
+        ].into();
+        build(serde_json::from_str(&text).map_err(|e| e.to_string())?, &materials)
+    }
+
+    #[test]
+    fn box_panel_follows_rotation_without_adding_geometry() {
+        for (side, x, z) in [("+x", 0., -1.), ("-x", 0., 1.), ("+z", 1., 0.), ("-z", -1., 0.)] {
+            let map = level(&format!(r#"{{"type":"box","material":"wall","min":[3,0,3],"max":[6,2,4],
+                "rotate":[0,90,0],"panel":{{"side":"{side}","material":"panel"}}}}"#)).unwrap();
+            assert_eq!((map.solids.len(), map.parts.len()), (1, 6));
+            let mut panels = 0;
+            for p in &map.parts {
+                let f = &p.face;
+                if map.used[f.texture] == "panel" {
+                    panels += 1;
+                    assert!((f.normal.x - x).abs() < 0.0001 && (f.normal.z - z).abs() < 0.0001);
+                    assert_eq!(f.uv, [0., 1. / f.width, 0., 1. / f.height]);
+                } else {
+                    assert_eq!(f.uv[1], 0.5);
+                }
+            }
+            assert_eq!(panels, 1);
+        }
+    }
+
+    #[test]
+    fn every_shape_is_convex_and_faces_outward() {
+        for up in ["+x", "-x", "+z", "-z"] {
+            let level = level(&format!(
+                r#"{{"type": "ramp", "material": "wall", "min": [3, 0, 3], "max": [5, 1, 6], "up": "{up}"}},
+                   {{"type": "stairs", "material": "wall", "min": [3, 0, 3], "max": [5, 1, 6], "up": "{up}", "steps": 4}},
+                   {{"type": "box", "material": "wall", "min": [3, 0, 3], "max": [5, 1, 6], "rotate": [10, 20, 30]}},
+                   {{"type": "cylinder", "material": "wall", "from": [3, 1, 3], "to": [5, 2, 6], "radius": 0.3}}"#
+            )).unwrap();
+            assert_eq!(level.solids.len(), 7);
+            for part in &level.parts {
+                let solid = &level.solids[part.solid];
+                assert!(part.face.points.iter().all(|p| solid.planes.iter().all(|(n, d)| n.dot(*p) < d + 1e-3)));
+            }
+        }
+    }
+
+    // 始まる場所（1, 0, 1）から +z へ歩いて、着いた所
+    fn walk(solids: &str) -> Vec3 {
+        let floor = r#"{"type": "box", "material": "wall", "min": [0, -1, 0], "max": [9, 0, 9]}"#;
+        let level = level(&format!("{floor}, {solids}")).unwrap();
+        let scene = Scene { sun: level.sun, sky: level.sky, attack: level.attack, defend: vec![], sites: vec![], links: vec![], textures: vec![], faces: vec![], solids: level.solids, blocks: vec![], points: vec![], vis: Default::default(), index: Default::default(), minimap: None };
+        let mut player = Player::new(scene.attack[0].at, scene.attack[0].yaw);
+        for _ in 0..90 {
+            player.step(&scene, Input { forward: 1.0, ..Input::default() }, 1.0, 1.0 / 60.0);
+        }
+        player.at
+    }
+
+    #[test]
+    fn ramps_and_stairs_can_be_walked_up() {
+        let top = r#"{"type": "box", "material": "wall", "min": [0, 0, 5], "max": [3, 1.5, 9]}"#;
+        let ramp = walk(&format!(r#"{{"type": "ramp", "material": "wall", "min": [0, 0, 2], "max": [3, 1.5, 5], "up": "+z"}}, {top}"#));
+        let stairs = walk(&format!(r#"{{"type": "stairs", "material": "wall", "min": [0, 0, 2], "max": [3, 1.5, 5], "up": "+z", "steps": 8}}, {top}"#));
+        for at in [ramp, stairs] {
+            assert!(at.z > 5.5 && (at.y - 1.5).abs() < 0.05, "{at:?}");
+        }
+        let wall = walk(r#"{"type": "box", "material": "wall", "min": [0, 0, 3], "max": [3, 0.5, 9]}"#);
+        assert!(wall.z < 2.8 && wall.y < 0.05, "{wall:?}");
+    }
+
+    #[test]
+    fn shots_hit_the_part_they_point_at() {
+        let level = level(r#"{"type": "box", "material": "wall", "min": [0, -1, 0], "max": [9, 0, 9]}"#).unwrap();
+        let scene = Scene { sun: level.sun, sky: level.sky, attack: level.attack, defend: vec![], sites: vec![], links: vec![], textures: vec![], faces: vec![], solids: level.solids, blocks: vec![], points: vec![], vis: Default::default(), index: Default::default(), minimap: None };
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../build/fps/models.bin");
+        let models = Models::read(&std::fs::read(path).expect("./dev.sh で build/fps/models.bin を作る")).unwrap();
+        let mut body = Body::new(&scene, &Player::new(v3(4.0, 0.0, 6.0), std::f32::consts::PI));
+        let eye = v3(4.0, 1.6, 2.0);
+        let hit = |body: &Body, who: Character, x: f32, y: f32| body.trace(eye, (v3(x, y, 6.0) - eye).unit(), &models, who).map(|shot| shot.place);
+        for who in CAST {
+            assert_eq!(hit(&body, who, 4.0, 1.62), Some(Place::Head), "{who:?}");
+            assert_eq!(hit(&body, who, 4.0, 1.25), Some(Place::Chest), "{who:?}");
+            assert_eq!(hit(&body, who, 4.13, 0.5), Some(Place::Leg), "{who:?}");
+            assert_eq!(hit(&body, who, 4.6, 1.25), None, "{who:?}");
+        }
+        // スカートの裾は、中に体がないので通り抜ける
+        assert_eq!(hit(&body, Character::Shiori, 4.28, 0.65), None);
+        body.die(&scene, v3(0.0, 0.0, 1.0));
+        assert_eq!(hit(&body, CAST[0], 4.0, 1.25), None);
+    }
+
+    // メモリが足りずにページを手放しながら描いても、できあがる絵は同じ
+    #[test]
+    fn little_memory_draws_the_same_picture() {
+        let level = level(r#"{"type": "box", "material": "wall", "min": [0, -1, 0], "max": [9, 0, 9]}, {"type": "box", "material": "wall", "min": [2, 0, 3], "max": [5, 1.3, 4.1], "rotate": [0, 30, 0]}"#).unwrap();
+        let grids = Tracer::new(&level, vec![v3(1.0, 1.0, 1.0); 2]).bake(1);
+        let (mut faces, mut blocks, mut points) = (vec![], vec![], vec![]);
+        for (part, grid) in level.parts.into_iter().zip(grids) {
+            let Some(grid) = grid else { continue };
+            faces.push(Face { light: blocks.len(), ..part.face });
+            pack(grid, &mut blocks, &mut points);
+        }
+        let texture = || Texture::new(4, 1.0, &std::array::from_fn::<_, 16, _>(|i| [i as u8 * 15, i as u8 * 9, i as u8 * 3]));
+        let scene = Scene { sun: level.sun, sky: level.sky, attack: level.attack, defend: vec![], sites: vec![], links: vec![], textures: vec![texture(), texture()], faces, solids: level.solids, blocks, points, vis: Default::default(), index: Default::default(), minimap: None };
+        let scene = Scene::read(&scene.write(crate::texture::pack)).unwrap();
+        let mut renderers = [0, 64 << 20].map(|limit| Renderer::new(&scene, 160, 120, limit));
+        for i in 0..24 {
+            let camera = Camera::new(v3(1.0, 1.6, 1.0), i as f32 * 0.5, -0.4);
+            for renderer in &mut renderers {
+                renderer.draw(&scene, &camera, &Alone);
+                while !renderer.settled() {
+                    renderer.draw(&scene, &camera, &Alone);
+                }
+            }
+            assert!(renderers[0].pixels == renderers[1].pixels, "{i}");
+        }
+        assert!(renderers[0].memory() < renderers[1].memory());
+    }
+
+    #[test]
+    fn mistakes_name_the_solid() {
+        let error = |solids: &str| level(solids).err().unwrap();
+        assert!(error(r#"{"type": "box", "material": "gold", "min": [3, 0, 3], "max": [4, 1, 4]}"#).contains("solids[0]"));
+        assert!(error(r#"{"type": "box", "material": "wall", "min": [3, 0, 3], "max": [4, 0, 4]}"#).contains("min"));
+        assert!(error(r#"{"type": "box", "material": "wall", "min": [0, 0, 0], "max": [4, 2, 4]}"#).contains("spawns.attack[0]"));
+        assert!(error(r#"{"type": "box", "material": "wall", "min": [3, 0, 3], "max": [4, 1, 4], "yaw": 3}"#).contains("yaw"));
+    }
+}

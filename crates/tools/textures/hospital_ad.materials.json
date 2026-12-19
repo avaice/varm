@@ -1,0 +1,195 @@
+{
+ "ho_ad_tag": {
+  "size": 512,
+  "bump": 0.3
+ },
+ "ho_ad_list1": {
+  "size": 512,
+  "bump": 0.2
+ },
+ "ho_ad_list2": {
+  "size": 512,
+  "bump": 0.2
+ },
+ "ho_ad_diary": {
+  "size": 512,
+  "bump": 0.2
+ },
+ "ho_ad_keys": {
+  "size": 512,
+  "bump": 0.4
+ },
+ "ho_ad_files": {
+  "size": 512,
+  "bump": 0.5
+ },
+ "ho_ad_books": {
+  "size": 512,
+  "bump": 0.5
+ },
+ "ho_ad_env": {
+  "size": 512,
+  "bump": 0.5
+ },
+ "ho_ad_bottles": {
+  "size": 512,
+  "bump": 0.5
+ },
+ "ho_ad_goods": {
+  "size": 512,
+  "bump": 0.4
+ },
+ "ho_ad_mags": {
+  "size": 512,
+  "bump": 0.2
+ },
+ "ho_ad_news": {
+  "size": 512,
+  "bump": 0.1
+ },
+ "ho_ad_shop": {
+  "size": 512,
+  "bump": 0.2
+ },
+ "ho_ad_shop2": {
+  "size": 512,
+  "bump": 0.1
+ },
+ "ho_ad_visit": {
+  "size": 512,
+  "bump": 0.1
+ },
+ "ho_ad_night": {
+  "size": 512,
+  "bump": 0.1
+ },
+ "ho_ad_menu": {
+  "size": 512,
+  "bump": 0.3
+ },
+ "ho_ad_ticket": {
+  "size": 512,
+  "bump": 0.3
+ },
+ "ho_ad_drboard": {
+  "size": 512,
+  "bump": 0.2
+ },
+ "ho_ad_schedule": {
+  "size": 512,
+  "bump": 0.1
+ },
+ "ho_ad_exit": {
+  "size": 512,
+  "bump": 0.2
+ },
+ "ho_ad_phone": {
+  "size": 512,
+  "bump": 0.4
+ },
+ "ho_ad_dir": {
+  "size": 512,
+  "bump": 0.2
+ },
+ "ho_ad_locker": {
+  "size": 512,
+  "bump": 0.5
+ },
+ "ho_ad_carton": {
+  "size": 256,
+  "bump": 0.5
+ },
+ "ho_ad_film": {
+  "size": 512,
+  "bump": 0.1
+ },
+ "ho_ad_paint": {
+  "size": 512,
+  "bump": 0.5
+ },
+ "ho_ad_cert": {
+  "size": 512,
+  "bump": 0.2
+ },
+ "ho_ad_portrait": {
+  "size": 512,
+  "bump": 0.2
+ },
+ "ho_ad_carpet": {
+  "size": 256,
+  "meters": 1.0,
+  "bump": 1.5
+ },
+ "ho_ad_pl_director": {
+  "size": 128,
+  "bump": 0.1
+ },
+ "ho_ad_pl_reception": {
+  "size": 128,
+  "bump": 0.1
+ },
+ "ho_ad_pl_office": {
+  "size": 128,
+  "bump": 0.1
+ },
+ "ho_ad_pl_medrec": {
+  "size": 128,
+  "bump": 0.1
+ },
+ "ho_ad_pl_chart": {
+  "size": 128,
+  "bump": 0.1
+ },
+ "ho_ad_pl_shop": {
+  "size": 128,
+  "bump": 0.1
+ },
+ "ho_ad_pl_visit": {
+  "size": 128,
+  "bump": 0.1
+ },
+ "ho_ad_pl_lab": {
+  "size": 128,
+  "bump": 0.1
+ },
+ "ho_ad_pl_xray": {
+  "size": 128,
+  "bump": 0.1
+ },
+ "ho_ad_pl_pharm": {
+  "size": 128,
+  "bump": 0.1
+ },
+ "ho_ad_pl_guard": {
+  "size": 128,
+  "bump": 0.1
+ },
+ "ho_ad_pl_doctors": {
+  "size": 128,
+  "bump": 0.1
+ },
+ "ho_ad_pl_canteen": {
+  "size": 128,
+  "bump": 0.1
+ },
+ "ho_ad_pl_serving": {
+  "size": 128,
+  "bump": 0.1
+ },
+ "ho_ad_pl_wc": {
+  "size": 128,
+  "bump": 0.1
+ },
+ "ho_ad_pl_locker": {
+  "size": 128,
+  "bump": 0.1
+ },
+ "ho_ad_pl_store": {
+  "size": 128,
+  "bump": 0.1
+ },
+ "ho_ad_dir2": {
+  "size": 512,
+  "bump": 0.2
+ }
+}

@@ -1,0 +1,18 @@
+[package]
+name = "varm-ios"
+version = "0.1.0"
+edition = "2024"
+
+# VARM を iPhone と iPad で動かす。ios/ の Swift から呼ばれる
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+varm = { path = "../../crates/varm" }
+varm-tools = { path = "../../crates/tools", default-features = false, features = ["gpu"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"

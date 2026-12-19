@@ -1,0 +1,103 @@
+{
+ "ho_hi_photo_59": {
+  "size": 512,
+  "bump": 0.1
+ },
+ "ho_hi_photo_60": {
+  "size": 1024,
+  "bump": 0.1
+ },
+ "ho_hi_photo_61": {
+  "size": 512,
+  "bump": 0.1
+ },
+ "ho_hi_blackboard": {
+  "size": 1024,
+  "bump": 0.5
+ },
+ "ho_hi_chain": {
+  "size": 128,
+  "meters": 0.4,
+  "bump": 0.3
+ },
+ "ho_hi_exit": {
+  "size": 512,
+  "bump": 0.2
+ },
+ "ho_hi_sheet": {
+  "size": 1024,
+  "bump": 0.4
+ },
+ "ho_hi_roof": {
+  "size": 512,
+  "meters": 3.0,
+  "bump": 1.2
+ },
+ "ho_hi_roof_puddle": {
+  "size": 1024,
+  "meters": 6.0,
+  "bump": 1.2,
+  "edge_tile": "ho_hi_roof"
+ },
+ "ho_hi_roof_puddle2": {
+  "size": 1024,
+  "meters": 6.0,
+  "bump": 1.2,
+  "edge_tile": "ho_hi_roof"
+ },
+ "ho_hi_roof_moss": {
+  "size": 1024,
+  "meters": 6.0,
+  "bump": 1.2,
+  "edge_tile": "ho_hi_roof"
+ },
+ "ho_hi_roof_asphalt": {
+  "size": 1024,
+  "meters": 6.0,
+  "bump": 1.2,
+  "edge_tile": "ho_hi_roof"
+ },
+ "ho_hi_roof_leaves": {
+  "size": 1024,
+  "meters": 6.0,
+  "bump": 1.2,
+  "edge_tile": "ho_hi_roof"
+ },
+ "ho_hi_neon_0": {
+  "size": 512,
+  "bump": 0.8
+ },
+ "ho_hi_neon_1": {
+  "size": 512,
+  "bump": 0.8
+ },
+ "ho_hi_neon_2": {
+  "size": 512,
+  "bump": 0.8
+ },
+ "ho_hi_neon_3": {
+  "size": 512,
+  "bump": 0.8
+ },
+ "ho_hi_neon_4": {
+  "size": 512,
+  "bump": 0.8
+ },
+ "ho_hi_neon_5": {
+  "size": 512,
+  "bump": 0.8
+ },
+ "ho_hi_plate": {
+  "size": 512,
+  "bump": 0.3
+ },
+ "ho_hi_sheet_b": {
+  "size": 1024,
+  "bump": 0.4
+ },
+ "ho_hi_rust": {
+  "size": 256,
+  "meters": 1.0,
+  "bump": 0.8
+ }
+}

@@ -1,0 +1,14 @@
+[package]
+name = "varm"
+version = "0.1.0"
+edition = "2024"
+
+# VARM の本体。OS に依存しない（入力と経過時間を受け取って、画素を返す）
+[dependencies]
+compression = { path = "../compression" }
+font = { path = "../font" }
+image = { path = "../image" }
+libm = "0.2"
+
+[features]
+overlay = []

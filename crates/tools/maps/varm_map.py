@@ -1,0 +1,213 @@
+# VARM のマップを Python で書くための部品。書式は FORMAT.md
+#   import sys, os; sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+#   from varm_map import Map
+#   m = Map("harbor2")
+#   m.space("street", (-20, 20), (-30, -10), ground="asphalt")
+#   m.box("brick", (-20, -19.7), (0, 4), (-30, -10))
+#   m.spawn("attack", (0, 0, -28), 0) ...
+#   m.write()                 crates/tools/maps/<名前>.json
+#   m.plan()                  docs/<名前>-layout.svg（平面図）
+# 東が +x、北が +z、上が +y。長さは m。yaw は度で、0 が +z、90 が +x
+import json
+import math
+import os
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.normpath(os.path.join(HERE, "../../.."))
+SIDES = ("+x", "-x", "+z", "-z")
+
+
+def r(v):
+    return round(v, 4)
+
+
+def span(a):
+    lo, hi = a
+    if lo >= hi:
+        raise ValueError(f"小さい方を先に書く: {a}")
+    return lo, hi
+
+
+class Map:
+    def __init__(self, name):
+        self.name = name
+        self.sun = None
+        self.sky = {"horizon": [1.4, 1.6, 1.9], "zenith": [0.5, 0.8, 1.5]}
+        self.areas = []
+        self.spawns = {"attack": [], "defend": []}
+        self.sites = []
+        self.links = []
+        self.solids = []
+        self.notes = []  # 平面図に書く文字 (文字, x, z)
+        self.routes = []  # 平面図に書く道 (側, [(x, z), ...])
+
+    # 全体
+    def light(self, sun=None, color=(8, 7, 5.6), horizon=(1.4, 1.6, 1.9), zenith=(0.5, 0.8, 1.5), glow=None):
+        self.sun = {"direction": list(sun), "color": list(color)} if sun else None
+        self.sky = {"horizon": list(horizon), "zenith": list(zenith)}
+        if glow:
+            self.sky["glow"] = list(glow)
+
+    def area(self, name, x, y, z):
+        (x0, x1), (y0, y1), (z0, z1) = span(x), span(y), span(z)
+        self.areas.append({"name": name, "min": [r(x0), r(y0), r(z0)], "max": [r(x1), r(y1), r(z1)]})
+
+    # 人のいる空間。床を張り、areas に足す
+    def space(self, name, x, z, ground=None, floor=0.0, top=None, thick=0.3):
+        self.area(name, x, (floor - 0.5, top if top is not None else floor + 12.0), z)
+        if ground:
+            self.box(ground, x, (floor - thick, floor), z)
+
+    def spawn(self, team, at, yaw):
+        self.spawns[team].append({"at": [r(v) for v in at], "yaw": r(yaw)})
+
+    def site(self, name, x, y, z):
+        (x0, x1), (y0, y1), (z0, z1) = span(x), span(y), span(z)
+        self.sites.append({"name": name, "min": [r(x0), r(y0), r(z0)], "max": [r(x1), r(y1), r(z1)]})
+
+    def link(self, name, x, y, z):
+        (x0, x1), (y0, y1), (z0, z1) = span(x), span(y), span(z)
+        self.links.append({"name": name, "min": [r(x0), r(y0), r(z0)], "max": [r(x1), r(y1), r(z1)]})
+
+    # 立体
+    def box(self, material, x, y, z, rotate=None, panel=None):
+        (x0, x1), (y0, y1), (z0, z1) = span(x), span(y), span(z)
+        solid = {"type": "box", "material": material, "min": [r(x0), r(y0), r(z0)], "max": [r(x1), r(y1), r(z1)]}
+        if rotate:
+            solid["rotate"] = [r(v) for v in rotate]
+        if panel:
+            side, face = panel
+            assert side in SIDES, side
+            solid["panel"] = {"side": side, "material": face}
+        self.solids.append(solid)
+
+    def ramp(self, material, x, y, z, up):
+        assert up in SIDES, up
+        (x0, x1), (y0, y1), (z0, z1) = span(x), span(y), span(z)
+        self.solids.append({"type": "ramp", "material": material, "min": [r(x0), r(y0), r(z0)], "max": [r(x1), r(y1), r(z1)], "up": up})
+
+    # 段の高さが 0.35 未満になる数を、自分で決める
+    def stairs(self, material, x, y, z, up, steps=None):
+        assert up in SIDES, up
+        (x0, x1), (y0, y1), (z0, z1) = span(x), span(y), span(z)
+        steps = steps or math.ceil((y1 - y0) / 0.21)
+        if (y1 - y0) / steps >= 0.35:
+            raise ValueError(f"1 段が 0.35 m 以上になる: {(y1 - y0) / steps:.2f}")
+        self.solids.append({"type": "stairs", "material": material, "min": [r(x0), r(y0), r(z0)], "max": [r(x1), r(y1), r(z1)], "up": up, "steps": steps})
+
+    def cylinder(self, material, start, end, radius, sides=12):
+        self.solids.append({"type": "cylinder", "material": material, "from": [r(v) for v in start], "to": [r(v) for v in end], "radius": r(radius), "sides": sides})
+
+    def girder(self, material, start, end, width=0.2, height=0.3):
+        self.solids.append({"type": "girder", "material": material, "from": [r(v) for v in start], "to": [r(v) for v in end], "width": r(width), "height": r(height)})
+
+    def lamp(self, center, size=(1.2, 0.2), color=(15, 16, 17), material="steel"):
+        self.solids.append({"type": "lamp", "material": material, "center": [r(v) for v in center], "size": [r(v) for v in size], "color": list(color)})
+
+    # 絵を 1 面だけに貼る板（看板、ポスター、扉、自販機の顔など）。ほかの 5 面は frame。
+    # at は板の正面の中心、facing は正面が向く方。壁に付けるときは back で壁から少し離す
+    def sign(self, picture, at, width, height, facing, thick=0.05, frame="steel", back=0.0):
+        x, y, z = at
+        ys = (y - height / 2, y + height / 2)
+        out = 1 if facing[0] == "+" else -1
+        depth = sorted((-out * (thick + back), -out * back))
+        if facing[1] == "z":
+            self.box(frame, (x - width / 2, x + width / 2), ys, (z + depth[0], z + depth[1]), panel=(facing, picture))
+        else:
+            self.box(frame, (x + depth[0], x + depth[1]), ys, (z - width / 2, z + width / 2), panel=(facing, picture))
+
+    # 横長の看板を、正方形に近い絵 <picture>_0, _1, ... に分けて、見て左から並べる
+    def wide_sign(self, picture, at, width, height, facing, thick=0.05, frame="steel", back=0.0):
+        count = max(1, round(width / height))
+        x, y, z = at
+        # 見て左から右への向き
+        right = {"+z": (-1, 0), "-z": (1, 0), "+x": (0, 1), "-x": (0, -1)}[facing]
+        for i in range(count):
+            along = (i + 0.5) / count * width - width / 2
+            self.sign(f"{picture}_{i}", (x + right[0] * along, y, z + right[1] * along), width / count, height, facing, thick, frame, back)
+        return count
+
+    # 平面図
+    def note(self, text, x, z):
+        self.notes.append((text, x, z))
+
+    def route(self, team, points):
+        self.routes.append((team, points))
+
+    def data(self):
+        data = {}
+        if self.sun:
+            data["sun"] = self.sun
+        data.update({"sky": self.sky, "areas": self.areas, "spawns": self.spawns, "sites": self.sites})
+        if self.links:
+            data["links"] = self.links
+        data["solids"] = self.solids
+        return data
+
+    def write(self):
+        path = os.path.join(HERE, f"{self.name}.json")
+        with open(path, "w") as f:
+            json.dump(self.data(), f, ensure_ascii=False, separators=(",", ":"))
+            f.write("\n")
+        return path
+
+    # 上から見た図。levels は [(名前, 床の高さ), ...]。高さごとに 1 枚ずつ横に並べる
+    def plan(self, levels=(("1F", 0.0),), scale=8.0, path=None):
+        boxes = [s for s in self.solids if s["type"] in ("box", "stairs", "ramp") and "rotate" not in s]
+        xs = [v for s in boxes for v in (s["min"][0], s["max"][0])] or [0, 1]
+        zs = [v for s in boxes for v in (s["min"][2], s["max"][2])] or [0, 1]
+        x0, x1, z0, z1 = min(xs) - 2, max(xs) + 2, min(zs) - 2, max(zs) + 2
+        w, h = (x1 - x0) * scale, (z1 - z0) * scale
+        out = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w * len(levels) + 20 * (len(levels) - 1):.0f} {h + 30:.0f}" font-family="sans-serif">']
+        for n, (label, floor) in enumerate(levels):
+            ox = n * (w + 20)
+            px = lambda x: ox + (x - x0) * scale
+            pz = lambda z: 30 + (z1 - z) * scale  # 北が上
+
+            def rect(a, b, fill, extra=""):
+                return f'<rect x="{px(a[0]):.1f}" y="{pz(b[1]):.1f}" width="{(b[0] - a[0]) * scale:.1f}" height="{(b[1] - a[1]) * scale:.1f}" fill="{fill}"{extra}/>'
+
+            out.append(f'<rect x="{ox}" y="30" width="{w:.0f}" height="{h:.0f}" fill="#2b2f33"/>')
+            out.append(f'<text x="{ox + 4}" y="20" font-size="16" font-weight="bold">{label}（床 {floor:g} m）</text>')
+            # この階の床、腰高の物、背の高い物
+            for s in sorted(boxes, key=lambda s: s["max"][1]):
+                (a0, ay, a2), (b0, by, b2) = s["min"], s["max"]
+                if by < floor - 0.5 or ay > floor + 2.5:
+                    continue
+                above = by - floor
+                if s["type"] != "box":
+                    fill = "#9aa7b0"
+                elif abs(above) < 0.4 and by - ay < 1.0:
+                    fill = "#d6d2c4"
+                elif by - ay < 0.6:
+                    fill = "#b3ad9c"  # 高さの違う床（台、中 2 階）
+                elif above < 1.4:
+                    fill = "#8c8577"
+                else:
+                    fill = "#4a4640"
+                out.append(rect((a0, a2), (b0, b2), fill))
+            for s in self.sites:
+                if s["min"][1] - 0.5 <= floor <= s["max"][1]:
+                    (a0, _, a2), (b0, _, b2) = s["min"], s["max"]
+                    out.append(rect((a0, a2), (b0, b2), "none", ' stroke="#e0a800" stroke-width="3"'))
+                    out.append(f'<text x="{px((a0 + b0) / 2):.1f}" y="{pz((a2 + b2) / 2) + 10:.1f}" font-size="28" font-weight="bold" fill="#e0a800" text-anchor="middle">{s["name"]}</text>')
+            colors = {"attack": "#d0453a", "defend": "#3a7bd0"}
+            for team, points in self.routes:
+                line = " ".join(f"{px(x):.1f},{pz(z):.1f}" for x, z in points)
+                out.append(f'<polyline points="{line}" fill="none" stroke="{colors[team]}" stroke-width="2" stroke-dasharray="6 4"/>')
+            for team, spawns in self.spawns.items():
+                for sp in spawns:
+                    x, y, z = sp["at"]
+                    if abs(y - floor) < 2.0:
+                        out.append(f'<circle cx="{px(x):.1f}" cy="{pz(z):.1f}" r="4" fill="{colors[team]}"/>')
+            for text, x, z in self.notes:
+                out.append(f'<text x="{px(x):.1f}" y="{pz(z):.1f}" font-size="11" fill="#f2efe6" text-anchor="middle">{text}</text>')
+            # 10 m の目盛りと北
+            out.append(f'<rect x="{ox + 8}" y="{h + 18:.0f}" width="{10 * scale:.0f}" height="4" fill="#f2efe6"/>')
+            out.append(f'<text x="{ox + 8}" y="{h + 14:.0f}" font-size="10" fill="#f2efe6">10 m</text>')
+            out.append(f'<text x="{ox + w - 30:.0f}" y="50" font-size="14" fill="#f2efe6">N↑</text>')
+        out.append("</svg>")
+        path = path or os.path.join(ROOT, "docs", f"{self.name}-layout.svg")
+        with open(path, "w") as f:
+            f.write("\n".join(out) + "\n")
+        return path

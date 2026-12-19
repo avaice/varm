@@ -1,0 +1,307 @@
+{
+ "ho_ptile": [
+  "https://polyhaven.com/a/linoleum_brown",
+  "https://polyhaven.com/a/concrete_floor_worn_001",
+  "https://polyhaven.com/a/garage_floor",
+  "https://polyhaven.com/a/worn_tile_floor"
+ ],
+ "ho_glue": [
+  "https://polyhaven.com/a/concrete_floor_worn_001"
+ ],
+ "ho_wall_low": [
+  "https://polyhaven.com/a/painted_concrete",
+  "https://polyhaven.com/a/concrete_wall_003"
+ ],
+ "ho_wall_up": [
+  "https://polyhaven.com/a/concrete_wall_003",
+  "https://polyhaven.com/a/cracked_concrete_wall",
+  "https://polyhaven.com/a/worn_plaster_wall"
+ ],
+ "ho_ceiling": [
+  "https://polyhaven.com/a/ceiling_interior",
+  "https://polyhaven.com/a/terrazzo_tiles",
+  "https://polyhaven.com/a/concrete_wall_003"
+ ],
+ "ho_slab": [
+  "https://polyhaven.com/a/concrete_floor_worn_001",
+  "https://polyhaven.com/a/concrete_wall_003"
+ ],
+ "ho_steel_white": [
+  "https://polyhaven.com/a/rusty_metal_02"
+ ],
+ "ho_steel_sash": [
+  "https://polyhaven.com/a/painted_metal_shutter",
+  "https://polyhaven.com/a/rusty_metal_02"
+ ],
+ "ho_radiator": [
+  "https://polyhaven.com/a/rusty_metal_02"
+ ],
+ "ho_mattress": [
+  "https://polyhaven.com/a/leather_white",
+  "https://polyhaven.com/a/concrete_wall_003"
+ ],
+ "ho_curtain": [
+  "https://polyhaven.com/a/rough_linen",
+  "https://polyhaven.com/a/concrete_wall_003"
+ ],
+ "ho_wood": [
+  "https://polyhaven.com/a/wood_table_worn"
+ ],
+ "ho_door": [
+  "https://polyhaven.com/a/wood_peeling_paint_weathered",
+  "https://polyhaven.com/a/wood_table_worn",
+  "https://polyhaven.com/a/concrete_wall_003"
+ ],
+ "ho_porcelain": [
+  "https://polyhaven.com/a/worn_cracked_plaster"
+ ],
+ "ho_debris": [
+  "https://polyhaven.com/a/concrete_debris"
+ ],
+ "ho_leaves": [
+  "https://polyhaven.com/a/dry_decay_leaves"
+ ],
+ "ho_ground": [
+  "https://polyhaven.com/a/forest_leaves_02"
+ ],
+ "ho_facade": [
+  "https://polyhaven.com/a/concrete_wall_007"
+ ],
+ "ho_baseboard": [
+  "https://polyhaven.com/a/rubber_tiles"
+ ],
+ "ho_ceiling_wet": [
+  "https://polyhaven.com/a/ceiling_interior",
+  "https://polyhaven.com/a/concrete_wall_003"
+ ],
+ "ho_stainless": [
+  "https://polyhaven.com/a/rusty_metal_02"
+ ],
+ "ho_blanket": [
+  "https://polyhaven.com/a/knitted_fleece",
+  "https://polyhaven.com/a/concrete_wall_003"
+ ],
+ "ho_red": [
+  "https://polyhaven.com/a/painted_metal_shutter",
+  "https://polyhaven.com/a/rusty_metal_02"
+ ],
+ "ho_hydrant": [
+  "https://polyhaven.com/a/worn_cracked_plaster",
+  "https://polyhaven.com/a/concrete_wall_003"
+ ],
+ "ho_clock": [
+  "https://polyhaven.com/a/worn_cracked_plaster",
+  "https://polyhaven.com/a/concrete_wall_003"
+ ],
+ "ho_calendar": [
+  "https://polyhaven.com/a/worn_cracked_plaster",
+  "https://polyhaven.com/a/concrete_wall_003"
+ ],
+ "ho_chart": [
+  "https://polyhaven.com/a/worn_cracked_plaster",
+  "https://polyhaven.com/a/concrete_wall_003"
+ ],
+ "ho_crt": [
+  "https://polyhaven.com/a/worn_cracked_plaster",
+  "https://polyhaven.com/a/concrete_wall_003"
+ ],
+ "ho_glass": [
+  "https://polyhaven.com/a/worn_cracked_plaster"
+ ],
+ "ho_tile_white": [
+  "https://polyhaven.com/a/dirty_tiles",
+  "https://polyhaven.com/a/concrete_wall_003"
+ ],
+ "ho_mosaic": [
+  "https://polyhaven.com/a/dirty_tiles",
+  "https://polyhaven.com/a/concrete_wall_003"
+ ],
+ "ho_sign_201": [
+  "https://polyhaven.com/a/worn_cracked_plaster",
+  "https://polyhaven.com/a/concrete_wall_003"
+ ],
+ "ho_sign_202": [
+  "https://polyhaven.com/a/worn_cracked_plaster",
+  "https://polyhaven.com/a/concrete_wall_003"
+ ],
+ "ho_sign_203": [
+  "https://polyhaven.com/a/worn_cracked_plaster",
+  "https://polyhaven.com/a/concrete_wall_003"
+ ],
+ "ho_sign_204": [
+  "https://polyhaven.com/a/worn_cracked_plaster",
+  "https://polyhaven.com/a/concrete_wall_003"
+ ],
+ "ho_sign_205": [
+  "https://polyhaven.com/a/worn_cracked_plaster",
+  "https://polyhaven.com/a/concrete_wall_003"
+ ],
+ "ho_sign_206": [
+  "https://polyhaven.com/a/worn_cracked_plaster",
+  "https://polyhaven.com/a/concrete_wall_003"
+ ],
+ "ho_sign_207": [
+  "https://polyhaven.com/a/worn_cracked_plaster",
+  "https://polyhaven.com/a/concrete_wall_003"
+ ],
+ "ho_sign_208": [
+  "https://polyhaven.com/a/worn_cracked_plaster",
+  "https://polyhaven.com/a/concrete_wall_003"
+ ],
+ "ho_sign_301": [
+  "https://polyhaven.com/a/worn_cracked_plaster",
+  "https://polyhaven.com/a/concrete_wall_003"
+ ],
+ "ho_sign_302": [
+  "https://polyhaven.com/a/worn_cracked_plaster",
+  "https://polyhaven.com/a/concrete_wall_003"
+ ],
+ "ho_sign_303": [
+  "https://polyhaven.com/a/worn_cracked_plaster",
+  "https://polyhaven.com/a/concrete_wall_003"
+ ],
+ "ho_sign_304": [
+  "https://polyhaven.com/a/worn_cracked_plaster",
+  "https://polyhaven.com/a/concrete_wall_003"
+ ],
+ "ho_sign_305": [
+  "https://polyhaven.com/a/worn_cracked_plaster",
+  "https://polyhaven.com/a/concrete_wall_003"
+ ],
+ "ho_sign_306": [
+  "https://polyhaven.com/a/worn_cracked_plaster",
+  "https://polyhaven.com/a/concrete_wall_003"
+ ],
+ "ho_sign_307": [
+  "https://polyhaven.com/a/worn_cracked_plaster",
+  "https://polyhaven.com/a/concrete_wall_003"
+ ],
+ "ho_sign_308": [
+  "https://polyhaven.com/a/worn_cracked_plaster",
+  "https://polyhaven.com/a/concrete_wall_003"
+ ],
+ "ho_sign_309": [
+  "https://polyhaven.com/a/worn_cracked_plaster",
+  "https://polyhaven.com/a/concrete_wall_003"
+ ],
+ "ho_sign_310": [
+  "https://polyhaven.com/a/worn_cracked_plaster",
+  "https://polyhaven.com/a/concrete_wall_003"
+ ],
+ "ho_sign_401": [
+  "https://polyhaven.com/a/worn_cracked_plaster",
+  "https://polyhaven.com/a/concrete_wall_003"
+ ],
+ "ho_sign_402": [
+  "https://polyhaven.com/a/worn_cracked_plaster",
+  "https://polyhaven.com/a/concrete_wall_003"
+ ],
+ "ho_sign_403": [
+  "https://polyhaven.com/a/worn_cracked_plaster",
+  "https://polyhaven.com/a/concrete_wall_003"
+ ],
+ "ho_sign_404": [
+  "https://polyhaven.com/a/worn_cracked_plaster",
+  "https://polyhaven.com/a/concrete_wall_003"
+ ],
+ "ho_sign_405": [
+  "https://polyhaven.com/a/worn_cracked_plaster",
+  "https://polyhaven.com/a/concrete_wall_003"
+ ],
+ "ho_sign_406": [
+  "https://polyhaven.com/a/worn_cracked_plaster",
+  "https://polyhaven.com/a/concrete_wall_003"
+ ],
+ "ho_sign_407": [
+  "https://polyhaven.com/a/worn_cracked_plaster",
+  "https://polyhaven.com/a/concrete_wall_003"
+ ],
+ "ho_sign_408": [
+  "https://polyhaven.com/a/worn_cracked_plaster",
+  "https://polyhaven.com/a/concrete_wall_003"
+ ],
+ "ho_sign_501": [
+  "https://polyhaven.com/a/worn_cracked_plaster",
+  "https://polyhaven.com/a/concrete_wall_003"
+ ],
+ "ho_sign_502": [
+  "https://polyhaven.com/a/worn_cracked_plaster",
+  "https://polyhaven.com/a/concrete_wall_003"
+ ],
+ "ho_sign_503": [
+  "https://polyhaven.com/a/worn_cracked_plaster",
+  "https://polyhaven.com/a/concrete_wall_003"
+ ],
+ "ho_sign_504": [
+  "https://polyhaven.com/a/worn_cracked_plaster",
+  "https://polyhaven.com/a/concrete_wall_003"
+ ],
+ "ho_sign_505": [
+  "https://polyhaven.com/a/worn_cracked_plaster",
+  "https://polyhaven.com/a/concrete_wall_003"
+ ],
+ "ho_sign_506": [
+  "https://polyhaven.com/a/worn_cracked_plaster",
+  "https://polyhaven.com/a/concrete_wall_003"
+ ],
+ "ho_sign_507": [
+  "https://polyhaven.com/a/worn_cracked_plaster",
+  "https://polyhaven.com/a/concrete_wall_003"
+ ],
+ "ho_sign_508": [
+  "https://polyhaven.com/a/worn_cracked_plaster",
+  "https://polyhaven.com/a/concrete_wall_003"
+ ],
+ "ho_sign_509": [
+  "https://polyhaven.com/a/worn_cracked_plaster",
+  "https://polyhaven.com/a/concrete_wall_003"
+ ],
+ "ho_sign_510": [
+  "https://polyhaven.com/a/worn_cracked_plaster",
+  "https://polyhaven.com/a/concrete_wall_003"
+ ],
+ "ho_sign_511": [
+  "https://polyhaven.com/a/worn_cracked_plaster",
+  "https://polyhaven.com/a/concrete_wall_003"
+ ],
+ "ho_sign_601": [
+  "https://polyhaven.com/a/worn_cracked_plaster",
+  "https://polyhaven.com/a/concrete_wall_003"
+ ],
+ "ho_sign_602": [
+  "https://polyhaven.com/a/worn_cracked_plaster",
+  "https://polyhaven.com/a/concrete_wall_003"
+ ],
+ "ho_sign_603": [
+  "https://polyhaven.com/a/worn_cracked_plaster",
+  "https://polyhaven.com/a/concrete_wall_003"
+ ],
+ "ho_sign_604": [
+  "https://polyhaven.com/a/worn_cracked_plaster",
+  "https://polyhaven.com/a/concrete_wall_003"
+ ],
+ "ho_sign_605": [
+  "https://polyhaven.com/a/worn_cracked_plaster",
+  "https://polyhaven.com/a/concrete_wall_003"
+ ],
+ "ho_sign_606": [
+  "https://polyhaven.com/a/worn_cracked_plaster",
+  "https://polyhaven.com/a/concrete_wall_003"
+ ],
+ "ho_sign_607": [
+  "https://polyhaven.com/a/worn_cracked_plaster",
+  "https://polyhaven.com/a/concrete_wall_003"
+ ],
+ "ho_sign_608": [
+  "https://polyhaven.com/a/worn_cracked_plaster",
+  "https://polyhaven.com/a/concrete_wall_003"
+ ],
+ "ho_sign_609": [
+  "https://polyhaven.com/a/worn_cracked_plaster",
+  "https://polyhaven.com/a/concrete_wall_003"
+ ],
+ "ho_nameplate": [
+  "https://polyhaven.com/a/worn_cracked_plaster",
+  "https://polyhaven.com/a/concrete_wall_003"
+ ]
+}

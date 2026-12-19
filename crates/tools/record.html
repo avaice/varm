@@ -1,0 +1,290 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>レコードの範囲</title>
+<style>
+  body { margin: 0; font: 14px system-ui, sans-serif; background: #1c1c1c; color: #ddd; }
+  header { display: flex; gap: 8px; align-items: center; padding: 10px 12px; flex-wrap: wrap; }
+  button { font: inherit; padding: 4px 12px; background: #333; color: #ddd; border: 1px solid #555; border-radius: 3px; }
+  button:disabled { opacity: 0.4; }
+  button.on { border-color: currentColor; }
+  #loop { color: #f0a040; }
+  #vocal { color: #60b0f0; }
+  input[type=number] { width: 70px; font: inherit; background: #333; color: #ddd; border: 1px solid #555; }
+  .gap { flex: 1; }
+  #error { color: #f66; }
+  canvas { display: block; width: 100%; }
+  #ranges { padding: 6px 12px; font-variant-numeric: tabular-nums; display: flex; gap: 24px; }
+</style>
+</head>
+<body>
+<header>
+  <strong id="file" hidden>vocal.wav</strong>
+  <button id="loop" class="on">ループ</button>
+  <button id="vocal">声</button>
+  <button id="play">再生</button>
+  <button id="seam">つなぎ目</button>
+  <button id="stop">停止</button>
+  <span id="beats"><label><input id="snap" type="checkbox" checked> 拍</label>
+  <input id="bpm" type="number" step="0.01" value="125.79"> BPM</span>
+  <span id="trim" hidden>
+    <label>開始 <input id="start" type="number" min="0" step="0.001" required> 秒</label>
+    <label>終了 <input id="end" type="number" min="0" step="0.001" required> 秒</label>
+    <button id="reset">全範囲</button>
+  </span>
+  <span class="gap"></span>
+  <span id="error"></span>
+  <button id="save" disabled>保存</button>
+</header>
+<div id="ranges"><span id="loop-text"></span><span id="vocal-text"></span></div>
+<canvas id="wave" height="260"></canvas>
+<canvas id="whole" height="50"></canvas>
+<script type="module">
+const COLORS = { loop: "#f0a040", vocal: "#60b0f0" };
+const trim = location.hash === "#vocal";
+const names = trim ? ["vocal"] : ["loop", "vocal"];
+const audio = new AudioContext();
+const [picked, buffer] = await Promise.all([
+  fetch("/record.json").then(r => r.json()),
+  fetch(trim ? "/vocal.wav" : "/source.mp3").then(r => r.arrayBuffer()).then(data => audio.decodeAudioData(data)),
+]);
+const original = picked.vocal.slice();
+const length = trim ? +(original[1] - original[0]).toFixed(6) : buffer.duration;
+if (trim) picked.vocal = [0, length];
+const samples = buffer.getChannelData(0);
+let saved = JSON.stringify(picked);
+let active = names[0];
+let view = [0, Math.min(length, 12)];
+let source = null, head = null, last = 0;
+
+const wave = document.getElementById("wave");
+const whole = document.getElementById("whole");
+const $ = id => document.getElementById(id);
+
+if (trim) {
+  document.title = "vocal.wav のトリミング";
+  for (const id of ["beats", "loop", "vocal", "seam", "loop-text"]) $(id).hidden = true;
+  $("file").hidden = $("trim").hidden = false;
+  $("snap").checked = false;
+  $("save").textContent = "vocal.wav に保存";
+  $("reset").onclick = () => { picked.vocal = [0, length]; view = [0, length]; draw(); };
+  for (const id of ["start", "end"]) {
+    $(id).max = length;
+    $(id).oninput = () => {
+      const a = $("start").valueAsNumber, b = $("end").valueAsNumber;
+      if (a >= 0 && a < b && b <= length) picked.vocal = [a, b];
+      draw(true);
+    };
+
+  }
+}
+
+function beat() { return 60 / Number($("bpm").value); }
+function snap(t) { return trim ? clamp(+t.toFixed(3)) : $("snap").checked ? Math.round(t / beat()) * beat() : t; }
+function clamp(t) { return Math.min(Math.max(t, 0), length); }
+
+// 画素ごとの最大と最小。広い範囲は間引いて読む
+function peaks(canvas, from, to) {
+  const out = [];
+  const per = (to - from) * buffer.sampleRate / canvas.width;
+  const stride = Math.max(1, Math.floor(per / 64));
+  for (let x = 0; x < canvas.width; x++) {
+    const a = Math.floor((from * buffer.sampleRate) + x * per), b = Math.min(samples.length, Math.floor(a + per) + 1);
+    let lo = 0, hi = 0;
+    for (let i = Math.max(0, a); i < b; i += stride) { lo = Math.min(lo, samples[i]); hi = Math.max(hi, samples[i]); }
+    out.push([lo, hi]);
+  }
+  return out;
+}
+
+function draw(editing = false) {
+  for (const canvas of [wave, whole]) canvas.width = canvas.clientWidth * devicePixelRatio;
+  paint(wave, view[0], view[1], true);
+  paint(whole, 0, length, false);
+  const g = whole.getContext("2d");
+  g.strokeStyle = "#aaa";
+  g.lineWidth = devicePixelRatio;
+  g.strokeRect(view[0] / length * whole.width, 0.5, (view[1] - view[0]) / length * whole.width, whole.height - 1);
+  for (const name of names) {
+    const [a, b] = picked[name];
+    $(`${name}-text`).textContent = `${name === "loop" ? "ループ" : "声"}  ${a.toFixed(3)}〜${b.toFixed(3)} 秒  ${(b - a).toFixed(3)} 秒  ${((b - a) / beat()).toFixed(2)} 拍`;
+    $(`${name}-text`).style.color = COLORS[name];
+  }
+  let valid = true;
+  if (trim) {
+    const [a, b] = picked.vocal;
+    if (editing !== true && ![$("start"), $("end")].includes(document.activeElement)) {
+      $("start").value = a.toFixed(3);
+      $("end").value = b.toFixed(3);
+    }
+    valid = $("start").validity.valid && $("end").validity.valid && $("start").valueAsNumber < $("end").valueAsNumber;
+    $("vocal-text").textContent = valid ? `選択範囲  ${(b-a).toFixed(3)} 秒　波形をドラッグして選択 ／ Space で試聴` : "開始と終了を範囲内で指定してください";
+    $("play").disabled = !valid;
+  }
+  $("save").disabled = !valid || JSON.stringify(picked) === saved;
+}
+
+function paint(canvas, from, to, grid) {
+  const g = canvas.getContext("2d"), w = canvas.width, h = canvas.height;
+  const x = t => (t - from) / (to - from) * w;
+  g.fillStyle = "#111";
+  g.fillRect(0, 0, w, h);
+  for (const name of names) {
+    const [a, b] = picked[name];
+    g.fillStyle = COLORS[name] + (name === active ? "40" : "20");
+    g.fillRect(x(a), 0, x(b) - x(a), h);
+    g.fillStyle = COLORS[name];
+    g.fillRect(x(a) - devicePixelRatio, 0, 2 * devicePixelRatio, h);
+    g.fillRect(x(b) - devicePixelRatio, 0, 2 * devicePixelRatio, h);
+  }
+  if (grid && $("snap").checked && (to - from) / beat() < 200) {
+    g.fillStyle = "#333";
+    for (let i = Math.ceil(from / beat()); i * beat() < to; i++) {
+      g.fillStyle = i % 4 ? "#2a2a2a" : "#444";
+      g.fillRect(x(i * beat()), 0, devicePixelRatio, h);
+    }
+  }
+  g.fillStyle = "#9a9a9a";
+  peaks(canvas, from, to).forEach(([lo, hi], i) => g.fillRect(i, h / 2 - hi * h / 2, 1, Math.max(1, (hi - lo) * h / 2)));
+  if (head !== null) {
+    g.fillStyle = "#fff";
+    g.fillRect(x(head), 0, devicePixelRatio, h);
+  }
+  if (grid) {
+    g.fillStyle = "#777";
+    g.font = `${11 * devicePixelRatio}px system-ui`;
+    const step = [0.1, 0.5, 1, 2, 5, 10].find(s => (to - from) / s < 14);
+    for (let t = Math.ceil(from / step) * step; t < to; t += step) g.fillText(`${+t.toFixed(1)}`, x(t) + 3, 12 * devicePixelRatio);
+  }
+}
+
+// 鳴らす。loop なら範囲を繰り返す。from は鳴らし始める位置
+function play(name, from) {
+  if ($("play").disabled) return;
+  stop();
+  audio.resume();
+  const [a, b] = picked[name];
+  source = audio.createBufferSource();
+  source.buffer = buffer;
+  source.connect(audio.destination);
+  if (name === "loop") {
+    source.loop = true;
+    [source.loopStart, source.loopEnd] = [a, b];
+  }
+  source.start(0, from, name === "loop" ? undefined : b - from);
+  source.onended = () => { if (source && !source.loop) stop(); };
+  source.name = name;
+  [head, last] = [from, audio.currentTime];
+  requestAnimationFrame(tick);
+}
+
+function stop() {
+  if (source) { source.onended = null; source.stop(); }
+  source = null;
+  head = null;
+  draw();
+}
+
+function tick() {
+  if (!source) return;
+  head += audio.currentTime - last;
+  last = audio.currentTime;
+  if (source.loop && head >= source.loopEnd) head = source.loopStart + (head - source.loopEnd) % (source.loopEnd - source.loopStart);
+  draw();
+  requestAnimationFrame(tick);
+}
+
+function choose(name) {
+  active = name;
+  $("loop").classList.toggle("on", name === "loop");
+  $("vocal").classList.toggle("on", name === "vocal");
+  draw();
+}
+
+$("loop").onclick = () => choose("loop");
+$("vocal").onclick = () => choose("vocal");
+$("play").onclick = () => play(active, picked[active][0]);
+$("seam").onclick = () => play("loop", Math.max(picked.loop[0], picked.loop[1] - 2));
+$("stop").onclick = stop;
+$("snap").onchange = draw;
+$("bpm").oninput = draw;
+$("save").onclick = async () => {
+  $("error").textContent = "";
+  const body = trim ? { original, vocal: picked.vocal.map(t => +(original[0] + t).toFixed(6)) } : picked;
+  const answer = await fetch(trim ? "/vocal" : "/save", { method: "POST", body: JSON.stringify(body) });
+  if (trim && answer.ok) {
+    alert("vocal.wav を保存しました");
+    location.reload();
+    return;
+  }
+  if (answer.ok) saved = JSON.stringify(picked);
+  else $("error").textContent = await answer.text();
+  draw();
+};
+addEventListener("keydown", event => {
+  if (event.code === "Space" && event.target.tagName !== "INPUT") {
+    event.preventDefault();
+    source ? stop() : play(active, picked[active][0]);
+  }
+});
+
+// 波形の上でドラッグして範囲を選ぶ。端の近くをつかむと、その端だけを動かす
+const time = event => view[0] + event.offsetX / wave.clientWidth * (view[1] - view[0]);
+wave.onpointerdown = event => {
+  if (trim) document.activeElement.blur();
+  wave.setPointerCapture(event.pointerId);
+  const range = picked[active], t = time(event);
+  const near = 6 / wave.clientWidth * (view[1] - view[0]);
+  let edge = Math.abs(t - range[0]) < near ? 0 : Math.abs(t - range[1]) < near ? 1 : null;
+  const anchor = snap(clamp(t));
+  if (edge === null) [range[0], range[1], edge] = [anchor, anchor, 1];
+  wave.onpointermove = move => {
+    range[edge] = snap(clamp(time(move)));
+    if (range[0] > range[1]) { range.reverse(); edge = 1 - edge; }
+    if (source && source.name === "loop" && active === "loop") [source.loopStart, source.loopEnd] = picked.loop;
+    draw();
+  };
+};
+wave.onpointerup = () => {
+  wave.onpointermove = null;
+  const range = picked[active];
+  if (trim && range[1] <= range[0]) picked.vocal = [0, length];
+  if (!trim && range[1] - range[0] < 0.01) range[1] = clamp(range[0] + beat());
+  if (source && source.name === "loop" && active === "loop") [source.loopStart, source.loopEnd] = picked.loop;
+  draw();
+};
+wave.onpointermove = null;
+wave.onwheel = event => {
+  event.preventDefault();
+  const span = view[1] - view[0];
+  if (event.shiftKey || Math.abs(event.deltaX) > Math.abs(event.deltaY)) {
+    const shift = (event.deltaX || event.deltaY) / wave.clientWidth * span;
+    const from = Math.min(Math.max(view[0] + shift, 0), length - span);
+    view = [from, from + span];
+  } else {
+    const at = time(event), scale = Math.exp(event.deltaY * 0.002);
+    const next = Math.min(Math.max(span * scale, 0.05), length);
+    const from = Math.min(Math.max(at - (at - view[0]) * next / span, 0), length - next);
+    view = [from, from + next];
+  }
+  draw();
+};
+// 全体の帯をクリックかドラッグすると、そこを見る
+whole.onpointerdown = event => {
+  whole.setPointerCapture(event.pointerId);
+  const go = e => {
+    const span = view[1] - view[0], at = e.offsetX / whole.clientWidth * length;
+    const from = Math.min(Math.max(at - span / 2, 0), length - span);
+    view = [from, from + span];
+    draw();
+  };
+  go(event);
+  whole.onpointermove = go;
+};
+whole.onpointerup = () => { whole.onpointermove = null; };
+addEventListener("resize", draw);
+draw();
+</script>
+</body>
+</html>

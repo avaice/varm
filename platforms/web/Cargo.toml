@@ -1,0 +1,21 @@
+[package]
+name = "varm-web"
+version = "0.1.0"
+edition = "2024"
+
+# VARM をブラウザで動かす wasm。www/ のページが呼ぶ
+[lib]
+crate-type = ["cdylib"]
+
+# マップを wasm に組み込む。別のファイルとして配れない所に置くときに使う
+[features]
+maps = []
+
+[dependencies]
+varm = { path = "../../crates/varm" }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
