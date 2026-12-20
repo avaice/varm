@@ -1,4 +1,4 @@
-// VARM。bomb/ のマップで、BOT と 5 対 5 で戦う。1 枚にかかる時間の内訳と、CPU の周波数を右下に出す
+// VARM。appdata/bomb/ のマップで、BOT と 5 対 5 で戦う。1 枚にかかる時間の内訳と、CPU の周波数を右下に出す
 //   左ボタンで撃つ。W A S D で歩く、矢印キーでも見回せる、スペースで跳ぶ、R で弾倉を替える、Shift で静かに歩く、Q で煙、F で閃光、E で爆弾を置く・止める、
 //   1〜4 で武器（ライフル、AWM、Beretta 92、ターンテーブル）、ホイールを手前でターンテーブル・奥で元の銃、右ボタンで AWM のスコープ、ターンテーブルは右ボタンで回し、左も押すとレコードを少し戻して押さえ（マウスの上下でこする）、離すと元の位置へ送る、左だけで声、[ ] でマウスの感度、
 //   Z（戦略）か X（会話）と数字で無線、Tab で成績、カスタムでは F3 で BOT の頭の中、倒れている間は E で早送り、Esc で一時停止、F11 で全画面
@@ -44,7 +44,7 @@ static GUNS: [&[u8]; WEAPONS] = [
 ];
 static FONT: &[u8] = include_bytes!("../../../build/fps/font.ttf");
 
-const MAPS: &str = "bomb/";
+const MAPS: &str = "appdata/bomb/"; // .kpkg からインストーラーが入れる
 const MAP: &str = ".map"; // マップのファイルの拡張子
 const LADDER: &str = "system/config/varm.txt"; // ランクマッチの順位と設定
 const MODELS: &str = "models.bin"; // 兵士の形（./dev.sh が作る）
@@ -127,7 +127,7 @@ impl Keys {
     }
 }
 
-// bomb/ にあるマップの名前
+// appdata/bomb/ にあるマップの名前
 fn maps() -> Vec<String> {
     let mut buf = vec![0; 16 * 1024];
     let mut names: Vec<String> = match kingy::read_dir(MAPS.trim_end_matches('/'), &mut buf) {
@@ -221,7 +221,7 @@ fn main() {
     let mut size = kingy::screen_size();
     let mut surface = kingy::surface().expect("no memory for the screen");
     let scratch = Sprite::read(include_bytes!("../../../build/fps/scratch.bin")).expect("scratch.bin is broken");
-    let art = Art::new(GUNS.map(|gun| Sprite::read(gun).expect("gun.bin is broken")), scratch, Models::read(&whole(&format!("{MAPS}{MODELS}")).expect("bomb/models.bin is missing")).expect("models.bin is broken"));
+    let art = Art::new(GUNS.map(|gun| Sprite::read(gun).expect("gun.bin is broken")), scratch, Models::read(&whole(&format!("{MAPS}{MODELS}")).expect("appdata/bomb/models.bin is missing")).expect("models.bin is broken"));
     let lang = if kingy::language() == Language::Japanese { Lang::Ja } else { Lang::En };
     let mut app = App::new(maps(), art, Font::read(FONT).expect("font.ttf is broken"), lang, PICTURES, View::fit(surface.width, surface.height));
     app.quality_off();
