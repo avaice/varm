@@ -4,21 +4,22 @@ cd "$(dirname "$0")"
 arch=${1:-x86_64}
 maps=(harbor ruins station_v3 christmas atrium yukibi)
 case "$arch" in
-    x86) target=i586-unknown-linux-musl ;;
-    x86_64) target=x86_64-unknown-linux-musl
+    x86) ;;
+    x86_64)
         maps+=(hospital_b1 hospital_low hospital_mid hospital_high hospital_opd) ;;
     *) echo "usage: ./kingy.sh [x86|x86_64]" >&2; exit 1 ;;
 esac
 ./dev.sh bake "${maps[@]}"
 ./dev.sh opening
 ./dev.sh song
-(cd platforms/kingy && cargo build --release --target "$target" -p bomb)
-objcopy="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/host: //p')/bin/rust-objcopy"
+# kingy-sdk は、Cargo.lock が固定した Kingy と同じコミットのものを使う
+rev=$(sed -n 's|^source = "git+https://github.com/avaice/kingy?branch=main#\(.*\)"$|\1|p' platforms/kingy/Cargo.lock)
+cargo install --quiet --git https://github.com/avaice/kingy --rev "$rev" --root build/kingy-sdk kingy-sdk
 out="build/kingy/$arch"
 mkdir -p "$out"
 stage=$(mktemp -d "$out/.package.XXXXXXXX")
 mkdir "$stage/bomb"
-"$objcopy" -O binary "platforms/kingy/target/$target/release/bomb" "$stage/bomb.bin"
+(cd platforms/kingy && ../../build/kingy-sdk/bin/kingy-sdk build --arch "$arch" --out "../../$stage" >/dev/null)
 for name in "${maps[@]}"; do
     cp "build/fps/$name.bin" "$stage/bomb/$name.map"
     cp "build/fps/$name.wire" "$stage/bomb/"

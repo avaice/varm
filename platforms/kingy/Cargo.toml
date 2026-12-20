@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-kingy = { path = "../../crates/kingy-sdk", features = ["heap"] }
+kingy = { git = "https://github.com/avaice/kingy", branch = "main", features = ["heap"] }
 varm = { path = "../../crates/varm" }
 
 [profile.dev]
