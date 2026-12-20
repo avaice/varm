@@ -30,7 +30,7 @@ dependencies = [
 [[package]]
 name = "kingy"
 version = "0.1.0"
-source = "git+https://github.com/avaice/kingy?branch=main#6f125ae499263bde8ce8ce0da2570f81c51c06c3"
+source = "git+https://github.com/avaice/kingy?branch=main#16100641e24b62d0e6f969c664ef3bb1619d2288"
 dependencies = [
  "linked_list_allocator",
 ]

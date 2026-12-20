@@ -28,3 +28,4 @@ cp build/fps/{models.bin,opening.bin,loading.pcm,loading-christmas.pcm} "$stage/
 if [ -d "$out/package" ]; then mv "$out/package" "$stage/previous"; fi
 mv "$stage" "$out/package"
 if [ -d "$out/package/previous" ]; then rm -rf "$out/package/previous"; fi
+build/kingy-sdk/bin/kingy-sdk package "$out/package/bomb.bin" --data "$out/package/bomb" --out "$out/bomb.kpkg" >/dev/null

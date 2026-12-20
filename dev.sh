@@ -52,7 +52,7 @@ build_bin() {
 
 # $1 のマップを焼く元のうち、$2 より新しいもの。模様は、マップが使うものだけを見る
 changed() {
-    find "$1" crates/tools/textures/materials.json crates/tools/src crates/varm/src/{scene,light,baked,squash,render,nav,player}.rs -type f -newer "$2" ! -name run.rs ! -name check.rs ! -name gun.rs ! -name models.rs ! -name minimap.rs ! -path '*/bin/models/*' ! -name threads.rs ! -name opening.rs ! -name 'speaker*.rs' ! -path '*/src/gpu/*' ! -name wire.rs
+    find "$1" crates/tools/textures/materials.json crates/tools/src crates/varm/src/{scene,light,baked,squash,render,nav,player}.rs -type f -newer "$2" ! -name run.rs ! -name check.rs ! -name gun.rs ! -name models.rs ! -name minimap.rs ! -path '*/bin/models/*' ! -name threads.rs ! -name opening.rs ! -name font.rs ! -name song.rs ! -name 'speaker*.rs' ! -path '*/src/gpu/*' ! -name wire.rs
     find crates/tools/textures -name '*.png' -newer "$2" | while read -r image; do
         ! grep -q "\"$(basename "$image" .png)\"" "$1" || echo "$image"
     done
@@ -100,11 +100,9 @@ if stale build/fps/models.bin crates/tools/src/bin/models.rs crates/tools/src/bi
     crates/tools/target/release/models build/fps/models.bin >&2
 fi
 font=tools/fonts/NotoSansJP.ttf
-if stale build/fps/font.ttf crates/tools/font.swift crates/varm/src/{app,chat,hud,people,radio}.rs platforms/kingy/src/main.rs crates/tools/src/bin/{run,bake}.rs crates/tools/src/trace.rs "$font"; then
-    if stale build/fps/bake-font crates/tools/font.swift; then
-        swiftc -O crates/tools/font.swift -o build/fps/bake-font
-    fi
-    build/fps/bake-font "$font" build/fps/font.ttf crates/varm/src/{app,chat,hud,people,radio}.rs platforms/kingy/src/main.rs crates/tools/src/bin/{run,bake}.rs crates/tools/src/trace.rs dev.sh >&2
+if stale build/fps/font.ttf crates/tools/src/bin/font.rs crates/varm/src/{app,chat,hud,people,radio}.rs platforms/kingy/src/main.rs crates/tools/src/bin/{run,bake}.rs crates/tools/src/trace.rs "$font"; then
+    build_bin font
+    crates/tools/target/release/font "$font" build/fps/font.ttf crates/varm/src/{app,chat,hud,people,radio}.rs platforms/kingy/src/main.rs crates/tools/src/bin/{run,bake}.rs crates/tools/src/trace.rs dev.sh >&2
 fi
 
 if [ "${1:-}" = "art" ]; then
@@ -129,7 +127,8 @@ song() {
     local out source
     while IFS=: read -r out source; do
         if stale "build/fps/$out.wav" "crates/varm/music/$source.mp3"; then
-            afconvert -f WAVE -d LEI16@48000 -c 2 "crates/varm/music/$source.mp3" "build/fps/$out.wav"
+            build_bin song
+            crates/tools/target/release/song "crates/varm/music/$source.mp3" "build/fps/$out.wav"
         fi
         # Kingy 版は、頭の 60 秒だけを音だけの形で読む
         if stale "build/fps/$out.pcm" "build/fps/$out.wav"; then
