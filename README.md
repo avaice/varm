@@ -41,5 +41,4 @@ rustup component add llvm-tools
 ./kingy.sh          # 64bit
 ./kingy.sh x86      # 32bit
 ```
-32bit:`--arch x86`
-Kingy 側で `VARM_DIR=../varm ./dev.sh` を実行してください
+`build/kingy/<arch>/bomb.kpkg` ができる。Kingy でこのファイルを開くとインストールできる。
