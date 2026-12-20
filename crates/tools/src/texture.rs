@@ -3,7 +3,6 @@ use crate::map::Material;
 use varm::math::{Vec3, v3};
 use varm::scene::Texture;
 use std::path::Path;
-use std::process::{Command, Stdio};
 
 // 画像を size × size の反射率にする
 fn read(path: &Path, size: usize) -> Result<Vec<Vec3>, String> {
@@ -60,18 +59,36 @@ pub fn white() -> (Texture, Vec3) {
 
 // 模様の色を、JPEG と PNG の小さい方にする。文字や無地は PNG の方が小さくて、にじまない
 pub fn pack(texture: &Texture) -> Vec<u8> {
-    let pixels: Vec<u32> = texture.colors().map(|[r, g, b]| 0xFF00_0000 | (r as u32) << 16 | (g as u32) << 8 | b as u32).collect();
+    let colors: Vec<[u8; 3]> = texture.colors().collect();
+    let pixels: Vec<u32> = colors.iter().map(|&[r, g, b]| 0xFF00_0000 | (r as u32) << 16 | (g as u32) << 8 | b as u32).collect();
     let png = canvas::encode_png(texture.size, texture.size, &pixels);
-    let jpeg = jpeg(&png).expect("sips が JPEG を作れません");
+    let jpeg = jpeg(texture.size, &colors);
     if png.len() <= jpeg.len() { png } else { jpeg }
 }
 
-fn jpeg(png: &[u8]) -> std::io::Result<Vec<u8>> {
-    let path = |kind: &str| std::env::temp_dir().join(format!("fps-texture-{}.{kind}", std::process::id()));
-    let (from, to) = (path("png"), path("jpg"));
-    std::fs::write(&from, png)?;
-    let status = Command::new("sips").args(["-s", "format", "jpeg", "-s", "formatOptions", "90"]).arg(&from).arg("--out").arg(&to).stdout(Stdio::null()).stderr(Stdio::null()).status()?;
-    let data = if status.success() { std::fs::read(&to) } else { Err(std::io::Error::other("sips")) };
-    let _ = (std::fs::remove_file(from), std::fs::remove_file(to));
-    data
+// 品質 90 のベースラインの JPEG（crates/image が読める形）
+fn jpeg(size: usize, colors: &[[u8; 3]]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let side = u16::try_from(size).expect("模様が大きすぎます");
+    jpeg_encoder::Encoder::new(&mut out, 90)
+        .encode(colors.as_flattened(), side, side, jpeg_encoder::ColorType::Rgb)
+        .expect("JPEG を作れません");
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    // 作った JPEG を、ゲームと同じ crates/image で読めて、元の色に近いこと
+    #[test]
+    fn jpeg_round_trip() {
+        let size = 64;
+        let colors: Vec<[u8; 3]> = (0..size * size).map(|i| [(i % size * 4) as u8, (i / size * 4) as u8, ((i * 7) % 256) as u8]).collect();
+        let image = image::decode(&super::jpeg(size, &colors), None).unwrap();
+        assert_eq!((image.width, image.height), (size as u32, size as u32));
+        let error: u32 = image.pixels.iter().zip(&colors).map(|(&p, c)| {
+            let got = [(p >> 16) as u8, (p >> 8) as u8, p as u8];
+            got.iter().zip(c).map(|(&a, &b)| a.abs_diff(b) as u32).sum::<u32>()
+        }).sum();
+        assert!(error / (size * size * 3) as u32 <= 6, "平均の差 {}", error / (size * size * 3) as u32);
+    }
 }
