@@ -12,6 +12,7 @@ pub struct Scan {
     open: Vec<f32>, // まわりの空き具合。0 で全部ふさがっている
     uv: Vec<[f32; 2]>,
     image: Paint,
+    rims: Vec<bool>, // 開いた縁のすぐ近くの点
 }
 
 // 色の絵。<名前> に画素を RGB で、<名前>.size に幅と高さを書いておく
@@ -103,6 +104,7 @@ pub struct Spot {
     pub normal: Vec3,
     pub open: f32,
     pub far: f32,
+    pub rim: f32, // 開いた縁への近さ（0〜1）
 }
 
 fn numbers(path: &Path) -> Vec<f32> {
@@ -132,7 +134,8 @@ impl Scan {
         let open = parallel(places.len().div_ceil(PIECE), |piece| {
             (piece * PIECE..((piece + 1) * PIECE).min(places.len())).map(|i| openness(&tree, places[i], normals[i], i, 16, 0.25)).collect::<Vec<f32>>()
         }).concat();
-        Scan { tree, faces, normals, open, uv, image }
+        let rims = rims(&places, &faces);
+        Scan { tree, faces, normals, open, uv, image, rims }
     }
 
     // 部位の形を、なめらかに曲げて元データに重ねる。返すのは、残ったずれ（真ん中の値、m）も
@@ -180,6 +183,7 @@ impl Scan {
             normal: normal * (1.0 / normal.length().max(1e-6)),
             open: (0..3).map(|i| self.open[face[i] as usize] * hit.part[i]).sum(),
             far: hit.far,
+            rim: (0..3).filter(|i| self.rims[face[*i] as usize]).map(|i| hit.part[i]).sum(),
         })
     }
 
@@ -257,4 +261,30 @@ pub fn openness(tree: &Tree, at: Vec3, normal: Vec3, index: usize, rays: usize, 
         !tree.blocked(from, x * (far * c) + y * (far * s) + normal * (1.0 - far * far).sqrt(), reach)
     }).count();
     open as f32 / rays as f32
+}
+
+// 点ごとの、開いた縁のすぐ近くか。体に触れていた物（鞄や、離した腕）を取り除いた所の縁には、触れていた物の色が染みている
+fn rims(places: &[Vec3], faces: &[[u32; 3]]) -> Vec<bool> {
+    const NEAR: f32 = 0.005;
+    use std::collections::{HashMap, HashSet};
+    let mut ids = HashMap::new();
+    let own: Vec<u32> = places.iter().map(|p| {
+        let next = ids.len() as u32;
+        *ids.entry([p.x, p.y, p.z].map(|v| (v * 100_000.0).round() as i32)).or_insert(next)
+    }).collect();
+    // 向きが逆の辺を持つ面がない辺が、縁になる
+    let mut sides: HashSet<(u32, u32)> = HashSet::new();
+    let edges = |face: &[u32; 3]| [0, 1, 2].map(|k| (own[face[k] as usize], own[face[(k + 1) % 3] as usize], face[k] as usize));
+    faces.iter().flat_map(edges).filter(|(a, b, _)| a != b).for_each(|(a, b, _)| { sides.insert((a, b)); });
+    let cell = |p: Vec3| [p.x, p.y, p.z].map(|v| (v / NEAR).floor() as i32);
+    let mut cells: HashMap<[i32; 3], Vec<Vec3>> = HashMap::new();
+    for (a, b, at) in faces.iter().flat_map(edges) {
+        if a != b && !sides.contains(&(b, a)) {
+            cells.entry(cell(places[at])).or_default().push(places[at]);
+        }
+    }
+    places.iter().map(|p| {
+        let [x, y, z] = cell(*p);
+        (0..27).filter_map(|i| cells.get(&[x + i % 3 - 1, y + i / 3 % 3 - 1, z + i / 9 - 1])).flatten().any(|q| (*q - *p).length() < NEAR)
+    }).collect()
 }

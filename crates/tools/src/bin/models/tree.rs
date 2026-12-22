@@ -75,6 +75,21 @@ pub fn blend(part: [f32; 3], [a, b, c]: [Vec3; 3]) -> Vec3 {
     a * part[0] + b * part[1] + c * part[2]
 }
 
+// from から dir へ進む線が三角形に当たる所までの長さと、2 番目と 3 番目の頂点の重み
+fn pierce(from: Vec3, dir: Vec3, [a, b, c]: [Vec3; 3]) -> Option<(f32, f32, f32)> {
+    let (ab, ac) = (b - a, c - a);
+    let p = dir.cross(ac);
+    let det = ab.dot(p);
+    if det.abs() < 1e-14 {
+        return None;
+    }
+    let s = from - a;
+    let u = s.dot(p) / det;
+    let q = s.cross(ab);
+    let v = dir.dot(q) / det;
+    (u >= 0.0 && v >= 0.0 && u + v <= 1.0).then(|| (ac.dot(q) / det, u, v))
+}
+
 impl Tree {
     pub fn new(corners: Vec<[Vec3; 3]>) -> Tree {
         let facing = corners.iter().map(|[a, b, c]| {
@@ -131,9 +146,15 @@ impl Tree {
         (d.dot(d) + turn * turn, Hit { face: face as usize, part, far: d.length() })
     }
 
-    // 選んだ面の中で、p に一番近い所
-    pub fn nearest_of(&self, faces: &[u32], p: Vec3, facing: Vec3) -> Option<Hit> {
-        faces.iter().map(|face| self.near(*face, p, facing)).min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, hit)| hit)
+    // 選んだ面の中で、p の代わりになる所。p を通って面に垂直な線が、out だけ外から deep だけ中までの間で当たる、一番外の所。なければ一番近い所。
+    // 減らした形の表面は、元の表面より奥にあることがあり、一番近い所を選ぶと、すぐ内側に隠れている物（前髪の裏など）の色を拾う
+    pub fn stand_in(&self, faces: &[u32], p: Vec3, facing: Vec3, out: f32, deep: f32) -> Option<Hit> {
+        let from = p + facing * out;
+        let outer = faces.iter().filter(|face| self.facing[**face as usize].dot(facing) > 0.3).filter_map(|face| {
+            let (far, u, v) = pierce(from, facing * -1.0, self.corners[*face as usize])?;
+            (far > 0.0 && far < out + deep).then(|| Hit { face: *face as usize, part: [1.0 - u - v, u, v], far })
+        }).min_by(|a, b| a.far.total_cmp(&b.far)).map(|hit| Hit { far: (hit.far - out).abs(), ..hit });
+        outer.or_else(|| faces.iter().map(|face| self.near(*face, p, facing)).min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, hit)| hit))
     }
 
     // p に一番近い所
@@ -195,19 +216,7 @@ impl Tree {
                 continue;
             }
             for face in &self.order[node.from as usize..(node.from + node.count) as usize] {
-                let [a, b, c] = self.corners[*face as usize];
-                let (ab, ac) = (b - a, c - a);
-                let p = dir.cross(ac);
-                let det = ab.dot(p);
-                if det.abs() < 1e-14 {
-                    continue;
-                }
-                let s = from - a;
-                let u = s.dot(p) / det;
-                let q = s.cross(ab);
-                let v = dir.dot(q) / det;
-                let t = ac.dot(q) / det;
-                if u >= 0.0 && v >= 0.0 && u + v <= 1.0 && t > 0.0 && t < far {
+                if let Some((t, ..)) = pierce(from, dir, self.corners[*face as usize]).filter(|hit| hit.0 > 0.0 && hit.0 < far) {
                     far = t;
                     if any {
                         return far;

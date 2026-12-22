@@ -42,7 +42,7 @@ pub(crate) struct Batch {
     dots: Vec<Dot>,
     pieces: Vec<Piece>,
     bands: Vec<Vec<[u32; 3]>>, // BAND 行ごとの、掛かっている三角形
-    lines: Vec<Vec<[u32; 2]>>, // BAND 行ごとの、輪郭になる辺
+    lines: Vec<Vec<[u32; 3]>>, // BAND 行ごとの、輪郭になる辺と、その面の残りの頂点
     front: Vec<bool>, // 今の形の面が、表を向いているか
     moved: Vec<[[f32; 4]; 3]>, // 動かした頂点
     spare: Vec<[u32; 3]>, // 並べ直すときに使う
@@ -215,7 +215,7 @@ impl Renderer {
                 }
                 // 向こう側に面のない辺は、部品のつなぎ目かもしれないので、線は引かず色だけなじませる
                 let (a, b) = if bone.mirror { (b, a) } else { (a, b) };
-                let line = [(start + a) as u32 | if sides[k] == EDGE { FLAT } else { 0 }, (start + b) as u32];
+                let line = [(start + a) as u32 | if sides[k] == EDGE { FLAT } else { 0 }, (start + b) as u32, start as u32 + face[(k + 2) % 3] as u32];
                 lines[from.max(0) as usize / BAND..=(to.min(height) - 1) as usize / BAND].iter_mut().for_each(|band| band.push(line));
             }
         }
@@ -519,10 +519,11 @@ unsafe fn triangle<L: Lanes>(batch: &Batch, face: &[u32; 3], (base, end): (i32, 
 }
 
 const GAP: f32 = 0.012; // 後ろの物がこれより（m）離れていれば、輪郭とみなす
+const INSIDE: f32 = 5.0; // 輪郭の色を取る所の、縁からの距離（画素）
 
 // 輪郭の辺を、外側の画素になじませる。三角形は、a から b へ進む向きの右にある
 #[inline(always)]
-unsafe fn edge<L: Lanes>(batch: &Batch, ends: &[u32; 2], (base, end): (i32, i32), width: i32, line: impl Fn(usize) -> (*mut u32, *mut u32)) {
+unsafe fn edge<L: Lanes>(batch: &Batch, ends: &[u32; 3], (base, end): (i32, i32), width: i32, line: impl Fn(usize) -> (*mut u32, *mut u32)) {
     let (a, b) = (&batch.dots[(ends[0] & !FLAT) as usize], &batch.dots[ends[1] as usize]);
     let place = |v: i32| v as f32 / 16.0;
     let (ax, ay, dx, dy) = (place(a.x), place(a.y), place(b.x - a.x), place(b.y - a.y));
@@ -546,11 +547,15 @@ unsafe fn edge<L: Lanes>(batch: &Batch, ends: &[u32; 2], (base, end): (i32, i32)
     let dark = if ends[0] & FLAT != 0 { 0.0 } else { piece.line };
     let half = 0.5 + dark * 0.5; // 線の太さの半分
     let Sheet { texels: picture, wide, tall, .. } = piece.sheet(0);
-    // 両端の色の平均
+    // 両端の色の平均。髪の束の縁には、模様に濃い影が描いてあることが多く、そのまま取ると黒い線になるので、少し面の内側の色を取る
+    let c = &batch.dots[ends[2] as usize];
+    let tall_face = ((place(c.x) - ax) * ty - (place(c.y) - ay) * tx).abs();
+    let inside = (INSIDE / tall_face.max(1.0)).min(0.35);
     let mut color = 0;
     for shift in [0, 8, 16] {
         let sum: u32 = [a, b].iter().map(|dot| {
-            let (u, v) = ((dot.uv[0] as i32 >> 4).clamp(0, wide - 1), (dot.uv[1] as i32 >> 4).clamp(0, tall - 1));
+            let at = |k: usize| (dot.uv[k] as f32 + (c.uv[k] as f32 - dot.uv[k] as f32) * inside) as i32 >> 4;
+            let (u, v) = (at(0).clamp(0, wide - 1), at(1).clamp(0, tall - 1));
             (picture[(v * wide + u) as usize] >> shift & 255) * dot.color[shift as usize / 8] as u32
         }).sum();
         color |= ((sum as f32 * (1.0 - dark) / (2.0 * 255.0 * 128.0)) as u32).min(255) << shift;
