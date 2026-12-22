@@ -4,6 +4,7 @@ extern crate alloc;
 
 pub mod actor;
 pub mod app;
+pub mod around;
 pub mod baked;
 pub mod body;
 pub mod bot;
@@ -15,6 +16,7 @@ pub mod emblem;
 pub mod game;
 pub mod grenade;
 mod figure;
+pub mod held;
 mod hud;
 mod inspect;
 mod lanes;

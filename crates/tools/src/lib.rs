@@ -1,3 +1,4 @@
+pub mod arms;
 mod bvh;
 pub mod clouds;
 #[cfg(all(feature = "gpu", any(target_os = "macos", target_os = "ios", windows)))]

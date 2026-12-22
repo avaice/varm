@@ -148,7 +148,8 @@ pub struct Simplifier {
 }
 
 impl Simplifier {
-    pub fn new(net: Net) -> Simplifier {
+    // every 点に 1 点を、面からのずれを測る点にする。細かい升目から作った形では、全部の点を調べなくても分かる
+    pub fn new(net: Net, every: usize) -> Simplifier {
         let count = net.places.len();
         let mut s = Simplifier { alive: vec![true; net.faces.len()], around: vec![Vec::new(); count], quadrics: vec![Quadric::default(); count], seeds: Vec::new(), crowds: vec![Vec::new(); net.faces.len()], versions: vec![0; count], heap: BinaryHeap::new(), net };
         let mut edges: HashMap<(u32, u32), [u32; 2]> = HashMap::new(); // 辺ごとの、印のない面と、ある面の数
@@ -177,7 +178,7 @@ impl Simplifier {
         for (i, (at, around)) in s.net.places.iter().zip(&s.around).enumerate() {
             let need = around.iter().map(|f| s.net.needs[*f as usize]).fold(0.0, f32::max);
             s.seeds.push((*at, need, around.iter().flat_map(|f| s.net.roots[*f as usize].iter().copied()).collect()));
-            if let Some(first) = around.first() {
+            if let Some(first) = around.first().filter(|_| i % every == 0) {
                 s.crowds[*first as usize].push(i as u32);
             }
         }

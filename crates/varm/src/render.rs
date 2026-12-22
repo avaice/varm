@@ -5,7 +5,8 @@ use crate::light::pack;
 use crate::math::{Camera, Vec3, small};
 use crate::figure::Batch;
 use crate::model::{Bone, Glow, Mesh};
-use crate::objects::{Held, Props, Tint};
+use crate::held::{Held, Mixed, Shine};
+use crate::objects::Props;
 use crate::scene::Scene;
 use crate::shade::Shade;
 use crate::sight::{KEEP, Linear, SKY, Setup, Shapes, Sight, stretches};
@@ -71,7 +72,7 @@ pub trait Draw {
     fn smoke(&mut self, camera: &Camera, at: Vec3, radius: f32, color: Vec3, cover: f32, age: f32, workers: &impl Workers);
     fn streak(&mut self, camera: &Camera, from: Vec3, to: Vec3, width: f32, color: Vec3);
     fn flash(&mut self, at: (f32, f32), size: f32, turn: f32, power: f32);
-    fn held(&mut self, gun: &Held, shift: (f32, f32), zoom: f32, tint: Tint, turn: u8);
+    fn held(&mut self, gun: &Held, shift: (f32, f32), zoom: f32, shine: &Shine, turn: u8);
 }
 
 impl Draw for Renderer {
@@ -91,7 +92,7 @@ impl Draw for Renderer {
     fn smoke(&mut self, camera: &Camera, at: Vec3, radius: f32, color: Vec3, cover: f32, age: f32, workers: &impl Workers) { Renderer::smoke(self, camera, at, radius, color, cover, age, workers) }
     fn streak(&mut self, camera: &Camera, from: Vec3, to: Vec3, width: f32, color: Vec3) { Renderer::streak(self, camera, from, to, width, color) }
     fn flash(&mut self, at: (f32, f32), size: f32, turn: f32, power: f32) { Renderer::flash(self, at, size, turn, power) }
-    fn held(&mut self, gun: &Held, shift: (f32, f32), zoom: f32, tint: Tint, turn: u8) { Renderer::held(self, gun, shift, zoom, tint, turn) }
+    fn held(&mut self, gun: &Held, shift: (f32, f32), zoom: f32, shine: &Shine, turn: u8) { Renderer::held(self, gun, shift, zoom, shine, turn) }
 }
 
 pub struct Renderer {
@@ -108,6 +109,7 @@ pub struct Renderer {
     store: Store,
     pub(crate) props: Option<Box<Props>>, // 使っている間だけ None
     pub(crate) batch: Batch,
+    pub(crate) held: Vec<Mixed>, // 手に持った物の、今の明るさで混ぜた絵。新しい順
 }
 
 impl Renderer {
@@ -128,6 +130,7 @@ impl Renderer {
             store: Store::new(scene, limit, cpu),
             props: Some(Box::new(Props::new())),
             batch: Batch::default(),
+            held: Vec::new(),
         };
         renderer.resize(width, height);
         renderer

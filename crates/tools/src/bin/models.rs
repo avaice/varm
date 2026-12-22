@@ -1,20 +1,31 @@
 // 兵士と爆弾の形を三角形にして、ゲームが描くデータにする
 //   models <出力.bin>
+#[path = "models/carve.rs"]
+mod carve;
 #[path = "models/cast.rs"]
 mod cast;
+#[path = "models/parallel.rs"]
+mod parallel;
 #[path = "models/props.rs"]
 mod props;
 #[path = "models/shape.rs"]
 #[allow(dead_code)] // 残りは opening が使う
 mod shape;
-#[path = "models/solid.rs"]
-mod solid;
+#[path = "models/sheet.rs"]
+mod sheet;
+#[path = "models/simplify.rs"]
+#[allow(dead_code)] // 残りは lods が使う
+mod simplify;
+#[path = "models/tree.rs"]
+#[allow(dead_code)]
+mod tree;
+#[path = "models/unwrap.rs"]
+mod unwrap;
 
 use shape::Shape;
-use solid::Solid;
-use varm::body::{HIP, KNEE, WAIST};
+use varm::body::{HIP, KNEE};
 use varm::cast::*;
-use varm::math::{Vec3, v3};
+use varm::math::v3;
 use varm::model::{HIT, LEVELS, Mesh, Models, Part};
 
 // 人物の形（cast/<名前>.kpc、cast/detail.py が書く）。部位と表情を、段階ごとに並べたもの
@@ -61,15 +72,11 @@ fn knee(part: &mut Part, height: f32, tilt: f32) {
 
 fn build() -> Models {
     let mut models = Models((0..TABLE_COUNT).map(|_| Part::default()).collect());
+    const PROPS: [(usize, fn() -> Part); 3] = [(BOMB, props::bomb), (HELD, props::rifle), (TABLE, props::table)];
+    for ((place, _), part) in PROPS.iter().zip(parallel::parallel(PROPS.len(), |i| PROPS[i].1())) {
+        models.0[*place] = part;
+    }
     for level in 0..LEVELS {
-        let make = |draw: fn(&mut Solid), origin: Vec3| {
-            let mut solid = Solid::new(level);
-            draw(&mut solid);
-            solid.finish(origin)
-        };
-        models.0[BOMB][level] = make(props::bomb, Vec3::default());
-        models.0[HELD][level] = make(props::rifle, WAIST);
-        models.0[TABLE][level] = make(props::table, WAIST);
         models.0[THIGH][level] = thigh([20, 14, 9, 6][level]);
     }
     models.0[THIGH][HIT] = thigh(7);
@@ -101,6 +108,9 @@ fn main() -> Result<(), String> {
                 + 2 * (models.thigh(who, level).faces.len() + n(SHIN) + n(SHOE)) + n(FACE)
         });
         println!("{who:?}: 三角形 {counts:?}");
+    }
+    for (name, prop) in [("爆弾", BOMB), ("小銃", HELD), ("ターンテーブル", TABLE)] {
+        println!("{name}: 三角形 {:?}", std::array::from_fn::<_, LEVELS, _>(|level| models.0[prop][level].faces.len()));
     }
     let data = models.write();
     std::fs::write(&path, &data).map_err(|e| format!("{path}: {e}"))?;

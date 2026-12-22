@@ -227,3 +227,18 @@ impl Tree {
         far
     }
 }
+
+// 点のまわりの、reach（m）までの空き具合を、rays 本の光線で調べる。向きは、点ごとに回してばらつかせる
+pub fn openness(tree: &Tree, at: Vec3, normal: Vec3, index: usize, rays: usize, reach: f32) -> f32 {
+    let side = if normal.y.abs() < 0.9 { v3(0.0, 1.0, 0.0) } else { v3(1.0, 0.0, 0.0) };
+    let x = side.cross(normal).unit();
+    let y = normal.cross(x);
+    let spin = (index as u32).wrapping_mul(0x9E37_79B9) as f32 / 4_294_967_296.0;
+    let from = at + normal * 0.0015;
+    let open = (0..rays).filter(|i| {
+        let far = ((*i as f32 + 0.5) / rays as f32).sqrt();
+        let (s, c) = (*i as f32 * 2.399_963 + spin * std::f32::consts::TAU).sin_cos();
+        !tree.blocked(from, x * (far * c) + y * (far * s) + normal * (1.0 - far * far).sqrt(), reach)
+    }).count();
+    open as f32 / rays as f32
+}

@@ -1,5 +1,5 @@
 // 動く物の形（model::Mesh）を塗る。頂点を 4 つずつ画面に写して光を当て、三角形を 4 画素ずつ塗り、最後に輪郭をなめらかにする
-use crate::cast::{ROSE, SHINE, SKIN};
+use crate::cast::{ACCENT, ROSE, SHINE, SKIN};
 use crate::lanes::{Job, Lanes};
 use crate::light::{MAX, cbrt};
 use crate::math::{Camera, Vec3, v3};
@@ -138,7 +138,8 @@ impl Renderer {
         let turn = |v: Vec3| v3(right.dot(v), bone.up.dot(v), bone.forward.dot(v)) * (1.0 / 127.0);
         let mut paints = [[0.0; 4]; 32];
         for (stuff, paint) in paints.iter_mut().enumerate().take(SHINE.len()) {
-            let color = if painted { v3(1.0, 1.0, 1.0) } else { colors[stuff] };
+            // 模様のある形では、色は模様が持つ。人物の色を付ける所だけは、模様に掛ける
+            let color = if painted && stuff != ACCENT as usize { v3(1.0, 1.0, 1.0) } else { colors[stuff] };
             *paint = [color.x, color.y, color.z, SHINE[stuff]];
         }
         let start = dots.len();

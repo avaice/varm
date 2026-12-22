@@ -43,17 +43,22 @@ pub struct Texture {
     pub size: usize,
     pub bump: f32, // 凹凸の強さ
     pub skin: Skin,
+    pub tone: Vec3, // 平均の反射率
     pub texels: Vec<u32>,
 }
 
 impl Texture {
     // 高さは、明るい所を高いとみなして作る。ファイルには色だけを入れる
     pub fn new(size: usize, bump: f32, skin: Skin, colors: impl Iterator<Item = [u8; 3]>) -> Texture {
-        let texels = colors.map(|[r, g, b]| {
+        let texels: Vec<u32> = colors.map(|[r, g, b]| {
             let high = (r as u32 * 77 + g as u32 * 150 + b as u32 * 29) >> 8;
             high << 24 | (r as u32) << 16 | (g as u32) << 8 | b as u32
         }).collect();
-        Texture { size, bump, skin, texels }
+        // 平均は、とびとびに拾った画素で見積もる
+        let part = |v: u32| (v & 255) as f32 / 255.0;
+        let some = texels.iter().step_by(67).map(|p| [p >> 16, p >> 8, *p].map(part)).map(|[r, g, b]| v3(r * r * r, g * g * g, b * b * b));
+        let tone = some.fold(Vec3::default(), |sum, color| sum + color) * (1.0 / texels.len().div_ceil(67).max(1) as f32);
+        Texture { size, bump, skin, tone, texels }
     }
 
     pub fn colors(&self) -> impl Iterator<Item = [u8; 3]> + '_ {
@@ -62,7 +67,7 @@ impl Texture {
 
     // 半分に縮めたもの。1 画素なら None
     pub fn half(&self) -> Option<Texture> {
-        (self.size > 1).then(|| Texture { size: self.size / 2, bump: self.bump * 0.5, skin: self.skin, texels: Cpu::detect().run(Half(self)) })
+        (self.size > 1).then(|| Texture { size: self.size / 2, bump: self.bump * 0.5, skin: self.skin, tone: self.tone, texels: Cpu::detect().run(Half(self)) })
     }
 
     // data は JPEG か PNG
@@ -571,20 +576,31 @@ impl Scene {
         })
     }
 
+    // p から dir の向きに見える面の番号と、そこに当たっている光
+    fn lit_at(&self, p: Vec3, dir: Vec3) -> Option<(usize, Vec3)> {
+        let hit = self.trace(p, dir, 100.0)?;
+        let (face, s, t) = self.face_at(p + dir * hit.far, hit.normal)?;
+        let cell = |v: f32| (v.max(0.0) * CELLS as f32 + 0.5) as usize;
+        let light = baked::light(self, &self.faces[face], cell(s), cell(t));
+        let [r, g, b] = core::array::from_fn(|c| (light[c] + light[c + 3] + light[c + 6]) as f32 / (3.0 * 65536.0));
+        Some((face, v3(r, g, b)))
+    }
+
     // p のあたりの明るさ。真下の床に当たっている光から見積もる
     pub fn light_at(&self, p: Vec3) -> Vec3 {
-        let down = v3(0.0, -1.0, 0.0);
-        let found = self.trace(p, down, 100.0).and_then(|hit| {
-            let (face, s, t) = self.face_at(p + down * hit.far, hit.normal)?;
-            let cell = |v: f32| (v.max(0.0) * CELLS as f32 + 0.5) as usize;
-            let light = baked::light(self, &self.faces[face], cell(s), cell(t));
-            Some(core::array::from_fn::<f32, 3, _>(|c| (light[c] + light[c + 3] + light[c + 6]) as f32 / (3.0 * 65536.0)))
-        });
         // 直射日光の当たる床は明るすぎるので、上を抑える
-        found.map_or(v3(0.5, 0.5, 0.5), |[r, g, b]| {
-            let top = r.max(g).max(b);
-            v3(r, g, b) * if top > 1.0 { (1.0 + libm::logf(top) * 0.35) / top } else { 1.0 }
+        self.lit_at(p, v3(0.0, -1.0, 0.0)).map_or(v3(0.5, 0.5, 0.5), |(_, light)| {
+            let top = light.x.max(light.y).max(light.z);
+            light * if top > 1.0 { (1.0 + libm::logf(top) * 0.35) / top } else { 1.0 }
         })
+    }
+
+    // p から dir の向きに見える、だいたいの色。模様は平均の色とみなす
+    pub fn glance(&self, p: Vec3, dir: Vec3) -> Vec3 {
+        match self.lit_at(p, dir) {
+            Some((face, light)) => self.textures[self.faces[face].texture].tone * light + self.faces[face].emit,
+            None => self.sky.color(dir, self.sun),
+        }
     }
 
     // 面の光が、最後まで揃っているか

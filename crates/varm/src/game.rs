@@ -1,16 +1,17 @@
 // 対戦の進行。5 対 5 で、爆弾を置く側と守る側に分かれてラウンドを重ねる。TDM では倒されても生き返り、倒した数を競う
+use crate::around::Around;
 use crate::actor::{Actor, FLASH};
 use crate::body::{Body, Place};
 use crate::cast::{self, Appearance, CAST, Expression};
 use crate::bot::{Brain, Post, flat};
 use crate::chat::{Chat, Tone, Topic};
 use crate::effects::{Dice, Effects};
+use crate::held::{Held, Shine};
 use crate::grenade::{self, Grenade, Smoke, Toss, Tossed};
 use crate::math::{Camera, Vec3, v3};
 use crate::mind::Mind;
 use crate::model::{Bone, Glow, Models};
 use crate::nav::{Nav, covered, sees, walled};
-use crate::objects::{Held, Tint};
 use crate::player::{Input, Player, SPEED};
 use crate::radio::{Area, Radio, Say};
 use crate::render::Draw;
@@ -208,6 +209,7 @@ pub struct Game {
     pub swapped: f32, // その武器に持ち替えてからの秒数
     stride: f32,
     light: Vec3,
+    around: Around, // 手に持った物に映る、まわりの明るさ
     fired: bool,
     pub noises: Vec<Noise>, // この周で鳴った音
     pub scratch: f32, // 盤を押さえた位置からの移動量（8 分音符単位）
@@ -328,6 +330,7 @@ impl Game {
             swapped: f32::MAX,
             stride: 0.0,
             light: v3(0.5, 0.5, 0.5),
+            around: Around::default(),
             fired: false,
             noises: Vec::new(),
             haptics: Haptics::default(),
@@ -437,6 +440,7 @@ impl Game {
         self.greet();
         self.watched = self.me.unwrap_or(self.watched);
         self.light = scene.light_at(self.actors[self.watched].chest());
+        self.around = Around::default();
     }
 
     // TDM で生き返らせる。敵から見えず、なるべく遠い所に出す
@@ -476,6 +480,7 @@ impl Game {
             (self.dead, self.badge) = (0.0, None);
             self.hurt.clear();
             self.light = scene.light_at(self.actors[i].chest());
+            self.around = Around::default();
         }
     }
 
@@ -1461,6 +1466,7 @@ impl Game {
         self.stride += actor.player.pace() * seconds * 8.5;
         let light = scene.light_at(actor.player.at + v3(0.0, 1.0, 0.0));
         self.light = self.light + (light - self.light) * (seconds * 6.0).min(1.0);
+        self.around.update(scene, actor.player.eye(), seconds);
     }
 
     // 次の味方の目に移る
@@ -1582,15 +1588,18 @@ impl Game {
             let (unit, muzzle) = (gun.sprite.unit, gun.sprite.muzzle);
             renderer.flash((muzzle.0 / unit * zoom + shift.0, muzzle.1 / unit * zoom + shift.1), 0.17, self.flash_turn, flash);
         }
-        let fire = v3(1.5, 0.95, 0.45) * flash;
         let light = v3(self.light.x.clamp(0.16, 1.5), self.light.y.clamp(0.16, 1.5), self.light.z.clamp(0.16, 1.5));
+        // 銃の明かりは、撃った瞬間の火。ターンテーブルの明かりは、点いたままのランプ
+        let fire = v3(1.5, 0.95, 0.45) * flash;
+        let lamp = if actor.weapon.gun() { fire * 6.0 } else { v3(1.0, 1.0, 1.0) };
+        let shine = Shine { all: light + fire * 0.2, lobes: self.around.lobes(&camera, scene.sun), lamp };
         let turn = (self.record * 256.0) as i32 as u8;
-        renderer.held(gun, shift, zoom, Tint::new(light + fire), turn);
+        renderer.held(gun, shift, zoom, &shine, turn);
         if actor.weapon == Weapon::Turntable {
             // 盤の左手前で、回転の接線に沿って手を動かす
             let offset = 0.090 * self.scratch.clamp(-1.5, 1.5);
             let hand = (shift.0 - offset, shift.1 - offset * 0.65);
-            renderer.held(&art.scratch, hand, zoom, Tint::new(light), 0);
+            renderer.held(&art.scratch, hand, zoom, &shine, 0);
         }
     }
 

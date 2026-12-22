@@ -1,6 +1,6 @@
 // 人物の元データ（cast/detail.py が、大きさを合わせて腕を構えさせた、数百万の三角形）。色と、細かい凹凸の陰を読む
 use super::parallel::parallel;
-use super::tree::{Tree, blend};
+use super::tree::{Tree, blend, openness};
 use std::path::Path;
 use varm::math::{Vec3, v3};
 use varm::model::{Atlas, Bone, Mesh};
@@ -246,21 +246,6 @@ fn solve(mut a: [[f64; 6]; 6], mut b: [f64; 6]) -> [f64; 6] {
         x[i] = (b[i] - (i + 1..6).map(|j| a[i][j] * x[j]).sum::<f64>()) / a[i][i];
     }
     x
-}
-
-// 点のまわりの、reach（m）までの空き具合を、rays 本の光線で調べる。向きは、点ごとに回してばらつかせる
-pub fn openness(tree: &Tree, at: Vec3, normal: Vec3, index: usize, rays: usize, reach: f32) -> f32 {
-    let side = if normal.y.abs() < 0.9 { v3(0.0, 1.0, 0.0) } else { v3(1.0, 0.0, 0.0) };
-    let x = side.cross(normal).unit();
-    let y = normal.cross(x);
-    let spin = (index as u32).wrapping_mul(0x9E37_79B9) as f32 / 4_294_967_296.0;
-    let from = at + normal * 0.0015;
-    let open = (0..rays).filter(|i| {
-        let far = ((*i as f32 + 0.5) / rays as f32).sqrt();
-        let (s, c) = (*i as f32 * 2.399_963 + spin * std::f32::consts::TAU).sin_cos();
-        !tree.blocked(from, x * (far * c) + y * (far * s) + normal * (1.0 - far * far).sqrt(), reach)
-    }).count();
-    open as f32 / rays as f32
 }
 
 // 点ごとの、開いた縁のすぐ近くか。体に触れていた物（鞄や、離した腕）を取り除いた所の縁には、触れていた物の色が染みている
