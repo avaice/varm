@@ -24,7 +24,7 @@ use std::sync::Arc;
 use tree::{Tree, blend};
 use unwrap::{Layout, Spots, unwrap};
 use varm::body::{ANKLE, HIP, KNEE, NECK, WAIST};
-use varm::cast::{FACE, FACES, HAIR, HEAD, KNOT, LIGHT_HAIR, LOCKS, PARTS, SHIN, SKIN};
+use varm::cast::{FACE, FACES, HAIR, HEAD, KNOT, LIGHT_HAIR, LOCKS, PARTS, SHIN, SKIN, UPPER};
 use varm::math::{Vec3, v3};
 use varm::model::{Atlas, Corner, HIT, LEVELS, Mesh, Part};
 
@@ -33,6 +33,9 @@ const STEPS: [(f32, usize); LEVELS] = [(0.0, 1536), (0.0016, 1024), (0.0044, 512
 const WIDER: f32 = 1.125; // 表情の絵が覆う範囲。元の絵の何倍か（cast/enlarge.py の widen と同じ）
 const DARK: f32 = 0.5; // 元データの細かい凹凸の陰を、どれだけ付けるか
 const SKIN_DARK: f32 = 0.15; // 顔の肌は、細かい陰が汚れに見えるので、ごく薄くする
+const SOFT: f32 = 0.022; // 顎と首の肌の法線を、いつもならす広さ（m）
+const FACE_SOFT: f32 = 0.006; // 表情の絵を貼る面では、鼻筋を残すために狭くする
+const ODD: f32 = 10.0; // 細かくした模様の色が、今の形の模様のすぐ近くにある色から、はみ出してよい量
 const STRAND: f32 = 12.0; // 髪に足す元データの細かさの、色の差の限り。形が元データとぴったりは合わないので、奥の肌や影の色を拾うことがある
 
 struct Person {
@@ -40,6 +43,7 @@ struct Person {
     trees: Vec<Tree>,
     painted: Vec<bool>, // 頭の面のうち、表情の絵を貼る物
     held: Vec<bool>, // 頭の面のうち、近くで見る段階では動かさない物
+    under: usize, // 頭の面のうち、これより後ろの番号は、浮かせる前の所に残した面。元の形のまま使う段階でだけ使う
     masks: Vec<(Mesh, Tree)>, // 元の形の、表情ごとの面。頭から少し浮かせてある。閉じたまぶたを平らに見せるなど、法線は表情ごとに違うことがある
     rough: Paint, // 今の形の模様
     fine: Paint, // それを細かくした物
@@ -47,6 +51,7 @@ struct Person {
     needs: Vec<Vec<f32>>, // 部位の面ごとの大事さ
     hits: Vec<Mesh>, // 弾を当てる形
     tiles: Vec<Tile>,
+    chin: Vec<(Vec3, [f32; 3], f32)>, // 顔の前の側の肌の、細かく分けた点ごとの、位置と色と面積
     scan: Scan,
     warps: Vec<Warp>, // 部位の形を、元データに重ねる動かし方
 }
@@ -145,8 +150,9 @@ fn grow(mesh: &Mesh) -> Tree {
 
 // 表情の絵を貼る面を分けた頭と、面ごとの、その面かどうかと、動かしてはいけないかどうか。元の形では、頭の面を写して 1.5mm ほど浮かせた面に貼っている。
 // 2 枚重ねのまま減らすと、下の面が前へ出て、閉じた目の上に開いた目が透けるので、頭の面そのものを浮かせた所へ動かして貼る。
+// 動かすと、触れているだけの毛束との間に隙間が開くので、減らさない段階のために、動かす前の面も後ろに足しておく。最後に返すのは、その前までの面の数。
 // ends は、まつ毛の端が表情の面の外へ出ている、頭の面の番号
-fn swap(head: &Mesh, mask: &Mesh, ends: &[usize]) -> (Mesh, Vec<bool>, Vec<bool>) {
+fn swap(head: &Mesh, mask: &Mesh, ends: &[usize]) -> (Mesh, Vec<bool>, Vec<bool>, usize) {
     const DEEP: f32 = 0.008; // 重なっているとみなす、奥行きの差
     let net = Net::new(head, &|_| false, &|_| 1.0);
     let nearest = |c: &Corner| (0..net.places.len()).min_by(|a, b| (net.places[*a] - c.at).length().total_cmp(&(net.places[*b] - c.at).length())).expect("頭がありません") as u32;
@@ -188,6 +194,7 @@ fn swap(head: &Mesh, mask: &Mesh, ends: &[usize]) -> (Mesh, Vec<bool>, Vec<bool>
     }).collect();
     let raised: HashMap<u32, Vec3> = mask.corners.iter().zip(&twins).filter(|(c, twin)| near(c, **twin)).map(|(c, twin)| (*twin, c.at)).collect();
     let mut corners: Vec<Corner> = head.corners.iter().zip(&own).map(|(c, own)| Corner { at: *raised.get(own).unwrap_or(&c.at), ..*c }).collect();
+    let moved: Vec<[u16; 3]> = head.faces.iter().zip(&marks).filter(|(f, mark)| mark.is_none() || f.iter().any(|i| raised.contains_key(&own[*i as usize]))).map(|(f, _)| *f).collect();
     let (mut faces, mut marks): (Vec<[u16; 3]>, Vec<(bool, bool)>) = head.faces.iter().zip(marks).filter_map(|(f, mark)| Some((*f, mark?))).unzip();
     if plates {
         let from = corners.len() as u16;
@@ -197,8 +204,56 @@ fn swap(head: &Mesh, mask: &Mesh, ends: &[usize]) -> (Mesh, Vec<bool>, Vec<bool>
             marks.push((true, true));
         }
     }
+    let (count, from) = (faces.len(), corners.len() as u16);
+    corners.extend(&head.corners);
+    faces.extend(moved.iter().map(|face| face.map(|i| i + from)));
+    marks.resize(faces.len(), (false, false));
     let (painted, held) = marks.into_iter().unzip();
-    (Mesh::new(corners, faces), painted, held)
+    (Mesh::new(corners, faces), painted, held, count)
+}
+
+// 頭には、首の隙間を隠す栓が付いている。胴の首とほとんど同じ太さなので、頭が少し動くと 2 枚が交互に見えて、縦の縞になる。
+// 下へ行くほど細くして、いつも胴の首の中に隠れるようにする
+fn slim(head: &mut Mesh) {
+    for c in head.corners.iter_mut().filter(|c| c.at.x.hypot(c.at.z) < 0.045 && ![HAIR, LIGHT_HAIR].contains(&c.stuff)) {
+        let thin = 1.0 - 0.32 * ((0.022 - c.at.y) / 0.035).clamp(0.0, 1.0);
+        c.at = v3(c.at.x * thin, c.at.y, c.at.z * thin);
+    }
+}
+
+// 三角形を 4mm ほどに分けた、それぞれの真ん中と、面積を掛けた法線と、模様の上の位置
+fn fine([a, b, c]: [&Corner; 3]) -> Vec<(Vec3, Vec3, [f32; 2])> {
+    let (side, other) = (b.at - a.at, c.at - a.at);
+    let count = (side.length().max(other.length()).max((c.at - b.at).length()) / 0.004).ceil().max(1.0) as usize;
+    let area = side.cross(other).length() * 0.5 / (count * count) as f32;
+    (0..count).flat_map(|i| (0..count - i).flat_map(move |j| [(i, j, 1.0 / 3.0), (i, j, 2.0 / 3.0)])).filter(|(i, j, half)| *half < 0.5 || i + j + 1 < count).map(|(i, j, half)| {
+        let (s, t) = ((i as f32 + half) / count as f32, (j as f32 + half) / count as f32);
+        let part = [1.0 - s - t, s, t];
+        let uv = [0, 1].map(|k| (a.uv[k] as f32 * part[0] + b.uv[k] as f32 * part[1] + c.uv[k] as f32 * part[2]) / 65535.0);
+        (blend(part, [a.at, b.at, c.at]), blend(part, [a.normal, b.normal, c.normal]).unit() * area, uv)
+    }).collect()
+}
+
+// 顔の前の側か。耳や首の後ろを除く
+fn front(p: Vec3) -> bool {
+    p.x.abs() < 0.07 && p.z > 0.02
+}
+
+// 顔の前の側の肌の色を集める。髪や口の色は入れない
+fn chin(head: &Mesh, painted: &[bool], rough: &Paint, (mask, _): &(Mesh, Tree)) -> Vec<(Vec3, [f32; 3], f32)> {
+    let gather = |mesh: &Mesh, paint: &Paint, keep: &dyn Fn(usize) -> bool| -> Vec<(Vec3, [f32; 3], f32)> {
+        mesh.faces.iter().enumerate().filter(|(i, _)| keep(*i)).flat_map(|(_, f)| fine(f.map(|i| &mesh.corners[i as usize]))).filter(|(at, ..)| front(*at)).map(|(at, normal, uv)| (at, paint.sample(uv), normal.length())).collect()
+    };
+    let bare = |f: &[u16; 3]| f.iter().all(|i| head.corners[*i as usize].stuff == SKIN);
+    let mut found = gather(head, rough, &|i| !painted[i] && bare(&head.faces[i]));
+    found.extend(gather(mask, &Paint::of(mask.atlas.as_ref().expect("表情の絵がありません")), &|_| true));
+    let usual = [0, 1, 2].map(|k| {
+        let mut values: Vec<f32> = found.iter().map(|spot| spot.1[k]).collect();
+        values.sort_unstable_by(f32::total_cmp);
+        values[values.len() / 2]
+    });
+    found.retain(|(_, color, _)| (0..3).all(|k| (color[k] - usual[k]).abs() < 45.0));
+    found
 }
 
 // 上から来る空の光の、面の向きによる強さ。figure.rs の Throw と同じ式
@@ -215,9 +270,9 @@ impl Person {
         let faces = parts.split_off(FACE);
         parts.extend(thigh);
         let ends: Vec<usize> = std::fs::read(scan.join("ends")).expect("ends がありません").chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize).collect();
-        let (head, painted, held) = swap(&parts[HEAD], &faces[0], &ends);
+        let (head, painted, held, under) = swap(&parts[HEAD], &faces[0], &ends);
         let tiles = FACES.iter().map(|face| Tile::new(&faces[0], *face as usize)).collect();
-        let masks = faces.into_iter().map(|face| {
+        let masks: Vec<(Mesh, Tree)> = faces.into_iter().map(|face| {
             let tree = grow(&face);
             (face, tree)
         }).collect();
@@ -233,12 +288,28 @@ impl Person {
             warp
         });
         parts[HEAD] = head;
+        slim(&mut parts[HEAD]);
+        let chin = chin(&parts[HEAD], &painted, &rough, &masks[0]);
         let trees: Vec<Tree> = parts.iter().map(grow).collect();
         let mut needs: Vec<Vec<f32>> = trees.iter().map(need).collect();
         // 顔は一番よく見られるので、鼻筋や頬の丸みを残す
         needs[HEAD].iter_mut().zip(&painted).filter(|(_, painted)| **painted).for_each(|(need, _)| *need = need.max(1.0) * 4.0);
         let crisp = parts.iter().map(crisp).collect();
-        Person { parts, trees, painted, held, masks, rough, fine, crisp, tiles, scan, warps, needs, hits }
+        Person { parts, trees, painted, held, under, masks, rough, fine, crisp, tiles, chin, scan, warps, needs, hits }
+    }
+
+    // 顎や額の肌に残った、元データの薄い汚れ（小さな灰色の四角など）を、まわりの肌の色にならす。はっきり違う色は残す
+    fn clean(&self, at: Vec3, color: [f32; 3]) -> [f32; 3] {
+        let (sum, all) = self.chin.iter().fold(([0.0; 3], 1e-9), |(sum, all), (spot, color, area)| {
+            let weight = (1.0 - (*spot - at).dot(*spot - at) / (SOFT * SOFT)).max(0.0) * area;
+            ([0, 1, 2].map(|k| sum[k] + color[k] * weight), all + weight)
+        });
+        if all < 1e-5 {
+            return color;
+        }
+        let around = sum.map(|v| v / all);
+        let off = (0..3).map(|k| (color[k] - around[k]).abs()).fold(0.0, f32::max);
+        [0, 1, 2].map(|k| around[k] + (color[k] - around[k]) * ((off - 35.0) / 20.0).clamp(0.0, 1.0))
     }
 
     // 部位の形の上の点に、色を写す。facing は面の向き、smooth は描くときの法線、roots は元の形の対応する面
@@ -252,13 +323,17 @@ impl Person {
             let (corners, crisp, hit) = hit(*p);
             let uv = [0, 1].map(|k| (0..3).map(|i| corners[i].uv[k] as f32 / 65535.0 * hit.part[i]).sum());
             // 模様が押し縮められた所は、細かくした模様だと、画素の間に作られた線が大きく引き伸ばされる
-            let (fine, rough) = (self.fine.sample(uv), self.rough.sample(uv));
-            [0, 1, 2].map(|k| rough[k] + (fine[k] - rough[k]) * crisp)
+            let (fine, rough, range) = (self.fine.sample(uv), self.rough.sample(uv), self.rough.range(uv));
+            // 細かくした模様に、今の形の模様のすぐ近くにない色が出ていたら、使わない
+            [0, 1, 2].map(|k| rough[k] + (fine[k].clamp(range[k].0 - ODD, range[k].1 + ODD) - rough[k]) * crisp)
         }).fold([0.0; 3], |sum, color| [0, 1, 2].map(|k| sum[k] + color[k] / points.len() as f32));
         let (corners, crisp, hit) = hit(middle);
         let skin = (0..3).filter(|i| corners[*i].stuff == SKIN).map(|i| hit.part[i]).sum::<f32>() > 0.5;
         // 顔と髪の色は、いつも今の形の模様から取る
         let face = part == HEAD || part == LOCKS;
+        // 材質は色で決めてあるので、汚れの所だけ布になっていることがある
+        let bare = part == HEAD && corners.iter().any(|c| c.stuff == SKIN) && corners.iter().all(|c| ![HAIR, LIGHT_HAIR].contains(&c.stuff)) && front(middle);
+        let base = if bare { self.clean(middle, base) } else { base };
         let mut out = Dab { part, at: middle, base, crisp: if face { 1.0 } else { crisp }, skin: part == HEAD && skin, hair: face && !skin, ..Dab::default() };
         let (facing_whole, smooth) = (warp.turn(facing), warp.turn(smooth));
         for p in points {
@@ -286,7 +361,7 @@ impl Person {
         let (mesh, warp) = (&self.parts[part], &self.warps[part]);
         parallel(net.faces.len(), |i| {
             let (places, facing) = (net.corners(i), net.facing(i).0);
-            if net.marks[i] {
+            if net.marks[i] || part == HEAD && net.roots[i][0] as usize >= self.under {
                 return None;
             }
             let (face, spots) = net.roots[i].iter().find_map(|face| {
@@ -308,7 +383,11 @@ impl Person {
         let nets: Vec<Net> = parallel(self.parts.len(), |part| {
             let painted = |face: usize| part == HEAD && self.painted[face];
             let still = |face: usize| part == HEAD && self.held[face] && limit < 0.003;
-            let mut s = Simplifier::new(Net::new(&self.parts[part], &painted, &|face| self.needs[part][face] * if still(face) { 1000.0 } else { 1.0 }));
+            let mut net = Net::new(&self.parts[part], &painted, &|face| self.needs[part][face] * if still(face) { 1000.0 } else { 1.0 });
+            if part == HEAD && limit > 0.0 {
+                net = net.only(&|root| (root as usize) < self.under);
+            }
+            let mut s = Simplifier::new(net);
             s.run(limit);
             let mut net = s.net(limit * 6.0);
             net.needs.iter_mut().for_each(|need| *need = need.min(1.0)); // 動かさないための重みを、模様の細かさには使わない
@@ -353,12 +432,21 @@ impl Person {
         const SAME: f32 = 0.6; // 1 つの頂点で、向きの差がこれ（cos）より小さい角は、同じ法線にする
         let (own, mask) = ((&self.parts[part], &self.trees[part]), (&self.masks[mask].0, &self.masks[mask].1));
         let spread = |mesh: &Mesh| -> Vec<(Vec3, Vec3)> {
-            mesh.faces.iter().map(|f| {
+            let count = if part == HEAD { self.under } else { usize::MAX };
+            mesh.faces.iter().take(count).map(|f| {
                 let [a, b, c] = f.map(|i| &mesh.corners[i as usize]);
                 ((a.at + b.at + c.at) * (1.0 / 3.0), (a.normal + b.normal + c.normal) * ((b.at - a.at).cross(c.at - a.at).length() / 6.0))
             }).collect()
         };
-        let spots = [spread(own.0), spread(mask.0)];
+        let spots = spread(own.0);
+        // 顔と首の肌は、面の境目が見えないように、いつも少しならす。表情の絵を貼る面は、その表情の法線を使う
+        let neck = |p: Vec3| part == HEAD || part == UPPER && p.y + WAIST.y > 1.40 && p.x.hypot(p.z) < 0.055;
+        let bare = |f: &[u16; 3]| f.iter().filter(|i| own.0.corners[**i as usize].stuff == SKIN).count() > 1 && f.iter().all(|i| neck(own.0.corners[*i as usize].at));
+        let own_skin = own.0.faces.iter().enumerate().filter(|(i, f)| bare(f) && !(part == HEAD && (self.painted[*i] || *i >= self.under))).map(|(_, f)| (own.0, f));
+        let place = |(at, normal, _): (Vec3, Vec3, [f32; 2])| (at, normal);
+        let mut skin: Vec<(Vec3, Vec3)> = own_skin.flat_map(|(mesh, f)| fine(f.map(|i| &mesh.corners[i as usize]))).map(place).collect();
+        let chin = skin.len(); // ここまでが、表情の絵を貼らない肌
+        skin.extend(mask.0.faces.iter().filter(|_| part == HEAD).flat_map(|f| fine(f.map(|i| &mask.0.corners[i as usize]))).map(place));
         let (mut normals, stuffs): (Vec<[Vec3; 3]>, Vec<[u8; 3]>) = (0..net.faces.len()).map(|i| {
             let (corners, facing) = (net.corners(i), net.facing(i).0);
             let middle = blend([1.0 / 3.0; 3], corners);
@@ -368,7 +456,16 @@ impl Person {
                 let hit = hit.expect("元の面がありません");
                 let corners = mesh.faces[hit.face].map(|c| &mesh.corners[c as usize]);
                 let normal = blend(hit.part, corners.map(|c| c.normal)).unit();
-                let normal = spots[net.marks[i] as usize].iter().filter(|(spot, normal)| (*spot - at).length() < reach && normal.dot(facing) > 0.0).fold(normal * (reach * reach * 0.3 + 1e-9), |sum, (spot, normal)| {
+                let (spots, reach) = if net.marks[i] {
+                    // 絵を貼らない肌との境目では、向こうと同じ広さでならす
+                    let far = skin[..chin].iter().map(|(spot, _)| (*spot - at).length()).fold(SOFT, f32::min);
+                    (&skin, reach.max(SOFT + (FACE_SOFT - SOFT) * (far / SOFT)))
+                } else if bare(&mesh.faces[hit.face]) {
+                    (&skin, reach.max(SOFT))
+                } else {
+                    (&spots, reach)
+                };
+                let normal = spots.iter().filter(|(spot, normal)| (*spot - at).length() < reach && normal.dot(facing) > 0.0).fold(normal * (reach * reach * 0.3 + 1e-9), |sum, (spot, normal)| {
                     let far = (*spot - at).length() / reach;
                     sum + *normal * (1.0 - far * far)
                 }).unit();

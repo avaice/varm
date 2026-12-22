@@ -51,6 +51,11 @@ impl Net {
         (turn * (1.0 / long.max(1e-12)), long * 0.5)
     }
 
+    // 元の面の番号で選んだ面だけの形
+    pub fn only(&self, keep: &dyn Fn(u32) -> bool) -> Net {
+        self.pick((0..self.faces.len()).filter(|face| keep(self.roots[*face][0])), |face| self.roots[face].clone())
+    }
+
     // 選んだ面だけの形。roots は、面の代わりをしている元の面
     fn pick(&self, faces: impl Iterator<Item = usize>, roots: impl Fn(usize) -> Vec<u32>) -> Net {
         let mut place = HashMap::new();
@@ -283,11 +288,16 @@ impl Simplifier {
     // ずれが limit（m）までのつぶし方を、全部する
     pub fn run(&mut self, limit: f32) {
         while self.heap.peek().is_some_and(|next| next.cost <= limit) {
-            let Some(Fold { ends: (a, b), made, .. }) = self.heap.pop() else { return };
+            let Some(Fold { cost: before, ends: (a, b), made }) = self.heap.pop() else { return };
             if (self.versions[a as usize], self.versions[b as usize]) != made {
                 continue;
             }
-            let Some((_, place)) = self.price(a, b) else { continue };
+            // 2 点が同じ版でも、まわりの点が動いて、ずれが大きくなっていることがある
+            let Some((cost, place)) = self.price(a, b) else { continue };
+            if cost > before * 1.01 + 1e-7 {
+                self.heap.push(Fold { cost, ends: (a, b), made });
+                continue;
+            }
             let faces: Vec<u32> = self.around[a as usize].iter().chain(&self.around[b as usize]).copied().collect();
             let crowd: Vec<u32> = faces.into_iter().flat_map(|f| std::mem::take(&mut self.crowds[f as usize])).collect();
             for face in std::mem::take(&mut self.around[b as usize]) {

@@ -43,6 +43,15 @@ impl Paint {
             row(y) * (1.0 - t) + row(y + 1) * t
         })
     }
+
+    // その点のまわり 3×3 画素にある色の、一番小さい値と大きい値
+    pub fn range(&self, uv: [f32; 2]) -> [(f32, f32); 3] {
+        let Paint { width, height, bytes } = self;
+        let [x, y] = [(uv[0], *width), (uv[1], *height)].map(|(v, size)| ((v.rem_euclid(1.0) * size as f32) as usize).clamp(1, size - 2));
+        [0, 1, 2].map(|k| {
+            (0..9).map(|i| bytes[((y + i / 3 - 1) * width + x + i % 3 - 1) * 3 + k] as f32).fold((f32::MAX, f32::MIN), |(low, high), v| (low.min(v), high.max(v)))
+        })
+    }
 }
 
 // 今の形から元データへの、なめらかなずれ。粗い升目から順に求めて、足し合わせる

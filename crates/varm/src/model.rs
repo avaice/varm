@@ -26,14 +26,16 @@ pub struct Atlas {
     pub encoded: Vec<u8>,      // models.bin に入れる PNG か JPEG
 }
 
-const SHRINKS: usize = 3; // 模様を縮めた段の数。元の大きさも数える
+const SHRINKS: usize = 3; // 模様を縮めた段の数。元の大きさも数える。これより縮めると、となりに並べた切れ端の色が混ざる
+const TILED: usize = 6; // 表情の絵の段の数。どの遠さでも同じ絵を使うので、多く縮める。升目の境目は 32 の倍数で、となりの表情とは混ざらない
 
 impl Atlas {
     pub fn read(encoded: Vec<u8>) -> Option<Atlas> {
         let image = image::decode(&encoded, None).ok()?;
         let (width, height) = (image.width as usize, image.height as usize);
         let mut levels: Vec<Vec<u32>> = vec![image.pixels.iter().map(|p| p & 0xFF_FFFF).collect()];
-        for level in 1..SHRINKS {
+        // 正方形でない絵は、表情を升目に並べた物
+        for level in 1..if width == height { SHRINKS } else { TILED } {
             let (from, wide) = (&levels[level - 1], width >> (level - 1));
             let (half, tall) = (width >> level, height >> level);
             let small = (0..half * tall).map(|i| {

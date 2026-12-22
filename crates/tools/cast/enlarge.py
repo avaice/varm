@@ -7,6 +7,8 @@ import struct
 import numpy as np
 from PIL import Image, ImageDraw
 from scipy import ndimage
+from scipy.sparse import coo_matrix
+from scipy.sparse.csgraph import connected_components
 
 FINER = 4
 RIM = 16  # 表情の絵の 1 辺 256 画素の外へ、広げる幅。lods.rs の WIDER と合わせる
@@ -99,30 +101,52 @@ def widen(tile, place, color=None):
     return np.where(ndimage.binary_dilation(place, iterations=2)[:, :, None], color, wide)
 
 
+def islands(parts):
+    # 模様の上でつながっている面のまとまり（切れ端）ごとの、面の角の模様の上の位置
+    count = 0
+    for shape, faces, _ in (part for part in parts if part[2] == 0):
+        faces = faces.astype(int)
+        spots, own = np.unique((shape[:, 6:8] * 2 ** 20).round().astype(np.int64), axis=0, return_inverse=True)
+        a, b, c = own.reshape(-1)[faces].T
+        links = coo_matrix((np.ones(len(a) * 2), (np.concatenate([a, b]), np.concatenate([b, c]))), (len(spots), len(spots)))
+        total, label = connected_components(links, directed=False)
+        yield label[a] + count + 1, shape[:, 6:8][faces]
+        count += total
+
+
 def pad(sheet, parts):
-    # 切れ端の外の塗り残しと、そこから縁の画素ににじんだ色を除いて、内側の色を外へ広げる
+    # 切れ端の外の塗り残しと、そこから縁の画素ににじんだ色を除いて、内側の色を外へ広げる。となりの切れ端の色は、決して使わない
     size, fine = len(sheet), 4
-    image = Image.new('L', (size * fine, size * fine))
+    image = Image.new('I', (size * fine, size * fine))
     draw = ImageDraw.Draw(image)
-    for shape, faces, _ in (part for part in parts if part[2] == 0):
-        at = shape[:, 6:8] * size * fine - 0.5
-        for face in faces:
-            draw.polygon([tuple(at[i]) for i in face], fill=255)
-    cover = (np.asarray(image) > 0).reshape(size, fine, size, fine).mean((1, 3)) > 0.5
-    around = np.ones((3, 3))
-    safe = ndimage.binary_erosion(cover, around)
-    # 細くて内側のない切れ端は、そのまま使う
-    island, _ = ndimage.label(cover, around)
-    thin = np.ones(island.max() + 1, bool)
-    thin[np.unique(island[safe])] = False
-    safe |= cover & (thin[island] | (ndimage.distance_transform_edt(~safe) > 2.5))
-    # 1 色だけの面（すね、腿、服の無地の所）は、絵の 1 点の色を使う。その点の色も残す
-    for shape, faces, _ in (part for part in parts if part[2] == 0):
-        spots = shape[:, 6:8][faces]
-        dots = (spots[np.ptp(spots, axis=1).max(1) < 0.5 / size].mean(1) * size).astype(int)
-        safe[dots[:, 1].clip(0, size - 1), dots[:, 0].clip(0, size - 1)] = True
-    near = ndimage.distance_transform_edt(~safe, return_distances=False, return_indices=True)
-    return sheet[tuple(near)]
+    dots = np.zeros((size, size), bool)
+    for labels, spots in islands(parts):
+        for label, spot in zip(labels.tolist(), spots * size * fine - 0.5):
+            draw.polygon([tuple(p) for p in spot], fill=label)
+        # 1 色だけの面（すね、腿、服の無地の所）は、絵の 1 点の色を使う
+        middle = (spots[np.ptp(spots, axis=1).max(1) < 0.5 / size].mean(1) * size).astype(int).clip(0, size - 1)
+        dots[middle[:, 1], middle[:, 0]] = True
+    # 画素ごとの、一番広く掛かっている切れ端と、その割合
+    small = np.asarray(image).reshape(size, fine, size, fine).transpose(0, 2, 1, 3).reshape(size, size, -1)
+    owner, cover = np.zeros((size, size), int), np.zeros((size, size), int)
+    for k in range(fine * fine):
+        count = ((small == small[:, :, k:k + 1]) & (small > 0)).sum(-1)
+        more = count > cover
+        owner[more], cover[more] = small[:, :, k][more], count[more]
+    full = cover * 2 > fine * fine
+    around = [(y, x) for y in range(-2, 3) for x in range(-2, 3) if (y, x) != (0, 0)]
+    moved = lambda grid, y, x: ndimage.shift(grid, (y, x), order=0, mode='constant', cval=0)
+    safe = full.copy()
+    for y, x in ((y, x) for y, x in around if max(abs(y), abs(x)) == 1):
+        safe &= moved(full, y, x) & (moved(owner, y, x) == owner)
+    # 縁の画素は、同じ切れ端の、一番近い内側の色にする。細くて内側のない切れ端と、1 色だけの面は、そのまま使う
+    out, done = sheet.copy(), safe | dots | (cover == 0)
+    for y, x in sorted(around, key=lambda p: p[0] ** 2 + p[1] ** 2):
+        take = ~done & moved(safe, y, x) & (moved(owner, y, x) == owner)
+        out[take] = np.stack([moved(sheet[:, :, k], y, x) for k in range(3)], -1)[take]
+        done |= take
+    near = ndimage.distance_transform_edt((cover == 0) & ~dots, return_distances=False, return_indices=True)
+    return out[tuple(near)]
 
 
 def squeezed(parts, size):
