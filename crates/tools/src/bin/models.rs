@@ -12,10 +12,10 @@ mod solid;
 
 use shape::Shape;
 use solid::Solid;
-use varm::body::{HIP, WAIST};
+use varm::body::{HIP, KNEE, WAIST};
 use varm::cast::*;
-use varm::math::Vec3;
-use varm::model::{LEVELS, Mesh, Models, Part};
+use varm::math::{Vec3, v3};
+use varm::model::{HIT, LEVELS, Mesh, Models, Part};
 
 // 人物の形（cast/<名前>.kpc、cast/detail.py が書く）。部位と表情を、段階ごとに並べたもの
 const CASTS: [(Character, &str); 5] = [
@@ -26,12 +26,37 @@ const CASTS: [(Character, &str); 5] = [
     (Character::Mia, "cast/mia.kpc"),
 ];
 
-fn thigh(level: usize) -> Mesh {
+const BEND: f32 = 0.28; // 立っているときに膝が曲がる角度の、半分の tan
+
+fn thigh(sides: usize) -> Mesh {
     let mut thigh = Shape::new(0);
-    thigh.n = [20, 14, 9, 6][level];
+    thigh.n = sides;
     thigh.loft(TIGHTS, &[[98.,976.,0.,50.,52.],[98.,905.,0.,91.,94.],[98.,777.,0.,86.,90.],
         [98.,535.,0.,60.,61.],[98.,491.,0.,58.,58.],[98.,450.,0.,40.,39.]]);
     thigh.finish(HIP)
+}
+
+// 腿とすねは、丸い端どうしが膝の中で重なる。境目で面の向きが急に変わると、陰の濃さが違って線に見えるので、
+// 膝に近い法線ほど、2 つの間の向きへ寄せる。height は膝の高さ、tilt は、立っているときの、間の向きとの傾きの差
+fn knee(part: &mut Part, height: f32, tilt: f32) {
+    for mesh in &mut part[..LEVELS] {
+        let mut corners = std::mem::take(&mut mesh.corners);
+        for c in &mut corners {
+            let near = ((0.13 - (c.at.y - height).abs()) / 0.09).clamp(0.0, 1.0);
+            let flat = v3(c.normal.x, 0.0, c.normal.z);
+            let flat = if flat.length() > 0.3 { flat } else { v3(c.at.x, 0.0, c.at.z) };
+            if near == 0.0 || flat.length() < 1e-4 {
+                continue;
+            }
+            let flat = flat.unit();
+            c.normal = (c.normal * (1.0 - near) + v3(flat.x, flat.z * tilt, flat.z).unit() * near).unit();
+        }
+        let faces = std::mem::take(&mut mesh.faces);
+        *mesh = match mesh.atlas.take() {
+            Some(atlas) => Mesh::painted(corners, faces, atlas),
+            None => Mesh::new(corners, faces),
+        };
+    }
 }
 
 fn build() -> Models {
@@ -45,8 +70,9 @@ fn build() -> Models {
         models.0[BOMB][level] = make(props::bomb, Vec3::default());
         models.0[HELD][level] = make(props::rifle, WAIST);
         models.0[TABLE][level] = make(props::table, WAIST);
-        models.0[THIGH][level] = thigh(level);
+        models.0[THIGH][level] = thigh([20, 14, 9, 6][level]);
     }
+    models.0[THIGH][HIT] = thigh(7);
     for (who, file) in CASTS {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file);
         let data = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
@@ -57,7 +83,10 @@ fn build() -> Models {
         for (i, part) in parts.into_iter().enumerate() {
             models.0[who.start() + i] = part;
         }
+        knee(&mut models.0[who.start() + SHIN], 0.0, BEND);
+        knee(&mut models.0[who.painted_thigh()], KNEE.y - HIP.y, -BEND);
     }
+    knee(&mut models.0[THIGH], KNEE.y - HIP.y, -BEND);
     models
 }
 
@@ -91,7 +120,7 @@ fn cast_round_trip() {
     let loaded = Models::read(&data).unwrap();
     assert!(Models::read(&data[..data.len()-1]).is_none());
     assert_eq!(CAST.len(), varm::game::SIZE);
-    assert!(loaded.0[Character::Yuki.painted_thigh()].iter().all(|mesh| !mesh.faces.is_empty()));
+    assert!(loaded.0[Character::Yuki.painted_thigh()][..LEVELS].iter().all(|mesh| !mesh.faces.is_empty()));
     for who in [Character::Nana, Character::Ruri, Character::Shiori, Character::Mia] {
         assert!(core::ptr::eq(loaded.thigh(who, 0), &loaded.0[THIGH][0]));
     }
@@ -103,9 +132,10 @@ fn cast_round_trip() {
     for who in CAST {
         let parts = &loaded.0[who.start()..][..PARTS];
         for (index, part) in parts.iter().enumerate() {
-            for (level, mesh) in part.iter().enumerate() {
+            for (level, mesh) in part[..LEVELS].iter().enumerate() {
                 assert!(!mesh.faces.is_empty(), "{who:?} {index} {level}");
             }
+            assert_eq!(!part[HIT].faces.is_empty(), [UPPER, HEAD, SHIN, SHOE].contains(&index), "{who:?} {index}");
         }
         let shapes = |part: usize| parts[part][0].corners.iter().map(|c| (c.at, c.uv));
         for face in FACES {

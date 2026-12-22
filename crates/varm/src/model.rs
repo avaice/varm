@@ -5,7 +5,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-const MAGIC: u32 = 0x354D_504B; // "KPM5"
+const MAGIC: u32 = 0x364D_504B; // "KPM6"
 const NONE: u32 = u32::MAX; // 模様のない形
 pub(crate) const UNIT: f32 = 0.0005; // 位置の 1 は、この長さ（m）
 
@@ -159,9 +159,10 @@ fn sides(corners: &[Corner], faces: &[[u16; 3]]) -> Vec<[u16; 3]> {
     })).collect()
 }
 
-// 細かい形から粗い形まで
-pub const LEVELS: usize = 4;
-pub type Part = [Mesh; LEVELS];
+pub const LEVELS: usize = 4; // 描く形の段階の数。細かい形から粗い形まで
+pub const HIT: usize = LEVELS; // 弾を当てる形。見た目を変えても、当たり方は変えない
+pub const SHAPES: usize = LEVELS + 1;
+pub type Part = [Mesh; SHAPES];
 
 pub struct Models(pub Vec<Part>);
 

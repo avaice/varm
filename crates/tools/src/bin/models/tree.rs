@@ -87,6 +87,10 @@ impl Tree {
         tree
     }
 
+    pub fn count(&self) -> usize {
+        self.corners.len()
+    }
+
     pub fn corners(&self, face: usize) -> [Vec3; 3] {
         self.corners[face]
     }

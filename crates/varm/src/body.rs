@@ -1,7 +1,7 @@
 // 兵士の体。歩く、構える、倒れる形を決めて描き、弾が当たったかを調べる
 use crate::cast::{self, Appearance, Character, Expression};
 use crate::math::{Camera, Vec3, v3};
-use crate::model::{Bone, Glow, LEVELS, Mesh, Models, Part};
+use crate::model::{Bone, Glow, HIT, LEVELS, Mesh, Models, Part};
 use crate::player::Player;
 use crate::render::Draw;
 use crate::scene::Scene;
@@ -21,7 +21,7 @@ const SNIPER_MUZZLE: Vec3 = v3(0.10, 1.49, 1.156);
 
 pub const ERRORS: [f32; LEVELS] = [0.0011, 0.0026, 0.0070, 0.0160]; // 形ごとの、元の形とのずれ（m）
 const NEAR: f32 = 1.0; // 画面でのずれがこの画素数より小さければ、粗い形を使う
-const HIT_LEVEL: usize = 2; // 弾を当てる形。描く形との差は数 cm
+const TINT: f32 = 0.3; // 人物が、まわりの光の色味を受ける割合
 const DUCK: f32 = 0.55; // 解除でしゃがむと、目の下がる高さ
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -246,7 +246,7 @@ struct Hem {
 }
 
 const HEM_SOFT: f32 = 0.03; // 押し出し始めを、この幅でなだらかにする
-const HEM_SIDE: f32 = 0.08; // 脚の両脇を、この幅でなだらかにする
+const HEM_SIDE: f32 = 0.08; // 脚より、この幅だけ広い円で押す
 const HEM_SLACK: f32 = 0.5; // 裾が元の形から動く距離の上限
 
 impl Hem {
@@ -264,20 +264,16 @@ impl Hem {
         Hem { legs, up, floor: floor + 0.012 - skirt.at.y }
     }
 
-    fn shape(&self, mut p: Vec3, layered: bool) -> Vec3 {
+    fn shape(&self, mut p: Vec3) -> Vec3 {
         let flat = libm::sqrtf(p.x * p.x + p.z * p.z);
         if flat > 1e-3 {
             let (ux, uz) = (p.x / flat, p.z / flat);
-            // 軸からこの頂点の向きへ伸ばした線が、脚（太さ r、両脇は HEM_SIDE だけなだらかに）を出る所
+            // 軸からこの頂点の向きへ伸ばした線が、太さ r の脚を出る所。
+            // 脚の円の端で押し出しが急に途切れると、走るたびに裾が折り返すので、
+            // 接する放物線まで広げ、離れた頂点へも連続的に力を逃がす
             let out = |c: Vec3, r: f32| {
-                let (along, side) = (c.x * ux + c.z * uz, libm::fabsf(c.x * uz - c.z * ux));
-                let wide = r + HEM_SIDE;
-                // 脚の円の端で押し出しが急に途切れると、走るたびに裾が折り返す。
-                // 接する放物線まで広げ、離れた頂点へも連続的に力を逃がす。
-                if layered {
-                    return Some(along + r - side * side / (2.0 * wide));
-                }
-                (side < wide).then(|| along + libm::sqrtf(wide * wide - side * side) - HEM_SIDE)
+                let (along, side) = (c.x * ux + c.z * uz, c.x * uz - c.z * ux);
+                along + r - side * side / (2.0 * (r + HEM_SIDE))
             };
             // 脚のうち、この頂点より上（太さの分だけ下も）にある所。布はそこからまっすぐ垂れる
             let need = self.legs.iter().fold(0.0f32, |need, &(a, b, r)| {
@@ -288,11 +284,11 @@ impl Hem {
                     (true, false) => (0.0, (top - a.y) / (b.y - a.y)),
                     (false, true) => ((top - a.y) / (b.y - a.y), 1.0),
                 };
-                (0..4).filter_map(|i| out(a + (b - a) * (from + (to - from) * i as f32 / 3.0), r)).fold(need, f32::max)
+                (0..4).map(|i| out(a + (b - a) * (from + (to - from) * i as f32 / 3.0), r)).fold(need, f32::max)
             });
             // 同じ半径に押しつぶすと、表地と裏地が交互に見えてしまう。
             // 脚の周囲でも元のひだの厚みを残す。
-            let gap = if layered { need + 0.32 * (flat - 0.14).max(0.0) - flat } else { need - flat };
+            let gap = need + 0.32 * (flat - 0.14).max(0.0) - flat;
             let grow = if gap >= HEM_SOFT {
                 gap
             } else if gap > -HEM_SOFT {
@@ -500,8 +496,8 @@ impl Body {
         let sunny = scene.sun.y > 0.0 && scene.trace(chest, scene.sun, 200.0).is_none();
         let light = scene.light_at(chest);
         let level = (light.x + light.y + light.z) / 3.0;
-        // 空や壁の色が、肌や髪の色を変えてしまわないように、色味は半分だけ受ける
-        let color = (light + v3(level, level, level)) * (0.5 * level.clamp(0.16, 1.3) / level.max(0.01));
+        // 空や壁の色が、肌や髪の色を変えてしまわないように、色味は少しだけ受ける
+        let color = (light * TINT + v3(level, level, level) * (1.0 - TINT)) * (level.clamp(0.16, 1.3) / level.max(0.01));
         // 日なたでは太陽から、日陰では斜め上から当てる
         self.sunny = sunny;
         self.glow = if sunny {
@@ -638,7 +634,7 @@ impl Body {
         }
         let bones = self.bones();
         let start = who.start();
-        let model = |part: usize| &models.0[part][HIT_LEVEL];
+        let model = |part: usize| &models.0[part][HIT];
         let low = bones.pelvis.at - bones.pelvis.up * 0.15;
         let mut best: Option<Shot> = None;
         let mut add = |far: f32, place: Place| {
@@ -651,9 +647,7 @@ impl Body {
         if let Some(far) = capsule(from, dir, skull, skull + v3(0.0, 0.03, 0.0), 0.118) {
             add(far, Place::Head);
         }
-        for part in [cast::HEAD, cast::FACE] {
-            mesh_hits(model(start + part), &bones.head, from, dir, &mut |far| add(far, Place::Head));
-        }
+        mesh_hits(model(start + cast::HEAD), &bones.head, from, dir, &mut |far| add(far, Place::Head));
         let arms = (self.work > 0.0).then(|| Reach::new(ease(self.work)));
         bent_hits(model(start + cast::UPPER), &bones.upper, arms.as_ref(), from, dir, &mut |far| add(far, Place::Chest));
         for [thigh, shin, foot] in &bones.legs {
@@ -765,7 +759,7 @@ impl Body {
         }
         // シオリの後ろ髪は頭・上着・スカートにも分割されている。
         // オープニングの深い前傾でも、境界の両側を同じ位置で曲げる。
-        let joined = pose.is_some() && who == Character::Shiori && !loose && renderer.layered_cloth();
+        let joined = pose.is_some() && who == Character::Shiori && !loose;
         let staged_upper = staged.and_then(|(_, upper, _)| upper);
         if joined {
             let upper = staged_upper.map_or_else(|| model(start + cast::UPPER), |part| &part[level]);
@@ -822,8 +816,7 @@ impl Body {
         // 長いスカートは傾けずに、脚に当たる所だけ広げる
         if who.gown() {
             let hem = Hem::new(&bones.pelvis, &bones, self.at.y);
-            let layered = renderer.layered_cloth();
-            let shape = |p: Vec3| hem.shape(p, layered);
+            let shape = |p: Vec3| hem.shape(p);
             renderer.bent(camera, model(start + cast::SKIRT), &bones.pelvis, &colors, &self.glow, Some((&shape, HEM_SLACK)));
         }
         if reaching > 0.0 && !loose && !joined {
@@ -887,9 +880,8 @@ mod tests {
     fn running_hem_preserves_layer_order() {
         let leg = (v3(0.0, 0.0, -0.35), v3(0.0, -0.7, -0.35), 0.075);
         let hem = Hem { legs: [leg; 4], up: v3(0.0, 1.0, 0.0), floor: -1.0 };
-        let radius = |r: f32, layered: bool| -hem.shape(v3(0.0, -0.6, -r), layered).z;
-        assert!((radius(0.30, false) - 0.425).abs() < 1e-5);
-        assert!(radius(0.31, true) - radius(0.30, true) > 0.003);
-        assert!(radius(0.30, true) >= 0.425);
+        let radius = |r: f32| -hem.shape(v3(0.0, -0.6, -r)).z;
+        assert!(radius(0.31) - radius(0.30) > 0.003);
+        assert!(radius(0.30) >= 0.425);
     }
 }

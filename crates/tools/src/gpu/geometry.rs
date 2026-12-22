@@ -156,9 +156,6 @@ impl Gpu {
 }
 
 impl Draw for Gpu {
-    fn layered_cloth(&self) -> bool {
-        true
-    }
     fn quality(&mut self, filter: bool, fine: bool, glow: bool) {
         (self.filter, self.fine, self.glow) = (filter, fine, glow);
     }

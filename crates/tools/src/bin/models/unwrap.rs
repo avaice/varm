@@ -16,6 +16,7 @@ pub struct Chart {
     pub at: [f32; 2], // 並べた場所（画素）
     low: [f32; 2],
     high: [f32; 2],
+    need: f32, // 細かさの割合。めったに見えない所は、粗くする
 }
 
 pub struct Layout {
@@ -26,7 +27,7 @@ pub struct Layout {
 impl Chart {
     // 点の、模様の上での位置（画素）
     pub fn place(&self, p: Vec3, density: f32) -> [f32; 2] {
-        [0, 1].map(|k| (self.axes[k].dot(p) - self.low[k]) * density + self.at[k])
+        [0, 1].map(|k| (self.axes[k].dot(p) - self.low[k]) * density * self.need + self.at[k])
     }
 
     // 切れ端の向きを決め、囲む四角が一番小さくなるように回す
@@ -58,6 +59,7 @@ impl Chart {
 
     // 占める升
     fn cells(&self, net: &Net, density: f32) -> (usize, usize, Vec<u64>) {
+        let density = density * self.need;
         let size = [0, 1].map(|k| (((self.high[k] - self.low[k]) * density + MARGIN * 2.0) / CELL as f32).ceil().max(1.0) as usize);
         let words = size[0].div_ceil(64);
         let mut cells = vec![0u64; words * size[1]];
@@ -173,7 +175,7 @@ fn charts(part: usize, net: &Net) -> Vec<Chart> {
         let mut out = Vec::new();
         let mut rest = faces;
         while !rest.is_empty() {
-            let mut chart = Chart { part, faces: Vec::new(), axes: [Vec3::default(); 2], at: [0.0; 2], low: [0.0; 2], high: [0.0; 2] };
+            let mut chart = Chart { part, faces: Vec::new(), axes: [Vec3::default(); 2], at: [0.0; 2], low: [0.0; 2], high: [0.0; 2], need: 1.0 };
             chart.faces = rest.clone();
             chart.fit(net, normal);
             let mut used: HashSet<(i32, i32)> = HashSet::new();
@@ -202,6 +204,8 @@ fn charts(part: usize, net: &Net) -> Vec<Chart> {
                 true
             });
             chart.fit(net, normal);
+            let (sum, area) = chart.faces.iter().map(|f| (net.needs[*f as usize], net.facing(*f as usize).1 + 1e-9)).fold((0.0, 0.0), |(s, a), (need, area)| (s + need * area, a + area));
+            chart.need = sum / area;
             rest = over;
             out.push(chart);
         }
@@ -252,7 +256,7 @@ fn pack(charts: &mut [Chart], nets: &[Net], density: f32, size: usize) -> bool {
 // 印のある面は、並べない
 pub fn unwrap(nets: &[Net], size: usize) -> Layout {
     let mut charts: Vec<Chart> = nets.iter().enumerate().flat_map(|(part, net)| charts(part, net)).collect();
-    let area: f32 = charts.iter().map(|c| (c.high[0] - c.low[0]) * (c.high[1] - c.low[1])).sum();
+    let area: f32 = charts.iter().map(|c| (c.high[0] - c.low[0]) * (c.high[1] - c.low[1]) * c.need * c.need).sum();
     let mut density = size as f32 / area.sqrt() * 1.25;
     while !pack(&mut charts, nets, density, size) {
         density *= 0.96;

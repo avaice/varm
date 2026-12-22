@@ -1,8 +1,12 @@
-// 人物の形のファイル（cast/*.kpc）を読み書きする。中身は、模様と、段階ごとに PARTS 個（腿まで色を塗った人物は 1 つ多い）の形
+// 人物の形のファイル（.kpc）を読み書きする。中身は、模様と、段階ごとに PARTS 個（腿まで色を塗った人物は 1 つ多い）の形。
+// Blender が書く元の形（KPC1、KPC2）には、弾を当てる形がない。lods が、元の形の HITS 段目を写す
 use std::sync::Arc;
-use varm::cast::PARTS;
+use varm::cast::{HEAD, PARTS, SHIN, SHOE, UPPER};
 use varm::math::v3;
-use varm::model::{Atlas, Corner, LEVELS, Mesh, Part};
+use varm::model::{Atlas, Corner, HIT, LEVELS, Mesh, Part, SHAPES};
+
+const HITS: usize = 2; // 弾を当てる形にする段階
+const BODY: [usize; 4] = [UPPER, HEAD, SHIN, SHOE]; // 弾の当たる部位
 
 struct Reader<'a>(&'a [u8]);
 
@@ -25,9 +29,12 @@ impl Reader<'_> {
 // 形は部位の関節から見た位置で、x が右、y が上、z が前
 pub fn read(data: &[u8]) -> Option<Vec<Part>> {
     let mut data = Reader(data);
-    let count = match data.bytes(4)? {
-        b"KPC1" => PARTS,
-        b"KPC2" => PARTS + 1, // 最後に、色を塗った腿がある
+    // 数が多い方は、最後に色を塗った腿がある
+    let (count, shapes) = match data.bytes(4)? {
+        b"KPC1" => (PARTS, LEVELS),
+        b"KPC2" => (PARTS + 1, LEVELS),
+        b"KPC3" => (PARTS, SHAPES),
+        b"KPC4" => (PARTS + 1, SHAPES),
         _ => return None,
     };
     let atlases = (0..data.word()?).map(|_| {
@@ -35,7 +42,7 @@ pub fn read(data: &[u8]) -> Option<Vec<Part>> {
         Atlas::read(data.bytes(len)?.to_vec()).map(Arc::new)
     }).collect::<Option<Vec<_>>>()?;
     let mut parts: Vec<Part> = (0..count).map(|_| Default::default()).collect();
-    for level in 0..LEVELS {
+    for level in 0..shapes {
         for part in &mut parts {
             let (corners, faces, atlas) = (data.word()?, data.word()?, data.word()?);
             let corners = (0..corners).map(|_| {
@@ -56,12 +63,18 @@ pub fn read(data: &[u8]) -> Option<Vec<Part>> {
             };
         }
     }
+    if shapes == LEVELS {
+        for part in BODY {
+            let Mesh { corners, faces, .. } = &parts[part][HITS];
+            parts[part][HIT] = Mesh::new(corners.clone(), faces.clone());
+        }
+    }
     data.0.is_empty().then_some(parts)
 }
 
 #[allow(dead_code)] // 書くのは lods だけ
 pub fn write(parts: &[Part]) -> Vec<u8> {
-    let mut data = if parts.len() > PARTS { b"KPC2".to_vec() } else { b"KPC1".to_vec() };
+    let mut data = if parts.len() > PARTS { b"KPC4".to_vec() } else { b"KPC3".to_vec() };
     let mut atlases: Vec<&Arc<Atlas>> = Vec::new();
     for atlas in parts.iter().flatten().filter_map(|mesh| mesh.atlas.as_ref()) {
         if !atlases.iter().any(|a| Arc::ptr_eq(a, atlas)) {
@@ -74,7 +87,7 @@ pub fn write(parts: &[Part]) -> Vec<u8> {
         word(&mut data, atlas.encoded.len());
         data.extend_from_slice(&atlas.encoded);
     }
-    for level in 0..LEVELS {
+    for level in 0..SHAPES {
         for mesh in parts.iter().map(|part| &part[level]) {
             let atlas = mesh.atlas.as_ref().and_then(|atlas| atlases.iter().position(|a| Arc::ptr_eq(a, atlas)));
             [mesh.corners.len(), mesh.faces.len(), atlas.unwrap_or(u32::MAX as usize)].into_iter().for_each(|v| word(&mut data, v));

@@ -10,10 +10,12 @@ pub struct Net {
     pub places: Vec<Vec3>,
     pub faces: Vec<[u32; 3]>,
     pub marks: Vec<bool>, // 面ごとの印。印の違う面の境目は、なるべく動かさない
+    pub needs: Vec<f32>,  // 面ごとの大事さ。1 で普通。めったに見えない面は小さくして、粗くする
 }
 
 impl Net {
-    pub fn new(mesh: &Mesh, mark: &dyn Fn(usize) -> bool) -> Net {
+    // need が 0 の面は、入れない
+    pub fn new(mesh: &Mesh, mark: &dyn Fn(usize) -> bool, need: &dyn Fn(usize) -> f32) -> Net {
         let mut found = HashMap::new();
         let mut places = Vec::new();
         let whose: Vec<u32> = mesh.corners.iter().map(|c| {
@@ -23,9 +25,16 @@ impl Net {
                 places.len() as u32 - 1
             })
         }).collect();
-        let whole = |[a, b, c]: &[u32; 3]| a != b && b != c && c != a;
-        let (faces, marks) = mesh.faces.iter().map(|f| f.map(|i| whose[i as usize])).enumerate().filter(|(_, f)| whole(f)).map(|(i, f)| (f, mark(i))).unzip();
-        Net { places, faces, marks }
+        let mut net = Net { places, ..Net::default() };
+        for (i, face) in mesh.faces.iter().map(|f| f.map(|i| whose[i as usize])).enumerate() {
+            let ([a, b, c], need) = (face, need(i));
+            if a != b && b != c && c != a && need > 0.0 {
+                net.faces.push(face);
+                net.marks.push(mark(i));
+                net.needs.push(need);
+            }
+        }
+        net
     }
 
     pub fn corners(&self, face: usize) -> [Vec3; 3] {
@@ -46,6 +55,7 @@ impl Net {
         let mut net = Net::default();
         for face in faces {
             net.marks.push(self.marks[face]);
+            net.needs.push(self.needs[face]);
             net.faces.push(self.faces[face].map(|p| *place.entry(p).or_insert_with(|| {
                 net.places.push(self.places[p as usize]);
                 net.places.len() as u32 - 1
@@ -142,7 +152,8 @@ impl Simplifier {
         }
         for (i, face) in s.net.faces.iter().enumerate() {
             let (normal, area) = s.net.facing(i);
-            let own = Quadric::plane(normal, s.net.places[face[0] as usize], area as f64);
+            let need = s.net.needs[i] as f64;
+            let own = Quadric { weight: area as f64, ..Quadric::plane(normal, s.net.places[face[0] as usize], area as f64 * need * need) };
             face.iter().for_each(|p| s.quadrics[*p as usize].add(&own));
             // 向こう側に面のない辺と、印の境目は、辺に沿ってだけ動かす
             for (p, q) in (0..3).map(|k| ends(*face, k)).filter(|(p, q)| edges[&(*p.min(q), *p.max(q))].contains(&1)) {

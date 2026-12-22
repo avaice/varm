@@ -1,4 +1,4 @@
-// 人物の元データ（cast/pose.py が、大きさを合わせて腕を構えさせた、数百万の三角形）。色と、細かい凹凸の陰を読む
+// 人物の元データ（cast/detail.py が、大きさを合わせて腕を構えさせた、数百万の三角形）。色と、細かい凹凸の陰を読む
 use super::parallel::parallel;
 use super::tree::{Tree, blend};
 use std::path::Path;
@@ -64,6 +64,7 @@ pub struct Spot {
     pub color: [f32; 3],
     pub normal: Vec3,
     pub open: f32,
+    pub strand: f32, // 薄い髪の房である度合い
     pub far: f32,
 }
 
@@ -93,7 +94,7 @@ impl Scan {
         let tree = Tree::new(faces.iter().map(|f| f.map(|i| places[i as usize])).collect());
         const PIECE: usize = 4096;
         let open = parallel(places.len().div_ceil(PIECE), |piece| {
-            (piece * PIECE..((piece + 1) * PIECE).min(places.len())).map(|i| openness(&tree, places[i], normals[i], i, 16)).collect::<Vec<f32>>()
+            (piece * PIECE..((piece + 1) * PIECE).min(places.len())).map(|i| openness(&tree, places[i], normals[i], i, 16, 0.25)).collect::<Vec<f32>>()
         }).concat();
         // 元の模様は、顔のまわりの細い房にも肌の色を塗っている。厚みで見分けて、髪の色へ戻す
         let strands = parallel(places.len().div_ceil(PIECE), |piece| {
@@ -109,8 +110,8 @@ impl Scan {
         Scan { tree, faces, normals, open, uv, image, strands, hair }
     }
 
-    // 元の色から、肌の色が混ざった分を引く
-    fn clean(&self, color: [f32; 3], strand: f32) -> [f32; 3] {
+    // 髪の房の色から、肌の色が混ざった分を引く
+    pub fn clean(&self, color: [f32; 3], strand: f32) -> [f32; 3] {
         let [hair, skin] = self.hair;
         let way = [0, 1, 2].map(|k| skin[k] - hair[k]);
         let along = (0..3).map(|k| (color[k] - hair[k]) * way[k]).sum::<f32>() / way.iter().map(|v| v * v).sum::<f32>();
@@ -162,6 +163,7 @@ impl Scan {
             color: self.clean(self.sample(uv), strand),
             normal: normal * (1.0 / normal.length().max(1e-6)),
             open: (0..3).map(|i| self.open[face[i] as usize] * hit.part[i]).sum(),
+            strand,
             far: hit.far,
         })
     }
@@ -238,9 +240,8 @@ fn solve(mut a: [[f64; 6]; 6], mut b: [f64; 6]) -> [f64; 6] {
     x
 }
 
-// 点のまわりの空き具合を、rays 本の光線で調べる。向きは、点ごとに回してばらつかせる
-pub fn openness(tree: &Tree, at: Vec3, normal: Vec3, index: usize, rays: usize) -> f32 {
-    const REACH: f32 = 0.25; // これより遠い物は、影を作らないとみなす（m）
+// 点のまわりの、reach（m）までの空き具合を、rays 本の光線で調べる。向きは、点ごとに回してばらつかせる
+pub fn openness(tree: &Tree, at: Vec3, normal: Vec3, index: usize, rays: usize, reach: f32) -> f32 {
     let side = if normal.y.abs() < 0.9 { v3(0.0, 1.0, 0.0) } else { v3(1.0, 0.0, 0.0) };
     let x = side.cross(normal).unit();
     let y = normal.cross(x);
@@ -249,7 +250,7 @@ pub fn openness(tree: &Tree, at: Vec3, normal: Vec3, index: usize, rays: usize) 
     let open = (0..rays).filter(|i| {
         let far = ((*i as f32 + 0.5) / rays as f32).sqrt();
         let (s, c) = (*i as f32 * 2.399_963 + spin * std::f32::consts::TAU).sin_cos();
-        !tree.blocked(from, x * (far * c) + y * (far * s) + normal * (1.0 - far * far).sqrt(), REACH)
+        !tree.blocked(from, x * (far * c) + y * (far * s) + normal * (1.0 - far * far).sqrt(), reach)
     }).count();
     open as f32 / rays as f32
 }

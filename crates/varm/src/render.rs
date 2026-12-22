@@ -55,7 +55,6 @@ impl core::ops::DerefMut for Canvas {
 
 // ゲームとオープニングが共用する描画命令。OS 版では従来の Renderer に静的に解決する。
 pub trait Draw {
-    fn layered_cloth(&self) -> bool { false }
     fn begin(&mut self, scene: &Scene, camera: &Camera, zoom: f32, workers: &impl Workers);
     fn settled(&self) -> bool { true }
     fn quality(&mut self, _filter: bool, _fine: bool, _glow: bool) {}

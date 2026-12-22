@@ -23,13 +23,14 @@ use std::sync::Arc;
 use tree::{Tree, blend};
 use unwrap::{Layout, unwrap};
 use varm::body::{ANKLE, HIP, KNEE, NECK, WAIST};
-use varm::cast::{FACE, FACES, HAIR, HEAD, KNOT, PARTS, SHIN, SKIN};
+use varm::cast::{FACE, FACES, HAIR, HEAD, KNOT, LIGHT_HAIR, PARTS, SHIN, SKIN};
 use varm::math::{Vec3, v3};
-use varm::model::{Atlas, Corner, LEVELS, Mesh, Part};
+use varm::model::{Atlas, Corner, HIT, LEVELS, Mesh, Part};
 
 // 段階ごとの、三角形を減らすときに許すずれ（m）と、模様の大きさ
 const STEPS: [(f32, usize); LEVELS] = [(0.0012, 1536), (0.0024, 1024), (0.0050, 512), (0.0110, 256)];
 const REST: usize = 512; // 表情を描く絵の大きさ
+const SMOOTH: f32 = 0.6; // 肌の陰を、どれだけ薄くするか
 
 struct Person {
     parts: Vec<Mesh>, // UPPER から SHOE まで。色を塗った腿があれば、その後
@@ -37,6 +38,8 @@ struct Person {
     trees: Vec<Tree>,
     open: Vec<Vec<f32>>, // 頂点ごとの、まわりの空き具合。元データが近くにない所で使う
     under: Vec<bool>, // 頭の面のうち、表情の面の下にある物
+    needs: Vec<Vec<f32>>, // 部位の面ごとの大事さ。外から見えない面は 0
+    hits: Vec<Mesh>, // 弾を当てる形
     tiles: Vec<Tile>,
     scan: Scan,
     warps: Vec<Warp>, // 部位の形を、元データに重ねる動かし方
@@ -90,6 +93,17 @@ fn deep(open: f32, color: [f32; 3]) -> [f32; 3] {
     })
 }
 
+// 面ごとの大事さ。どの向きからも、同じ部位のほかの面に隠れる面は 0
+fn need(tree: &Tree) -> Vec<f32> {
+    const RAYS: usize = 64;
+    parallel(tree.count(), |face| {
+        const SPOTS: [[f32; 3]; 7] = [[0.34, 0.33, 0.33], [0.9, 0.05, 0.05], [0.05, 0.9, 0.05], [0.05, 0.05, 0.9], [0.48, 0.48, 0.04], [0.04, 0.48, 0.48], [0.48, 0.04, 0.48]];
+        let (corners, facing) = (tree.corners(face), tree.facing(face));
+        let seen = SPOTS.iter().enumerate().map(|(i, part)| openness(tree, blend(*part, corners), facing, face * SPOTS.len() + i, RAYS, 3.0)).sum::<f32>() / SPOTS.len() as f32;
+        if seen == 0.0 { 0.0 } else { 0.35 + 0.65 * (seen / 0.25).min(1.0) }
+    })
+}
+
 // 上から来る空の光の、面の向きによる強さ。figure.rs の Throw と同じ式
 fn sky(normal: Vec3) -> f32 {
     0.56 + 0.44 * normal.y
@@ -99,7 +113,7 @@ impl Person {
     fn read(cast: &Path, scan: &Path) -> Person {
         let data = std::fs::read(cast).unwrap_or_else(|e| panic!("{}: {e}", cast.display()));
         let whole = cast::read(&data).unwrap_or_else(|| panic!("{}: 読めません", cast.display()));
-        let mut parts: Vec<Mesh> = whole.into_iter().map(|mut part| std::mem::take(&mut part[0])).collect();
+        let (mut parts, hits): (Vec<Mesh>, Vec<Mesh>) = whole.into_iter().map(|mut part| (std::mem::take(&mut part[0]), std::mem::take(&mut part[HIT]))).unzip();
         let thigh = parts.split_off(PARTS);
         let faces = parts.split_off(FACE);
         parts.extend(thigh);
@@ -108,7 +122,8 @@ impl Person {
         let near: Vec<bool> = parts[HEAD].corners.iter().map(|c| faces[0].corners.iter().any(|f| (f.at - c.at).length() < 0.0019)).collect();
         let under = parts[HEAD].faces.iter().map(|face| face.iter().all(|c| near[*c as usize])).collect();
         let tiles = FACES.iter().map(|face| Tile::new(&faces[*face as usize], *face as usize)).collect();
-        let open = parallel(parts.len(), |i| parts[i].corners.iter().enumerate().map(|(k, c)| openness(&trees[i], c.at, c.normal, k, 64)).collect());
+        let needs = trees.iter().map(need).collect();
+        let open = parallel(parts.len(), |i| parts[i].corners.iter().enumerate().map(|(k, c)| openness(&trees[i], c.at, c.normal, k, 64, 0.25)).collect());
         let scan = Scan::read(scan);
         let origins = [WAIST, NECK, KNOT, v3(0.0, HIP.y, 0.0), KNEE, ANKLE, HIP];
         // 脚だけは、まっすぐ立てて書かれているので、元データの向きに合わせる
@@ -118,7 +133,7 @@ impl Person {
             eprintln!("部位 {i}: ずれ {:.2} → {:.2} mm", before * 1000.0, after * 1000.0);
             warp
         });
-        Person { parts, faces, trees, open, under, tiles, scan, warps }
+        Person { parts, faces, trees, open, under, tiles, scan, warps, needs, hits }
     }
 
     // 部位の形の上の点に、色を写す。facing は面の向き、smooth は描くときの法線
@@ -129,14 +144,15 @@ impl Person {
         let corners = mesh.faces[hit.face].map(|c| c as usize);
         let uv = [0, 1].map(|k| (0..3).map(|i| mesh.corners[corners[i]].uv[k] as f32 / 65535.0 * hit.part[i]).sum());
         out.base = sample(mesh.atlas.as_ref().expect("模様のない部位です"), uv);
-        let near = (0..3).max_by(|a, b| hit.part[*a].total_cmp(&hit.part[*b])).unwrap();
-        let hair = mesh.corners[corners[near]].stuff == HAIR;
+        let share = |stuff: u8| (0..3).filter(|i| mesh.corners[corners[*i]].stuff == stuff).map(|i| hit.part[i]).sum::<f32>();
+        let (hair, skin) = (share(HAIR) + share(LIGHT_HAIR) > 0.5, share(SKIN));
         let (facing_whole, smooth) = (warp.turn(facing), warp.turn(smooth));
-        let mut count = 0.0;
+        let (mut count, mut strand) = (0.0, 0.0);
         for p in points {
             count += 1.0;
             let Some(spot) = self.scan.spot(warp.place(p), facing_whole).filter(|spot| spot.far < 0.004) else { continue };
             out.sure += 1.0;
+            strand += spot.strand;
             let bump = (sky(spot.normal) / sky(smooth).max(0.2)).clamp(0.70, 1.25);
             let shade = deep(spot.open, spot.color);
             // 髪のつや。頭の丸みに沿った帯になり、房の向きで切れ切れになる
@@ -149,9 +165,13 @@ impl Person {
         if out.sure > 0.0 {
             out.detail = out.detail.map(|v| v / out.sure);
             out.shade = out.shade.map(|v| v / out.sure);
+            out.base = self.scan.clean(out.base, strand / out.sure);
         } else {
             out.shade = deep((0..3).map(|i| self.open[part][corners[i]] * hit.part[i]).sum(), out.base);
         }
+        // 肌に細かい陰を付けると、汚れて見える
+        let keep = 1.0 - SMOOTH * skin * (1.0 - (strand / out.sure.max(1.0)));
+        out.shade = out.shade.map(|v| 1.0 - (1.0 - v) * keep);
         out.sure /= f32::max(count, 1.0);
         out
     }
@@ -159,7 +179,7 @@ impl Person {
     // ずれが limit くらいの形を作る。返すのは、部位ごとの形と、表情ごとの顔
     fn coarse(&self, limit: f32, size: usize, picture: &Arc<Atlas>) -> (Vec<Mesh>, Vec<Mesh>) {
         let nets: Vec<Net> = parallel(self.parts.len(), |part| {
-            let mut s = Simplifier::new(Net::new(&self.parts[part], &|face| part == HEAD && self.under[face]));
+            let mut s = Simplifier::new(Net::new(&self.parts[part], &|face| part == HEAD && self.under[face], &|face| self.needs[part][face]));
             s.run(limit);
             s.net(limit * 6.0)
         });
@@ -464,6 +484,9 @@ fn main() {
                 for (i, mesh) in faces.into_iter().enumerate() {
                     parts[FACE + i][level] = mesh;
                 }
+            }
+            for (part, mesh) in parts.iter_mut().zip(person.hits) {
+                part[HIT] = mesh;
             }
             let data = cast::write(&parts);
             std::fs::write(out, &data).unwrap();
