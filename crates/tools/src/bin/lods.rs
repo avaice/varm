@@ -24,26 +24,27 @@ use std::sync::Arc;
 use tree::{Tree, blend};
 use unwrap::{Layout, unwrap};
 use varm::body::{ANKLE, HIP, KNEE, NECK, WAIST};
-use varm::cast::{FACE, FACES, HAIR, HEAD, KNOT, LIGHT_HAIR, PARTS, SHIN, SKIN};
+use varm::cast::{FACE, FACES, HAIR, HEAD, KNOT, LIGHT_HAIR, LOCKS, PARTS, SHIN, SKIN};
 use varm::math::{Vec3, v3};
 use varm::model::{Atlas, Corner, HIT, LEVELS, Mesh, Part};
 
-// 段階ごとの、三角形を減らすときに許すずれ（m）と、模様の大きさ
-const STEPS: [(f32, usize); LEVELS] = [(0.0008, 1536), (0.0024, 1024), (0.0050, 512), (0.0110, 256)];
+// 段階ごとの、三角形を減らすときに許すずれ（m）と、模様の大きさ。一番細かい段階は、毛束の重なりが少しでも動くと隙間が開くので、元の形のまま使う
+const STEPS: [(f32, usize); LEVELS] = [(0.0, 1536), (0.0016, 1024), (0.0044, 512), (0.0110, 256)];
 const WIDER: f32 = 1.125; // 表情の絵が覆う範囲。元の絵の何倍か（cast/enlarge.py の widen と同じ）
 const DARK: f32 = 0.5; // 元データの細かい凹凸の陰を、どれだけ付けるか
 const SKIN_DARK: f32 = 0.15; // 顔の肌は、細かい陰が汚れに見えるので、ごく薄くする
+const STRAND: f32 = 12.0; // 髪に足す元データの細かさの、色の差の限り。形が元データとぴったりは合わないので、奥の肌や影の色を拾うことがある
 
 struct Person {
     parts: Vec<Mesh>, // UPPER から SHOE まで。色を塗った腿があれば、その後
     trees: Vec<Tree>,
-    head: (Mesh, Tree), // 表情の絵を貼る面を、分けた頭
-    painted: Vec<bool>, // head の面のうち、表情の絵を貼る物
-    held: Vec<bool>, // head の面のうち、近くで見る段階では動かさない物
+    painted: Vec<bool>, // 頭の面のうち、表情の絵を貼る物
+    held: Vec<bool>, // 頭の面のうち、近くで見る段階では動かさない物
     masks: Vec<(Mesh, Tree)>, // 元の形の、表情ごとの面。頭から少し浮かせてある。閉じたまぶたを平らに見せるなど、法線は表情ごとに違うことがある
-    fine: Paint, // 今の形の模様を、細かくした物
+    rough: Paint, // 今の形の模様
+    fine: Paint, // それを細かくした物
     crisp: Vec<Vec<f32>>, // 部位の面ごとの、今の形の模様の細かさが足りている度合い
-    needs: Vec<Vec<f32>>, // 部位の面ごとの大事さ。外から見えない面は 0
+    needs: Vec<Vec<f32>>, // 部位の面ごとの大事さ
     hits: Vec<Mesh>, // 弾を当てる形
     tiles: Vec<Tile>,
     scan: Scan,
@@ -93,8 +94,10 @@ struct Dab {
     base: [f32; 3],   // 今の形の模様の色
     shade: [f32; 3],
     sure: f32, // 元データがすぐ近くにあった割合
+    fit: f32, // 元データとぴったり重なっている度合い
     crisp: f32, // 今の形の模様の細かさが、足りている度合い
-    skin: bool,
+    skin: bool, // 顔の肌
+    hair: bool, // 髪と、その飾り
 }
 
 // 奥まった所の明るさ。明るい色ほど、まわりに跳ね返った光が入るので、陰はその色を帯びて薄くなる
@@ -105,14 +108,14 @@ fn deep(open: f32, color: [f32; 3]) -> [f32; 3] {
     })
 }
 
-// 面ごとの大事さ。どの向きからも、同じ部位のほかの面に隠れる面は 0
+// 面ごとの大事さ。外から見えない面は、ごく粗くする。毛束の間には、画素より細い隙間があるので、消すと背景が透ける
 fn need(tree: &Tree) -> Vec<f32> {
     const RAYS: usize = 64;
     parallel(tree.count(), |face| {
         const SPOTS: [[f32; 3]; 7] = [[0.34, 0.33, 0.33], [0.9, 0.05, 0.05], [0.05, 0.9, 0.05], [0.05, 0.05, 0.9], [0.48, 0.48, 0.04], [0.04, 0.48, 0.48], [0.48, 0.04, 0.48]];
         let (corners, facing) = (tree.corners(face), tree.facing(face));
         let seen = SPOTS.iter().enumerate().map(|(i, part)| openness(tree, blend(*part, corners), facing, face * SPOTS.len() + i, RAYS, 3.0)).sum::<f32>() / SPOTS.len() as f32;
-        if seen == 0.0 { 0.0 } else { 0.35 + 0.65 * (seen / 0.25).min(1.0) }
+        if seen == 0.0 { 0.15 } else { 0.35 + 0.65 * (seen / 0.25).min(1.0) }
     })
 }
 
@@ -211,21 +214,15 @@ impl Person {
         let thigh = parts.split_off(PARTS);
         let faces = parts.split_off(FACE);
         parts.extend(thigh);
-        let trees: Vec<Tree> = parts.iter().map(grow).collect();
         let ends: Vec<usize> = std::fs::read(scan.join("ends")).expect("ends がありません").chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize).collect();
         let (head, painted, held) = swap(&parts[HEAD], &faces[0], &ends);
-        let tree = grow(&head);
-        let head = (head, tree);
         let tiles = FACES.iter().map(|face| Tile::new(&faces[0], *face as usize)).collect();
         let masks = faces.into_iter().map(|face| {
             let tree = grow(&face);
             (face, tree)
         }).collect();
-        let mut needs: Vec<Vec<f32>> = (0..parts.len()).map(|i| need(if i == HEAD { &head.1 } else { &trees[i] })).collect();
-        // 顔は一番よく見られるので、鼻筋や頬の丸みを残す
-        needs[HEAD].iter_mut().zip(&painted).filter(|(_, painted)| **painted).for_each(|(need, _)| *need = need.max(1.0) * 4.0);
+        let rough = Paint::of(parts[0].atlas.as_ref().expect("模様がありません"));
         let fine = Paint::read(scan, "fine").expect("fine がありません");
-        let crisp = parts.iter().map(crisp).collect();
         let scan = Scan::read(scan);
         let origins = [WAIST, NECK, KNOT, v3(0.0, HIP.y, 0.0), KNEE, ANKLE, HIP];
         // 脚だけは、まっすぐ立てて書かれているので、元データの向きに合わせる
@@ -235,39 +232,45 @@ impl Person {
             eprintln!("部位 {i}: ずれ {:.2} → {:.2} mm", before * 1000.0, after * 1000.0);
             warp
         });
-        Person { parts, trees, head, painted, held, masks, fine, crisp, tiles, scan, warps, needs, hits }
+        parts[HEAD] = head;
+        let trees: Vec<Tree> = parts.iter().map(grow).collect();
+        let mut needs: Vec<Vec<f32>> = trees.iter().map(need).collect();
+        // 顔は一番よく見られるので、鼻筋や頬の丸みを残す
+        needs[HEAD].iter_mut().zip(&painted).filter(|(_, painted)| **painted).for_each(|(need, _)| *need = need.max(1.0) * 4.0);
+        let crisp = parts.iter().map(crisp).collect();
+        Person { parts, trees, painted, held, masks, rough, fine, crisp, tiles, scan, warps, needs, hits }
     }
 
-    // 部位の、減らす前の形
-    fn shape(&self, part: usize) -> (&Mesh, &Tree) {
-        if part == HEAD { (&self.head.0, &self.head.1) } else { (&self.parts[part], &self.trees[part]) }
-    }
-
-    // 部位の形の上の点に、色を写す。facing は面の向き、smooth は描くときの法線
-    fn dab(&self, part: usize, points: impl Iterator<Item = Vec3>, middle: Vec3, facing: Vec3, smooth: Vec3) -> Dab {
+    // 部位の形の上の点に、色を写す。facing は面の向き、smooth は描くときの法線、roots は元の形の対応する面
+    fn dab(&self, part: usize, points: impl Iterator<Item = Vec3>, middle: Vec3, facing: Vec3, smooth: Vec3, roots: &[u32]) -> Dab {
         let (warp, mesh) = (&self.warps[part], &self.parts[part]);
-        let hit = self.trees[part].nearest(middle, facing).expect("面のない部位です");
+        let hit = self.trees[part].nearest_of(roots, middle, facing).expect("元の面がありません");
         let corners = mesh.faces[hit.face].map(|c| &mesh.corners[c as usize]);
-        let share = |stuff: u8| (0..3).filter(|i| corners[*i].stuff == stuff).map(|i| hit.part[i]).sum::<f32>();
-        let hair = share(HAIR) + share(LIGHT_HAIR) > 0.5;
-        let mut out = Dab { part, at: middle, base: self.fine.sample([0, 1].map(|k| (0..3).map(|i| corners[i].uv[k] as f32 / 65535.0 * hit.part[i]).sum())), crisp: self.crisp[part][hit.face], skin: part == HEAD && share(SKIN) > 0.5, ..Dab::default() };
+        // 模様が押し縮められた所は、細かくした模様だと、画素の間に作られた線が大きく引き伸ばされる
+        let uv = [0, 1].map(|k| (0..3).map(|i| corners[i].uv[k] as f32 / 65535.0 * hit.part[i]).sum());
+        let (fine, rough, crisp) = (self.fine.sample(uv), self.rough.sample(uv), self.crisp[part][hit.face]);
+        let base = [0, 1, 2].map(|k| rough[k] + (fine[k] - rough[k]) * crisp);
+        let skin = (0..3).filter(|i| corners[*i].stuff == SKIN).map(|i| hit.part[i]).sum::<f32>() > 0.5;
+        // 顔と髪の色は、いつも今の形の模様から取る
+        let face = part == HEAD || part == LOCKS;
+        let mut out = Dab { part, at: middle, base, crisp: if face { 1.0 } else { crisp }, skin: part == HEAD && skin, hair: face && !skin, ..Dab::default() };
         let (facing_whole, smooth) = (warp.turn(facing), warp.turn(smooth));
         let mut count = 0.0;
         for p in points {
             count += 1.0;
             let Some(spot) = self.scan.spot(warp.place(p), facing_whole).filter(|spot| spot.far < 0.004) else { continue };
             out.sure += 1.0;
+            out.fit += (1.5 - spot.far * 1000.0).clamp(0.0, 1.0);
             let bump = (sky(spot.normal) / sky(smooth).max(0.2)).clamp(0.70, 1.25);
             let shade = deep(spot.open, spot.color);
-            // 髪のつや。頭の丸みに沿った帯になり、房の向きで切れ切れになる
-            let gloss = if hair { 1.9 * (-((spot.normal.y - 0.62) / 0.17).powi(2)).exp() * spot.open } else { 0.0 };
             for k in 0..3 {
                 out.detail[k] += spot.color[k];
-                out.shade[k] += shade[k] * bump * (1.0 + gloss) + gloss * 0.03;
+                out.shade[k] += if out.hair { (shade[k] * bump).clamp(0.5, 1.1) } else { shade[k] * bump };
             }
         }
         out.detail = out.detail.map(|v| v / f32::max(out.sure, 1.0));
         out.shade = if out.sure > 0.0 { out.shade.map(|v| v / out.sure) } else { [1.0; 3] };
+        out.fit /= f32::max(out.sure, 1.0);
         out.sure /= f32::max(count, 1.0);
         out
     }
@@ -277,13 +280,13 @@ impl Person {
         let nets: Vec<Net> = parallel(self.parts.len(), |part| {
             let painted = |face: usize| part == HEAD && self.painted[face];
             let still = |face: usize| part == HEAD && self.held[face] && limit < 0.003;
-            let mut s = Simplifier::new(Net::new(self.shape(part).0, &painted, &|face| self.needs[part][face] * if still(face) { 1000.0 } else { 1.0 }));
+            let mut s = Simplifier::new(Net::new(&self.parts[part], &painted, &|face| self.needs[part][face] * if still(face) { 1000.0 } else { 1.0 }));
             s.run(limit);
             let mut net = s.net(limit * 6.0);
             net.needs.iter_mut().for_each(|need| *need = need.min(1.0)); // 動かさないための重みを、模様の細かさには使わない
             net
         });
-        let reach = (limit - STEPS[0].0) * 4.5;
+        let reach = limit * 4.5;
         let (normals, stuffs): (Vec<Vec<[Vec3; 3]>>, Vec<Vec<[u8; 3]>>) = parallel(nets.len(), |part| self.dress(part, &nets[part], reach, 0)).into_iter().unzip();
         let layout = unwrap(&nets, size);
         let atlas = Arc::new(self.bake(&nets, &normals, &layout, size));
@@ -329,11 +332,11 @@ impl Person {
         let spots = [spread(own.0), spread(mask.0)];
         let (mut normals, stuffs): (Vec<[Vec3; 3]>, Vec<[u8; 3]>) = (0..net.faces.len()).map(|i| {
             let (corners, facing) = (net.corners(i), net.facing(i).0);
-            let (mesh, tree) = if net.marks[i] { mask } else { own };
             let middle = blend([1.0 / 3.0; 3], corners);
             let found = corners.map(|at| {
                 let at = at + (middle - at) * 0.08; // となりの面の向きを拾わない
-                let hit = tree.nearest(at, facing).expect("面のない部位です");
+                let (mesh, hit) = if net.marks[i] { (mask.0, mask.1.nearest(at, facing)) } else { (own.0, own.1.nearest_of(&net.roots[i], at, facing)) };
+                let hit = hit.expect("元の面がありません");
                 let corners = mesh.faces[hit.face].map(|c| &mesh.corners[c as usize]);
                 let normal = blend(hit.part, corners.map(|c| c.normal)).unit();
                 let normal = spots[net.marks[i] as usize].iter().filter(|(spot, normal)| (*spot - at).length() < reach && normal.dot(facing) > 0.0).fold(normal * (reach * reach * 0.3 + 1e-9), |sum, (spot, normal)| {
@@ -400,10 +403,11 @@ impl Person {
                 let points = (0..steps * steps).map(|k| blend(at(((k % steps) as f32 + 0.5) / steps as f32, ((k / steps) as f32 + 0.5) / steps as f32), corners));
                 let middle = at(0.5, 0.5);
                 let smooth = blend(middle, normals[chart.part][face as usize]).unit();
-                Some(self.dab(chart.part, points, blend(middle, corners), net.facing(face as usize).0, smooth))
+                Some(self.dab(chart.part, points, blend(middle, corners), net.facing(face as usize).0, smooth, &net.roots[face as usize]))
             }).collect::<Vec<_>>()
         }).concat();
-        picture(&finish(&dabs, size, (layout.density * 0.004).ceil() as usize), size, size)
+        let charts: Vec<u32> = spots.iter().map(|spot| if spot.2 == f32::MAX { u32::MAX } else { spot.0 }).collect();
+        picture(&finish(&dabs, &charts, size, (layout.density * 0.004).ceil() as usize), size, size)
     }
 }
 
@@ -433,13 +437,14 @@ fn painted_over(dabs: &[Option<Dab>]) -> Vec<f32> {
 }
 
 // 大まかな色は、今の形の模様に合わせる。元データは、模様の合う所にだけ、細かさと陰として足す。今の形の模様が頼れない所は、元データをそのまま使う
-fn finish(dabs: &[Option<Dab>], size: usize, reach: usize) -> Vec<[f32; 3]> {
+fn finish(dabs: &[Option<Dab>], charts: &[u32], size: usize, reach: usize) -> Vec<[f32; 3]> {
     let known: Vec<bool> = dabs.iter().map(Option::is_some).collect();
+    let blur = |colors: &[[f32; 3]], known: &[bool], reach: usize| blur(colors, known, charts, size, reach);
     let sure: Vec<bool> = dabs.iter().map(|dab| dab.is_some_and(|d| d.sure > 0.5)).collect();
     let both: Vec<bool> = dabs.iter().map(|dab| dab.is_some_and(|d| d.sure > 0.5 && d.crisp > 0.5)).collect();
     let pick = |value: fn(&Dab) -> [f32; 3]| dabs.iter().map(|dab| dab.as_ref().map_or([0.0; 3], value)).collect::<Vec<_>>();
-    let (detail, base) = (blur(&pick(|d| d.detail), &both, size, reach), blur(&pick(|d| d.base), &both, size, reach));
-    let shades = blur(&pick(|d| d.shade), &known, size, 1);
+    let (detail, base) = (blur(&pick(|d| d.detail), &both, reach), blur(&pick(|d| d.base), &both, reach));
+    let shades = blur(&pick(|d| d.shade), &known, 1);
     let over = painted_over(dabs);
     // 広くならした色が違う所は、模様の位置がずれているか、手で直した所
     let keep: Vec<[f32; 3]> = (0..dabs.len()).map(|i| {
@@ -453,14 +458,32 @@ fn finish(dabs: &[Option<Dab>], size: usize, reach: usize) -> Vec<[f32; 3]> {
             _ => 1.0,
         }; 3]
     }).collect();
-    let keep = blur(&keep, &known, size, reach.div_ceil(2));
+    let keep = blur(&keep, &known, reach.div_ceil(2));
+    // 髪の筋が、元データと今の形の模様で同じ所にある度合い（近くでの相関）。違う所に元データを使うと、今の筋が消える
+    let alike = blur(&(0..dabs.len()).map(|i| {
+        let fine = |color: [f32; 3], wide: [f32; 3]| (0..3).map(|k| color[k] - wide[k]).sum::<f32>() / 3.0;
+        dabs[i].as_ref().map_or([0.0; 3], |dab| {
+            let (new, old) = (fine(dab.detail, detail[i]), fine(dab.base, base[i]));
+            [new * old, new * new, old * old]
+        })
+    }).collect::<Vec<_>>(), &both, reach).into_iter().map(|[both, new, old]| {
+        const FLAT: f32 = 4.0; // 今の模様に筋がない所は、元データの筋を足してよい
+        (((both + FLAT) / ((new + FLAT) * (old + FLAT)).sqrt() - 0.3) / 0.3).clamp(0.0, 1.0)
+    }).collect::<Vec<f32>>();
     let mut colors: Vec<[f32; 3]> = dabs.iter().enumerate().map(|(i, dab)| {
         let Some(dab) = dab else { return [0.0; 3] };
         let part = if sure[i] { 1.0 - keep[i][0] } else { 0.0 };
         // 顔の肌は、今の形の模様が頼れる所では、いつもそれを使う
-        let (fine, dark) = if dab.skin { (part * (1.0 - dab.crisp), part * SKIN_DARK) } else { (part, part * DARK) };
+        let (fine, dark) = if dab.skin {
+            (part * (1.0 - dab.crisp), part * SKIN_DARK)
+        } else if dab.hair {
+            (part * dab.fit * alike[i], part * dab.fit * DARK)
+        } else {
+            (part, part * DARK)
+        };
         [0, 1, 2].map(|k| {
-            let color = (dab.detail[k] + (base[i][k] - detail[i][k]) * dab.crisp) * fine + dab.base[k] * (1.0 - fine);
+            let limit = if dab.hair { STRAND } else { 255.0 };
+            let color = dab.base[k] + (dab.detail[k] + (base[i][k] - detail[i][k]) * dab.crisp - dab.base[k]).clamp(-limit, limit) * fine;
             color * (1.0 - (1.0 - (shades[i][k] + dab.shade[k]) * 0.5) * dark).cbrt()
         })
     }).collect();
@@ -490,7 +513,7 @@ fn weights(p: [f32; 2], [a, b, c]: [[f32; 2]; 3]) -> [f32; 3] {
     // 細い三角形では、少し外に出ただけで大きくずれるので、近くに収める
     let part = [side(b, c, p) / area, side(c, a, p) / area, side(a, b, p) / area].map(|v| v.clamp(-0.5, 1.5));
     let sum = part.iter().sum::<f32>();
-    part.map(|v| v / sum)
+    if sum < 0.25 { [1.0 / 3.0; 3] } else { part.map(|v| v / sum) }
 }
 
 // 三角形の中と、外側へ reach までの画素
@@ -519,15 +542,15 @@ fn each_near(t: [[f32; 2]; 3], reach: f32, size: usize, mut put: impl FnMut(usiz
     }
 }
 
-// known の画素だけの、まわり reach 画素の平均
-fn blur(colors: &[[f32; 3]], known: &[bool], size: usize, reach: usize) -> Vec<[f32; 3]> {
+// known の画素だけの、まわり reach 画素の平均。となりに並んだ別の切れ端の色は混ぜない
+fn blur(colors: &[[f32; 3]], known: &[bool], charts: &[u32], size: usize, reach: usize) -> Vec<[f32; 3]> {
     let mut now: Vec<[f32; 4]> = colors.iter().zip(known).map(|(c, known)| if *known { [c[0], c[1], c[2], 1.0] } else { [0.0; 4] }).collect();
     for step in [1, size] {
-        now = (0..size * size).map(|i| {
+        now = parallel(size, |y| (y * size..(y + 1) * size).map(|i| {
             let at = if step == 1 { i % size } else { i / size };
             let (from, to) = (at.saturating_sub(reach), (at + reach).min(size - 1));
-            (from..=to).map(|k| now[i - at * step + k * step]).fold([0.0; 4], |s, v| [0, 1, 2, 3].map(|k| s[k] + v[k]))
-        }).collect();
+            (from..=to).map(|k| i - at * step + k * step).filter(|k| charts[*k] == charts[i]).map(|k| now[k]).fold([0.0; 4], |s, v| [0, 1, 2, 3].map(|k| s[k] + v[k]))
+        }).collect::<Vec<_>>()).concat();
     }
     now.into_iter().map(|v| [0, 1, 2].map(|k| v[k] / v[3].max(1e-6))).collect()
 }

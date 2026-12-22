@@ -171,11 +171,20 @@ def enlarge(cast, out, boxes):
     def through(tool, image):
         return np.asarray(tool.process_pil(Image.fromarray((image + 0.5).clip(0, 255).astype('u1')))).astype(np.float32)
 
+    def steady(tool, image):
+        # 8 通りの向きで拡大して平均する。1 通りだけだと、細い線に、元の絵にない切れ目ができることがある
+        total = 0
+        for turn in range(8):
+            flip = slice(None, None, -1 if turn & 4 else 1)
+            new = through(tool, np.ascontiguousarray(np.rot90(image[:, flip], turn & 3)))
+            total = total + np.rot90(new, -(turn & 3))[:, flip]
+        return total / 8
+
     sheets, parts = read(cast)
     # 表情。くっきりする方だけだと、ひとみの中に元にない模様が出るので、おだやかな方と半分ずつ混ぜる
     tiles = []
     for old in expressions(sheets, parts):
-        new = settle((through(crisp, old) + through(calm, through(calm, old))) / 2, old)
+        new = settle((steady(crisp, old) + steady(calm, old).repeat(2, 0).repeat(2, 1)) / 2, old)
         # ひとみの光の真ん中が、少し暗く抜けるのを埋める
         whole = ndimage.grey_closing(new.min(-1), 9)
         new = np.where((whole > 225)[:, :, None], np.maximum(new, whole[:, :, None]), new)

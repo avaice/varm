@@ -3,7 +3,7 @@ use super::parallel::parallel;
 use super::tree::{Tree, blend};
 use std::path::Path;
 use varm::math::{Vec3, v3};
-use varm::model::{Bone, Mesh};
+use varm::model::{Atlas, Bone, Mesh};
 
 pub struct Scan {
     tree: Tree,
@@ -27,6 +27,10 @@ impl Paint {
         let bytes = std::fs::read(dir.join(name)).ok()?;
         assert_eq!(bytes.len(), size[0] * size[1] * 3, "{name} の大きさが合いません");
         Some(Paint { width: size[0], height: size[1], bytes })
+    }
+
+    pub fn of(atlas: &Atlas) -> Paint {
+        Paint { width: atlas.width, height: atlas.height, bytes: atlas.levels[0].iter().flat_map(|p| [p >> 16, p >> 8, *p].map(|v| v as u8)).collect() }
     }
 
     pub fn sample(&self, uv: [f32; 2]) -> [f32; 3] {

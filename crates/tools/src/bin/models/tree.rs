@@ -121,9 +121,23 @@ impl Tree {
         self.split(child + 1, middle, to);
     }
 
-    // p に一番近い所。向きが facing と違う面は、その分だけ遠いとみなす（薄い布の裏側を選ばない）
-    pub fn nearest(&self, p: Vec3, facing: Vec3) -> Option<Hit> {
+    // 面の、p に一番近い所と、比べるための遠さ（2 乗）。向きが facing と違う面は、その分だけ遠いとみなす（薄い布の裏側を選ばない）
+    fn near(&self, face: u32, p: Vec3, facing: Vec3) -> (f32, Hit) {
         const TURN: f32 = 0.012; // 向きが 90 度違う面は、これだけ遠いとみなす（m）
+        let corners = self.corners[face as usize];
+        let part = closest(p, corners);
+        let d = blend(part, corners) - p;
+        let turn = (1.0 - self.facing[face as usize].dot(facing)) * TURN;
+        (d.dot(d) + turn * turn, Hit { face: face as usize, part, far: d.length() })
+    }
+
+    // 選んだ面の中で、p に一番近い所
+    pub fn nearest_of(&self, faces: &[u32], p: Vec3, facing: Vec3) -> Option<Hit> {
+        faces.iter().map(|face| self.near(*face, p, facing)).min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, hit)| hit)
+    }
+
+    // p に一番近い所
+    pub fn nearest(&self, p: Vec3, facing: Vec3) -> Option<Hit> {
         let apart = |node: &Node| {
             let d = high(high(node.low - p, p - node.high), Vec3::default());
             d.dot(d)
@@ -146,14 +160,9 @@ impl Tree {
                 continue;
             }
             for face in &self.order[node.from as usize..(node.from + node.count) as usize] {
-                let corners = self.corners[*face as usize];
-                let part = closest(p, corners);
-                let d = blend(part, corners) - p;
-                let turn = (1.0 - self.facing[*face as usize].dot(facing)) * TURN;
-                let far = d.dot(d) + turn * turn;
+                let (far, hit) = self.near(*face, p, facing);
                 if far < limit {
-                    limit = far;
-                    best = Some(Hit { face: *face as usize, part, far: d.length() });
+                    (limit, best) = (far, Some(hit));
                 }
             }
         }

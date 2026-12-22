@@ -12,10 +12,10 @@ pub struct Net {
     pub faces: Vec<[u32; 3]>,
     pub marks: Vec<bool>, // 面ごとの印。印の違う面の境目は、なるべく動かさない
     pub needs: Vec<f32>,  // 面ごとの大事さ。1 で普通。めったに見えない面は小さくして、粗くする
+    pub roots: Vec<Vec<u32>>, // 面ごとの、代わりをしている元の面（と、そのまわり）の番号。模様や法線を、重なった別の物から拾わないために使う
 }
 
 impl Net {
-    // need が 0 の面は、入れない
     pub fn new(mesh: &Mesh, mark: &dyn Fn(usize) -> bool, need: &dyn Fn(usize) -> f32) -> Net {
         let mut found = HashMap::new();
         let mut places = Vec::new();
@@ -28,11 +28,12 @@ impl Net {
         }).collect();
         let mut net = Net { places, ..Net::default() };
         for (i, face) in mesh.faces.iter().map(|f| f.map(|i| whose[i as usize])).enumerate() {
-            let ([a, b, c], need) = (face, need(i));
-            if a != b && b != c && c != a && need > 0.0 {
+            let [a, b, c] = face;
+            if a != b && b != c && c != a {
                 net.faces.push(face);
                 net.marks.push(mark(i));
-                net.needs.push(need);
+                net.needs.push(need(i));
+                net.roots.push(vec![i as u32]);
             }
         }
         net
@@ -50,13 +51,14 @@ impl Net {
         (turn * (1.0 / long.max(1e-12)), long * 0.5)
     }
 
-    // 選んだ面だけの形
-    fn pick(&self, faces: impl Iterator<Item = usize>) -> Net {
+    // 選んだ面だけの形。roots は、面の代わりをしている元の面
+    fn pick(&self, faces: impl Iterator<Item = usize>, roots: impl Fn(usize) -> Vec<u32>) -> Net {
         let mut place = HashMap::new();
         let mut net = Net::default();
         for face in faces {
             net.marks.push(self.marks[face]);
             net.needs.push(self.needs[face]);
+            net.roots.push(roots(face));
             net.faces.push(self.faces[face].map(|p| *place.entry(p).or_insert_with(|| {
                 net.places.push(self.places[p as usize]);
                 net.places.len() as u32 - 1
@@ -134,7 +136,8 @@ pub struct Simplifier {
     alive: Vec<bool>,
     around: Vec<Vec<u32>>, // 点ごとの、まわりの面
     quadrics: Vec<Quadric>,
-    crowds: Vec<Vec<(Vec3, f32)>>, // 面ごとの、その面が表している元の頂点と、大事さ
+    seeds: Vec<(Vec3, f32, Vec<u32>)>, // 元の頂点と、大事さと、まわりの元の面
+    crowds: Vec<Vec<u32>>, // 面ごとの、その面が表している元の頂点の番号
     versions: Vec<u32>,
     heap: BinaryHeap<Fold>,
 }
@@ -142,7 +145,7 @@ pub struct Simplifier {
 impl Simplifier {
     pub fn new(net: Net) -> Simplifier {
         let count = net.places.len();
-        let mut s = Simplifier { alive: vec![true; net.faces.len()], around: vec![Vec::new(); count], quadrics: vec![Quadric::default(); count], crowds: vec![Vec::new(); net.faces.len()], versions: vec![0; count], heap: BinaryHeap::new(), net };
+        let mut s = Simplifier { alive: vec![true; net.faces.len()], around: vec![Vec::new(); count], quadrics: vec![Quadric::default(); count], seeds: Vec::new(), crowds: vec![Vec::new(); net.faces.len()], versions: vec![0; count], heap: BinaryHeap::new(), net };
         let mut edges: HashMap<(u32, u32), [u32; 2]> = HashMap::new(); // 辺ごとの、印のない面と、ある面の数
         let ends = |face: [u32; 3], k: usize| (face[k], face[(k + 1) % 3]);
         for (i, face) in s.net.faces.iter().enumerate() {
@@ -166,10 +169,11 @@ impl Simplifier {
                 s.quadrics[q as usize].add(&wall);
             }
         }
-        for (at, around) in s.net.places.iter().zip(&s.around) {
+        for (i, (at, around)) in s.net.places.iter().zip(&s.around).enumerate() {
+            let need = around.iter().map(|f| s.net.needs[*f as usize]).fold(0.0, f32::max);
+            s.seeds.push((*at, need, around.iter().flat_map(|f| s.net.roots[*f as usize].iter().copied()).collect()));
             if let Some(first) = around.first() {
-                let need = around.iter().map(|f| s.net.needs[*f as usize]).fold(0.0, f32::max);
-                s.crowds[*first as usize].push((*at, need));
+                s.crowds[*first as usize].push(i as u32);
             }
         }
         for (a, b) in edges.into_keys() {
@@ -238,7 +242,8 @@ impl Simplifier {
                 continue;
             }
             let now: Vec<[Vec3; 3]> = faces.iter().zip(&stays).filter(|(_, stays)| **stays).map(|(face, _)| moved(face)).collect();
-            let far = around().flat_map(|f| &self.crowds[*f as usize]).map(|(at, need)| {
+            let far = around().flat_map(|f| &self.crowds[*f as usize]).map(|i| {
+                let (at, need, _) = &self.seeds[*i as usize];
                 now.iter().map(|corners| (blend(closest(*at, *corners), *corners) - *at).length()).fold(f32::MAX, f32::min) * need
             }).try_fold(cost, |most, far| (far * APART < limit).then_some(most.max(far * APART)));
             if let Some(cost) = far {
@@ -284,7 +289,7 @@ impl Simplifier {
             }
             let Some((_, place)) = self.price(a, b) else { continue };
             let faces: Vec<u32> = self.around[a as usize].iter().chain(&self.around[b as usize]).copied().collect();
-            let crowd: Vec<(Vec3, f32)> = faces.into_iter().flat_map(|f| std::mem::take(&mut self.crowds[f as usize])).collect();
+            let crowd: Vec<u32> = faces.into_iter().flat_map(|f| std::mem::take(&mut self.crowds[f as usize])).collect();
             for face in std::mem::take(&mut self.around[b as usize]) {
                 let points = self.net.faces[face as usize];
                 if points.contains(&a) {
@@ -297,13 +302,14 @@ impl Simplifier {
             }
             self.merge(a);
             self.net.places[a as usize] = place;
-            for (at, need) in crowd {
+            for i in crowd {
+                let at = self.seeds[i as usize].0;
                 let far = |f: &u32| {
                     let corners = self.net.corners(*f as usize);
                     (blend(closest(at, corners), corners) - at).length()
                 };
                 if let Some(face) = self.around[a as usize].iter().copied().min_by(|f, g| far(f).total_cmp(&far(g))) {
-                    self.crowds[face as usize].push((at, need));
+                    self.crowds[face as usize].push(i);
                 }
             }
             let moved = self.quadrics[b as usize];
@@ -340,9 +346,16 @@ impl Simplifier {
             *low = v3(low.x.min(at.x), low.y.min(at.y), low.z.min(at.z));
             *high = v3(high.x.max(at.x), high.y.max(at.y), high.z.max(at.z));
         }
-        self.net.pick(faces.into_iter().filter(|i| {
+        let kept = faces.into_iter().filter(|i| {
             let (low, high) = boxes[&find(&mut root, self.net.faces[*i][0])];
             (high - low).length() >= dust
-        }))
+        });
+        self.net.pick(kept, |face| {
+            let near = self.net.faces[face].into_iter().flat_map(|p| &self.around[p as usize]);
+            let mut roots: Vec<u32> = near.flat_map(|f| &self.crowds[*f as usize]).flat_map(|i| &self.seeds[*i as usize].2).copied().collect();
+            roots.sort_unstable();
+            roots.dedup();
+            roots
+        })
     }
 }
