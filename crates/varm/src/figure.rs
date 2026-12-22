@@ -521,7 +521,8 @@ unsafe fn triangle<L: Lanes>(batch: &Batch, face: &[u32; 3], (base, end): (i32, 
 const GAP: f32 = 0.012; // 後ろの物がこれより（m）離れていれば、輪郭とみなす
 const INSIDE: f32 = 5.0; // 輪郭の色を取る所の、縁からの距離（画素）
 
-// 輪郭の辺を、外側の画素になじませる。三角形は、a から b へ進む向きの右にある
+// 輪郭の辺を、まわりになじませる。辺が画素を横切る割合だけ、外側の画素には縁の色を、内側の画素には外の色を混ぜる。
+// 三角形は、a から b へ進む向きの右にある
 #[inline(always)]
 unsafe fn edge<L: Lanes>(batch: &Batch, ends: &[u32; 3], (base, end): (i32, i32), width: i32, line: impl Fn(usize) -> (*mut u32, *mut u32)) {
     let (a, b) = (&batch.dots[(ends[0] & !FLAT) as usize], &batch.dots[ends[1] as usize]);
@@ -545,7 +546,6 @@ unsafe fn edge<L: Lanes>(batch: &Batch, ends: &[u32; 3], (base, end): (i32, i32)
     }
     let piece = &batch.pieces[a.piece as usize];
     let dark = if ends[0] & FLAT != 0 { 0.0 } else { piece.line };
-    let half = 0.5 + dark * 0.5; // 線の太さの半分
     let Sheet { texels: picture, wide, tall, .. } = piece.sheet(0);
     // 両端の色の平均。髪の束の縁には、模様に濃い影が描いてあることが多く、そのまま取ると黒い線になるので、少し面の内側の色を取る
     let c = &batch.dots[ends[2] as usize];
@@ -562,7 +562,9 @@ unsafe fn edge<L: Lanes>(batch: &Batch, ends: &[u32; 3], (base, end): (i32, i32)
     }
     let all = L::allf;
     let (zero, one, color) = (L::zero(), all(1.0), L::all32(color as i32));
-    let reach = half + 0.5;
+    let reach = 0.5 + dark * 0.5; // 近くの物では、線の分だけ太くする
+    // 内側の画素から見て、外の画素がある向き（縦か横の、近い方）
+    let (ox, oy) = if ty.abs() > tx.abs() { (if ty > 0.0 { 1 } else { -1 }, 0) } else { (0, if tx > 0.0 { -1 } else { 1 }) };
     let (top, bottom) = (((ay.min(ay + dy) - reach).max(0.0) as i32).max(base), ((ay.max(ay + dy) + reach).max(0.0) as i32 + 1).min(end));
     let (left, right) = (ax.min(ax + dx) - reach, ax.max(ax + dx) + reach);
     // 行ごとの、線に近い所。横に寝た線では、全部を調べる
@@ -574,26 +576,44 @@ unsafe fn edge<L: Lanes>(batch: &Batch, ends: &[u32; 3], (base, end): (i32, i32)
         let middle = ax + py * lean;
         let (left, right) = (left.max(middle - side), right.min(middle + side));
         let (pixels, depths) = line((y - base) as usize);
+        // 帯の外の画素は読めないので、代わりに自分自身を見る。外の画素がなければ、下の奥行きの比べで外れて、内側の画素には混ぜない
+        let beside = |x: i32, step: i32| {
+            let (nx, ny) = (x + ox * step, y + oy * step);
+            let inside = nx >= 0 && nx + 4 <= width && (base..end).contains(&ny);
+            let (pixels, depths) = if inside { line((ny - base) as usize) } else { (pixels, depths) };
+            let at = if inside { nx } else { x } as usize;
+            unsafe { (pixels.add(at).cast::<u8>(), depths.add(at).cast::<u8>()) }
+        };
         let (left, right) = ((left.max(0.0) as i32) & !3, (right.max(0.0) as i32 + 1).min(width));
         for x in (left..right).step_by(4) {
             let px = L::addf(all(x as f32 - ax), ramp);
             let along = L::addf(L::mulf(px, all(tx)), all(py * ty));
             let far = L::subf(L::mulf(px, all(ty)), all(py * tx));
             let far = L::maxf(far, L::subf(zero, far));
-            // 線の両端は、画素の半分までで切る
-            let part = L::minf(L::minf(L::subf(all(reach), far), L::addf(along, all(0.5))), L::subf(all(long + 0.5), along));
-            let part = L::minf(L::maxf(part, zero), one);
+            // 辺のうち、この画素の幅に入る長さ。短い辺が続く所でも、足して 1 を越えない
+            let within = L::subf(L::minf(L::addf(along, all(0.5)), all(long)), L::maxf(L::subf(along, all(0.5)), zero));
+            let within = L::maxf(within, zero);
+            let out = L::mulf(L::subf(all(reach), far), within);
+            if L::signs(L::moref(out, zero)) == 0 {
+                continue;
+            }
+            let inner = L::mulf(L::subf(all(0.5), far), within);
             unsafe {
                 let (to, wall) = (pixels.add(x as usize).cast::<u8>(), depths.add(x as usize).cast::<u8>());
+                let ((outer, outer_wall), (_, inner_wall)) = (beside(x, 1), beside(x, -1));
                 let near = L::mulf(L::addf(all(a.w), L::mulf(along, all(deeper))), all(gap));
-                let part = L::and(part, L::moref(near, L::small(L::load_a(wall))));
+                let open = |wall: *const u8| L::moref(near, L::small(L::load(wall)));
+                // 1 画素の幅しかない細い束は、内側から削ると点線に見えるので、もう 1 つ内側まで物がある所だけ混ぜる
+                let edge = L::without(open(outer_wall), open(inner_wall));
+                let open = open(wall);
+                let part = L::minf(L::maxf(L::pick(open, out, L::and(inner, edge)), zero), one);
                 if L::signs(L::moref(part, zero)) == 0 {
                     continue;
                 }
+                let other = L::pick(open, color, L::load(outer));
                 let part = L::whole(L::mulf(part, all(256.0)));
                 let part = L::or(part, L::shl32::<16>(part));
-                let old = L::load_a(to);
-                L::store_a(to, L::mix(old, color, L::low32s(part, part), L::up32s(part, part)));
+                L::store_a(to, L::mix(L::load_a(to), other, L::low32s(part, part), L::up32s(part, part)));
             }
         }
     }

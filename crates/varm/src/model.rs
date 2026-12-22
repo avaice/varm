@@ -45,7 +45,33 @@ impl Atlas {
             }).collect();
             levels.push(small);
         }
+        crisp(&mut levels, width);
         Some(Atlas { width, height, levels, encoded })
+    }
+}
+
+// 縮めた絵の、まわりとの色の差を強める。離れた顔の目は 2〜3 画素しかなく、ただの平均では肌の色に溶けて見えなくなる。服の柄も同じ。
+// 元になった 4 画素の色の範囲は越えないので、もともとなかった明るい縁などは出ない
+fn crisp(levels: &mut [Vec<u32>], width: usize) {
+    const GAIN: i32 = 2;
+    // 直す前の、1 つ細かい段
+    let mut from = levels[0].clone();
+    for (level, picture) in levels.iter_mut().enumerate().skip(1) {
+        let (wide, tall) = (width >> level, picture.len() / (width >> level));
+        let plain = picture.clone();
+        for (i, p) in picture.iter_mut().enumerate() {
+            let (x, y) = (i % wide, i / wide);
+            let four = [0, 1, wide * 2, wide * 2 + 1].map(|d| from[(y * wide * 2 + x) * 2 + d]);
+            let (up, down, left, right) = (y.saturating_sub(1) * wide, (y + 1).min(tall - 1) * wide, x.saturating_sub(1), (x + 1).min(wide - 1));
+            let row = y * wide;
+            *p = [16, 8, 0].iter().map(|shift| {
+                let at = |i: usize| (plain[i] >> shift & 255) as i32;
+                let near = (at(up + x) + at(down + x) + at(row + left) + at(row + right)) * 2 + at(up + left) + at(up + right) + at(down + left) + at(down + right) + at(i) * 4;
+                let (low, high) = four.iter().map(|p| (p >> shift & 255) as i32).fold((255, 0), |(low, high), v| (low.min(v), high.max(v)));
+                ((at(i) + (at(i) * 16 - near) * GAIN / 16).clamp(low, high) as u32) << shift
+            }).sum();
+        }
+        from = plain;
     }
 }
 
