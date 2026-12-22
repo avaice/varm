@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# Blender で作った一番細かい形（元の形.kpc）に、GLB の細かい模様と凹凸を写し、表情を描いて、cast/<名前>.kpc を作る。Blender は使わない
+# Blender で作った人物（元の形.kpc）の模様と表情の絵を細かくし、GLB の細かい模様と凹凸を足して、cast/<名前>.kpc を作る。Blender は使わない
 #   python3 detail.py <名前> <GLB> <元の形.kpc> [作業フォルダ]
 # 途中でできる物は、作業フォルダ（何も書かなければ build/cast/<名前>）に残る。GLB を開いた物があれば、それを使う
 import io
@@ -14,7 +14,7 @@ from PIL import Image
 
 HERE = os.path.dirname(os.path.abspath(__file__)) + '/'
 sys.path.insert(0, HERE)
-import face
+import enlarge
 import varm_cast
 
 Image.MAX_IMAGE_PIXELS = None
@@ -100,70 +100,8 @@ def pose(C, out):
     if C.bake_hide:
         gone |= C.bake_hide(moved, colors)
     drop = ((after / np.maximum(before, 1e-7)).max(1) > 2.5) & (after.max(1) > 0.003) | gone[joined].any(1)
-    # 顔のまわりの細い房を塗り直すための、髪と肌の色
-    head = co[:, 2] > 1.56
-    skin = varm_cast.skin_default(colors) & head & (co[:, 1] < -0.05) & (np.abs(co[:, 0]) < 0.05)
-    tones = [np.median(colors[group], 0) * 255 for group in (C.hair(colors) & head, skin)]
-    open(out + 'hair', 'w').write(' '.join(f'{v:.1f}' for v in np.concatenate(tones)))
     varm_cast.varm(moved)[weld].astype('<f4').tofile(out + 'posed')
     faces[~drop][:, [0, 2, 1]].astype('<u4').tofile(out + 'kept')  # 左右を裏返したので、回る向きも逆にする
-
-
-def fill(values, known):
-    # known でない所を、まわりの値でなめらかに埋める
-    out = varm_cast.spread(values.copy(), known)
-    for r in (48, 24, 12, 6, 3, 1):
-        for _ in range(4):
-            for axis in (0, 1):
-                pad = [(0, 0)] * 3
-                pad[axis] = (r + 1, r)
-                total = np.cumsum(np.pad(out, pad, 'edge'), axis)
-                n = out.shape[axis]
-                out = (np.take(total, np.arange(2 * r + 1, 2 * r + 1 + n), axis) - np.take(total, np.arange(n), axis)) / (2 * r + 1)
-            out[known] = values[known]
-    return out
-
-
-def plain(C, out):
-    # 目と口を消した顔。前髪は残す
-    size = face.SIZE
-    rgb = np.fromfile(out + 'rest', 'u1').reshape(size, size, 3) / 255
-    front = np.fromfile(out + 'rest.front', '<f4').reshape(size, size)
-    y, x = np.mgrid[0:size, 0:size] + 0.5
-    # 顔の丸みを式で表し、それより手前にある、肌の色でない所を髪とみなす
-    u, v = x / size * 2 - 1, y / size * 2 - 1
-    terms = np.stack([u ** a * v ** b for a in range(5) for b in range(5 - a)], -1)
-    use = front != 0
-    for _ in range(8):
-        fit = np.linalg.lstsq(terms[use][::7], front[use][::7], rcond=None)[0]
-        over = front - terms @ fit
-        use = (front != 0) & (over < 0.003)
-    skin = C.face_skin(rgb.reshape(-1, 3)).reshape(size, size)
-    hair = (front != 0) & (over > 0.004) & ~skin & C.FACE_HAIR
-    k = C.EYE[0] / 80
-    eyes, brows = np.zeros((size, size), bool), np.zeros((size, size), bool)
-    for cx, cy in C.EYES:
-        eyes |= varm_cast.ellipse((cx, cy - 4 * k), (100 * k, 72 * k))
-        brows |= varm_cast.ellipse((cx, cy - 70 * k), (98 * k, 62 * k))
-        # まつ毛の残り
-        hair &= ~(varm_cast.ellipse((cx, cy - 20 * k), (140 * k, 100 * k)) & (rgb.max(-1) < 0.31))
-    hair &= ~eyes
-    spots = (front != 0) & ~skin & (np.abs(x - size / 2) < 150 * k)  # 肌に残った、髪や線の汚れ
-    drawn = (eyes | brows | spots | varm_cast.ellipse(C.MOUTH, (62 * k, 30 * k))) & ~hair
-    # 凹凸の陰も、目のくぼみの分は消して、まわりからつなぐ
-    shade = np.fromfile(out + 'rest.shade', 'u1').reshape(size, size, 3) / 128
-    known = (front != 0) & ~drawn
-    drawn = drawn[:, :, None]
-    return np.where(drawn, fill(rgb, known & skin), rgb), np.where(drawn, fill(shade, known & ~hair), shade)
-
-
-def faces(C, out):
-    base, shade = plain(C, out)
-    tile = face.SIZE // 2
-    sheet = np.zeros((tile * 2, tile * 3, 3))
-    for i, picture in enumerate(face.draw(C, base * np.cbrt(np.clip(shade, 0.35, 1.2)))):
-        sheet[i // 3 * tile:][:tile, i % 3 * tile:][:, :tile] = picture.reshape(tile, 2, tile, 2, 3).mean((1, 3))
-    Image.fromarray((sheet * 255 + 0.5).astype('u1')).save(out + 'faces.jpg', quality=93, subsampling=0)
 
 
 def main(name, glb, cast, out=None):
@@ -175,10 +113,8 @@ def main(name, glb, cast, out=None):
         unpack(glb, out)
     if not os.path.exists(out + 'kept'):
         pose(C, out)
-    tool = HERE + '../target/release/lods'
-    subprocess.run([tool, 'rest', cast, out], check=True)
-    faces(C, out)
-    subprocess.run([tool, 'build', cast, out, HERE + name + '.kpc'], check=True)
+    enlarge.enlarge(cast, out)
+    subprocess.run([HERE + '../target/release/lods', cast, out, HERE + name + '.kpc'], check=True)
 
 
 if __name__ == '__main__':

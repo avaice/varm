@@ -1601,7 +1601,7 @@ impl Game {
         let glow = Glow { soft: light * 0.9, hard: light * 0.6, dir: v3(0.35, 0.80, 0.48) };
         let bone = bomb_bone(at);
         let across = |z: f32| Limb { from: bone.place(v3(-0.13, 0.06, z)), to: bone.place(v3(0.13, 0.06, z)), thick: (0.07, 0.07) };
-        renderer.shade(camera, &Shade::new(&[across(-0.05), across(0.05)], at.y, glow.dir, 0.42, 0.62));
+        renderer.shade(camera, &Shade::new(&[across(-0.05), across(0.05)], at.y, glow.dir, 0.60, 0.92));
         renderer.mesh(camera, &self.art.models.0[cast::BOMB][(size < 120.0) as usize + (size < 60.0) as usize], &bone, &cast::colors(CAST[0], ATTACK), &glow);
     }
 }

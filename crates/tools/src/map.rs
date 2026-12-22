@@ -41,6 +41,7 @@ struct SkyColors {
     zenith: Point,
     #[serde(default)]
     glow: Point,
+    cloud: Option<f32>, // 雲が空を覆う割合
 }
 
 #[derive(Deserialize)]
@@ -190,6 +191,7 @@ pub fn load(path: &Path, materials: &Materials) -> Result<Level, String> {
 fn build(file: File, materials: &Materials) -> Result<Level, String> {
     let sky = Sky { horizon: vec(file.sky.horizon), zenith: vec(file.sky.zenith), glow: vec(file.sky.glow) };
     let mut level = Level::new(materials.clone(), sky);
+    level.cloud = file.sky.cloud.unwrap_or(level.cloud);
     if let Some(sun) = file.sun {
         if vec(sun.direction).length() < 1e-3 || sun.direction[1] <= 0.0 {
             return Err("sun.direction は、上（y が正）にある太陽への向きで書きます".into());

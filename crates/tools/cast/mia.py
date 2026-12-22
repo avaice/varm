@@ -116,10 +116,3 @@ def upper_backing(position, normal, uv, material):
     ids = ids[np.argmin(d,axis=1)]
     samples = np.repeat(uv[ids], 3, axis=0)
     return pts.reshape(-1,3), np.repeat(ns,3,axis=0), samples, np.repeat(material[ids], 3)
-
-# 目と口の絵（face.py）
-IRIS = [(.40, .09, .25), (.88, .31, .55), (1.0, .76, .88), (.36, .05, .20)]
-LASH = (.15, .07, .11)
-BROW = (.36, .22, .30)
-SPARK = 'heart'
-LIPS = 'pout'

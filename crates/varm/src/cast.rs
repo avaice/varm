@@ -88,10 +88,6 @@ pub const ACCENT: u8 = 19;
 pub const LIGHT_HAIR: u8 = 20;
 pub const TIGHTS: u8 = 21;
 pub const GOLD: u8 = 22;
-
-// 肌に当たる光の色（赤、緑、青）。まわりの青い光で灰色に見えないように、少し暖かくする
-pub const WARM: Vec3 = v3(1.14, 1.0, 0.90);
-
 pub const SHINE: [f32; 23] =
     [0.02, 0.03, 0.10, 0.20, 0.03, 0.02, 0.50, 0.30, 0.12, 0.0, 0.08, 0.0, 0.03, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.06, 0.24, 0.03, 0.48];
 
@@ -134,8 +130,7 @@ pub fn colors(who: Character, side: usize) -> [Vec3; SHINE.len()] {
         rgb(0xa23751),
         rgb(accent),
         rgb(tip),
-        // 腿。模様を塗ったすねと、膝でつながる色にする
-        rgb(match who { Nana => 0xfff6f4, Ruri => 0x4e4141, Yuki => 0xebcfc3, Shiori => 0xebe0dd, Mia => 0x4a3c44 }),
+        rgb(if matches!(who, Shiori | Nana) { 0xfff6f4 } else { 0x58465d }),
         rgb(0xffca6b),
     ]
 }

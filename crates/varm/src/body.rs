@@ -19,9 +19,8 @@ const SHIN: f32 = KNEE.y - ANKLE.y;
 const MUZZLE: Vec3 = v3(0.10, 1.49, 0.82);
 const SNIPER_MUZZLE: Vec3 = v3(0.10, 1.49, 1.156);
 
-pub const ERRORS: [f32; LEVELS] = [0.0011, 0.0026, 0.0070, 0.0160]; // 形ごとの、元の形とのずれ（m）
+pub const ERRORS: [f32; LEVELS] = [0.0011, 0.0026, 0.0070, 0.0220]; // 形ごとの、元の形とのずれ（m）
 const NEAR: f32 = 1.0; // 画面でのずれがこの画素数より小さければ、粗い形を使う
-const TINT: f32 = 0.3; // 人物が、まわりの光の色味を受ける割合
 const DUCK: f32 = 0.55; // 解除でしゃがむと、目の下がる高さ
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -496,8 +495,7 @@ impl Body {
         let sunny = scene.sun.y > 0.0 && scene.trace(chest, scene.sun, 200.0).is_none();
         let light = scene.light_at(chest);
         let level = (light.x + light.y + light.z) / 3.0;
-        // 空や壁の色が、肌や髪の色を変えてしまわないように、色味は少しだけ受ける
-        let color = (light * TINT + v3(level, level, level) * (1.0 - TINT)) * (level.clamp(0.16, 1.3) / level.max(0.01));
+        let color = light * (level.clamp(0.16, 1.3) / level.max(0.01));
         // 日なたでは太陽から、日陰では斜め上から当てる
         self.sunny = sunny;
         self.glow = if sunny {
@@ -721,8 +719,8 @@ impl Body {
             Some([from, to]) => between(from, to, (self.fall * 1.25).min(1.0)),
             None => self.held(&bones),
         };
-        // 日なたでは、日の光がほとんどを占める
-        let (hard, soft) = if self.sunny { (0.70, 0.40) } else { (0.42, 0.62) };
+        // 日なたでは、日の光がほとんどを占める。日陰では、足元のまわりに柔らかく濃い影を置いて、床に立っているように見せる
+        let (hard, soft) = if self.sunny { (0.72, 0.50) } else { (0.60, 0.92) };
         let limbs = self.limbs(&bones, who, (!empty).then_some(&held));
         renderer.shade(camera, &Shade::new(&limbs, self.ground, self.glow.dir, hard, soft));
         let colors = cast::colors(who, side);

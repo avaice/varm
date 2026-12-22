@@ -9,6 +9,7 @@ pub mod body;
 pub mod bot;
 pub mod cast;
 pub mod chat;
+pub mod dome;
 pub mod effects;
 pub mod emblem;
 pub mod game;

@@ -11,9 +11,34 @@ pub struct Scan {
     normals: Vec<Vec3>,
     open: Vec<f32>, // まわりの空き具合。0 で全部ふさがっている
     uv: Vec<[f32; 2]>,
-    image: (usize, usize, Vec<u8>),
-    strands: Vec<bool>, // 顔のまわりの、薄い髪の房か
-    hair: [[f32; 3]; 2], // 髪と肌の色
+    image: Paint,
+}
+
+// 色の絵。<名前> に画素を RGB で、<名前>.size に幅と高さを書いておく
+pub struct Paint {
+    width: usize,
+    height: usize,
+    bytes: Vec<u8>,
+}
+
+impl Paint {
+    pub fn read(dir: &Path, name: &str) -> Option<Paint> {
+        let size: Vec<usize> = std::fs::read_to_string(dir.join(format!("{name}.size"))).ok()?.split_whitespace().map(|v| v.parse().unwrap()).collect();
+        let bytes = std::fs::read(dir.join(name)).ok()?;
+        assert_eq!(bytes.len(), size[0] * size[1] * 3, "{name} の大きさが合いません");
+        Some(Paint { width: size[0], height: size[1], bytes })
+    }
+
+    pub fn sample(&self, uv: [f32; 2]) -> [f32; 3] {
+        let Paint { width, height, bytes } = self;
+        let at = [(uv[0], *width), (uv[1], *height)].map(|(v, size)| (v.rem_euclid(1.0) * size as f32 - 0.5).clamp(0.0, size as f32 - 1.001));
+        let (x, y) = (at[0] as usize, at[1] as usize);
+        let (s, t) = (at[0] - x as f32, at[1] - y as f32);
+        [0, 1, 2].map(|k| {
+            let row = |y: usize| bytes[(y * width + x) * 3 + k] as f32 * (1.0 - s) + bytes[(y * width + x + 1) * 3 + k] as f32 * s;
+            row(y) * (1.0 - t) + row(y + 1) * t
+        })
+    }
 }
 
 // 今の形から元データへの、なめらかなずれ。粗い升目から順に求めて、足し合わせる
@@ -64,7 +89,6 @@ pub struct Spot {
     pub color: [f32; 3],
     pub normal: Vec3,
     pub open: f32,
-    pub strand: f32, // 薄い髪の房である度合い
     pub far: f32,
 }
 
@@ -77,8 +101,7 @@ impl Scan {
         let places: Vec<Vec3> = numbers(&dir.join("posed")).chunks_exact(3).map(|p| v3(p[0], p[1], p[2])).collect();
         let uv: Vec<[f32; 2]> = numbers(&dir.join("uv")).chunks_exact(2).map(|p| [p[0], p[1]]).collect();
         let faces: Vec<[u32; 3]> = numbers(&dir.join("kept")).chunks_exact(3).map(|f| [f[0], f[1], f[2]].map(f32::to_bits)).collect();
-        let size: Vec<usize> = std::fs::read_to_string(dir.join("color.size")).unwrap().split_whitespace().map(|v| v.parse().unwrap()).collect();
-        let image = (size[0], size[1], std::fs::read(dir.join("color")).unwrap());
+        let image = Paint::read(dir, "color").expect("color がありません");
         // 模様の継ぎ目で分かれた頂点は、同じ場所のものをまとめて法線を計る
         let key = |p: Vec3| [p.x, p.y, p.z].map(|v| (v * 100_000.0).round() as i32);
         let mut sums = std::collections::HashMap::new();
@@ -96,26 +119,7 @@ impl Scan {
         let open = parallel(places.len().div_ceil(PIECE), |piece| {
             (piece * PIECE..((piece + 1) * PIECE).min(places.len())).map(|i| openness(&tree, places[i], normals[i], i, 16, 0.25)).collect::<Vec<f32>>()
         }).concat();
-        // 元の模様は、顔のまわりの細い房にも肌の色を塗っている。厚みで見分けて、髪の色へ戻す
-        let strands = parallel(places.len().div_ceil(PIECE), |piece| {
-            (piece * PIECE..((piece + 1) * PIECE).min(places.len())).map(|i| {
-                let (p, x) = (places[i], places[i].x.abs());
-                let near = p.y > 1.42 && !(x < 0.045 && p.y < 1.585) && !(x > 0.055 && p.y > 1.605); // 顔の真ん中と襟、上の飾りは除く
-                let ear = x > 0.082 && (1.545..1.61).contains(&p.y) && p.z < 0.045;
-                near && !ear && tree.first(p - normals[i] * 0.0006, -normals[i], 0.05, false) < 0.012
-            }).collect::<Vec<bool>>()
-        }).concat();
-        let hair: Vec<f32> = std::fs::read_to_string(dir.join("hair")).expect("hair がありません").split_whitespace().map(|v| v.parse().unwrap()).collect();
-        let hair = [0, 3].map(|k| [hair[k], hair[k + 1], hair[k + 2]]);
-        Scan { tree, faces, normals, open, uv, image, strands, hair }
-    }
-
-    // 髪の房の色から、肌の色が混ざった分を引く
-    pub fn clean(&self, color: [f32; 3], strand: f32) -> [f32; 3] {
-        let [hair, skin] = self.hair;
-        let way = [0, 1, 2].map(|k| skin[k] - hair[k]);
-        let along = (0..3).map(|k| (color[k] - hair[k]) * way[k]).sum::<f32>() / way.iter().map(|v| v * v).sum::<f32>();
-        [0, 1, 2].map(|k| color[k] - way[k] * along.max(0.0) * strand)
+        Scan { tree, faces, normals, open, uv, image }
     }
 
     // 部位の形を、なめらかに曲げて元データに重ねる。返すのは、残ったずれ（真ん中の値、m）も
@@ -158,24 +162,11 @@ impl Scan {
         let face = self.faces[hit.face];
         let uv = [0, 1].map(|k| (0..3).map(|i| self.uv[face[i] as usize][k] * hit.part[i]).sum::<f32>());
         let normal = blend(hit.part, face.map(|i| self.normals[i as usize]));
-        let strand = (0..3).map(|i| self.strands[face[i] as usize] as u8 as f32 * hit.part[i]).sum();
         Some(Spot {
-            color: self.clean(self.sample(uv), strand),
+            color: self.image.sample(uv),
             normal: normal * (1.0 / normal.length().max(1e-6)),
             open: (0..3).map(|i| self.open[face[i] as usize] * hit.part[i]).sum(),
-            strand,
             far: hit.far,
-        })
-    }
-
-    fn sample(&self, uv: [f32; 2]) -> [f32; 3] {
-        let (width, height, bytes) = (self.image.0, self.image.1, &self.image.2);
-        let at = [(uv[0], width), (uv[1], height)].map(|(v, size)| (v.rem_euclid(1.0) * size as f32 - 0.5).clamp(0.0, size as f32 - 1.001));
-        let (x, y) = (at[0] as usize, at[1] as usize);
-        let (s, t) = (at[0] - x as f32, at[1] - y as f32);
-        [0, 1, 2].map(|k| {
-            let row = |y: usize| bytes[(y * width + x) * 3 + k] as f32 * (1.0 - s) + bytes[(y * width + x + 1) * 3 + k] as f32 * s;
-            row(y) * (1.0 - t) + row(y + 1) * t
         })
     }
 

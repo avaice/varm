@@ -26,6 +26,7 @@ pub struct Level {
     pub sun: Vec3,
     pub sunlight: Vec3,
     pub sky: Sky,
+    pub cloud: f32, // 雲が空を覆う割合
     pub attack: Vec<Spawn>,
     pub defend: Vec<Spawn>,
     pub sites: Vec<(Vec3, Vec3)>,
@@ -52,6 +53,7 @@ impl Level {
             sun: v3(0.0, 1.0, 0.0),
             sunlight: Vec3::default(),
             sky,
+            cloud: 0.45,
             attack: Vec::new(),
             defend: Vec::new(),
             sites: Vec::new(),

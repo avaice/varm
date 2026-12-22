@@ -1,5 +1,5 @@
 // 動く物の形（model::Mesh）を塗る。頂点を 4 つずつ画面に写して光を当て、三角形を 4 画素ずつ塗り、最後に輪郭をなめらかにする
-use crate::cast::{ROSE, SHINE, SKIN, WARM};
+use crate::cast::{ROSE, SHINE, SKIN};
 use crate::lanes::{Job, Lanes};
 use crate::light::{MAX, cbrt};
 use crate::math::{Camera, Vec3, v3};
@@ -32,7 +32,8 @@ const FLAT: u32 = 1 << 31; // 三角形の全部を、最初の頂点の色で�
 const SHRINK: u32 = 29; // 三角形の最初の番号の、このビットからの 2 ビットは、模様の段を Piece より何段粗くするか
 const INDEX: u32 = (1 << SHRINK) - 1;
 const LONGEST: i32 = 1400 * 16; // これより長い三角形は、桁があふれるので塗らない
-const LINE: f32 = 0.55; // 輪郭の線を、面の色からどれだけ暗くするか
+const LINE: f32 = 0.2; // 輪郭の線を、面の色からどれだけ暗くするか。強いと、元の絵より漫画のように見える
+const CALM: f32 = 0.975; // 形の色に掛ける割合。背景から白く浮いて見えないように、少し抑える
 const STEPS: usize = 512; // 三角形を手前から並べるときの、奥行きの分け方の数。距離が 2 倍になるまでを 128 に分ける
 
 // 塗る前の三角形
@@ -137,7 +138,7 @@ impl Renderer {
         let turn = |v: Vec3| v3(right.dot(v), bone.up.dot(v), bone.forward.dot(v)) * (1.0 / 127.0);
         let mut paints = [[0.0; 4]; 32];
         for (stuff, paint) in paints.iter_mut().enumerate().take(SHINE.len()) {
-            let color = if !painted { colors[stuff] } else if stuff == SKIN as usize { WARM } else { v3(1.0, 1.0, 1.0) };
+            let color = if painted { v3(1.0, 1.0, 1.0) } else { colors[stuff] };
             *paint = [color.x, color.y, color.z, SHINE[stuff]];
         }
         let start = dots.len();
@@ -271,7 +272,7 @@ impl Job for Throw<'_> {
         let base = [base.x, base.y, base.z].map(all);
         let ways = ways.map(|way| [way.x, way.y, way.z].map(all));
         let (soft, hard) = ([soft.z, soft.y, soft.x].map(all), [hard.z, hard.y, hard.x].map(all));
-        let top = all(255.0 * 128.0);
+        let top = all(255.0 * 128.0 * CALM);
         let piece = L::all32(piece as i32);
         let half = |v: &[i16; 4]| unsafe {
             let v = L::load8(v.as_ptr().cast());
@@ -451,21 +452,25 @@ unsafe fn triangle<L: Lanes>(batch: &Batch, face: &[u32; 3], (base, end): (i32, 
     let below = unsafe { above.add(width_u as usize) };
     let (limit, texels) = (L::all32((height_v - 2 - v) << 16 | (width_u - 2 - u)), L::all32(width_u << 16 | 1));
 
-    // 画素 0（左端）の、一番上の行での値
-    let (left, down) = (all((8 - a.x) as f32 / 16.0), all((top * 16 + 8 - a.y) as f32 / 16.0));
+    // 一番上の行での、三角形のすぐ近くの画素の値。画面の左端から求めると、細い三角形で桁が足りなくなる
+    let side = a.x >> 4 & !3;
+    let (left, down) = (all((side * 16 + 8 - a.x) as f32 / 16.0), all((top * 16 + 8 - a.y) as f32 / 16.0));
     let wide = |v: L::V| L::small(L::sar32::<16>(v));
     let begin = |own: L::V, x: L::V, y: L::V| L::addf(L::addf(own, L::mulf(x, left)), L::mulf(y, down));
     let mut color = begin(L::addf(L::mulf(wide(L::low16(own, own)), all(2.0)), all(128.0 - 32768.0)), color_x, color_y);
     let mut spot = begin(L::subf(L::mulf(wide(L::up16(own, own)), all(fine)), L::setf([(u * 128 + 64) as f32, (v * 128 + 64) as f32, 0.0, 0.0])), spot_x, spot_y);
     let mut near = L::addf(begin(all(a.w), near_x, near_y), L::mulf(near_x, L::setf([0.0, 1.0, 2.0, 3.0])));
+    // 下の 16 ビットだけを残す。細い三角形では、外の画素の値があふれるが、中の画素まで進めれば元に戻る
+    let narrow = |v: L::V| {
+        let v = L::sar32::<16>(L::shl32::<16>(L::whole(v)));
+        L::pack32(v, v)
+    };
     // 4 画素分に広げた、色（2 画素ずつ）と模様の位置の進み方
-    let one = L::whole(color_x);
-    let one = L::pack32(one, one);
+    let one = narrow(color_x);
     let color_next = L::low64(L::zero(), one);
     let color_two = L::add16(one, one);
     let color_four = L::add16(color_two, color_two);
-    let one = L::whole(spot_x);
-    let one = L::pack32(one, one);
+    let one = narrow(spot_x);
     let one = L::low32s(one, one);
     let two = L::add16(one, one);
     let spot_ramp = L::add16(L::low32s(L::zero(), one), L::low64(L::zero(), two));
@@ -480,12 +485,10 @@ unsafe fn triangle<L: Lanes>(batch: &Batch, face: &[u32; 3], (base, end): (i32, 
         (x[0], x[1]) = (x[0].wrapping_add(step[0]), x[1].wrapping_add(step[1]));
         if from < to {
             let mut at_x = from & !3;
-            let along = all(at_x as f32);
+            let along = all((at_x - side) as f32);
             let mut w = L::addf(near, L::mulf(near_x, along));
-            let start = L::whole(L::addf(color, L::mulf(color_x, along)));
-            let mut low = L::add16(L::xor(L::pack32(start, start), flip), color_next);
-            let start = L::whole(L::addf(spot, L::mulf(spot_x, along)));
-            let start = L::pack32(start, start);
+            let mut low = L::add16(L::xor(narrow(L::addf(color, L::mulf(color_x, along))), flip), color_next);
+            let start = narrow(L::addf(spot, L::mulf(spot_x, along)));
             let start = L::low32s(start, start);
             let mut at = L::add16(L::low64(start, start), spot_ramp);
             let (pixels, depths) = line((y - base) as usize);
