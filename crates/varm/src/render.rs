@@ -4,13 +4,14 @@ use crate::closeup::Closeups;
 use crate::dome;
 use crate::light::pack;
 use crate::math::{Camera, Vec3, small};
+use crate::mirror::Mirror;
 use crate::figure::Batch;
 use crate::model::{Bone, Glow, Mesh};
 use crate::held::{Held, Mixed, Shine};
 use crate::objects::Props;
 use crate::scene::Scene;
 use crate::shade::Shade;
-use crate::sight::{KEEP, Linear, SKY, Setup, Shapes, Sight, stretches};
+use crate::sight::{KEEP, Linear, SKY, Setup, Shapes, Sight, WALL, stretches};
 use crate::simd::{Cpu, mix};
 use crate::store::{SUB, Store};
 use crate::surface::{DENSITY, LEVELS, Mark, PAGE_BITS};
@@ -36,6 +37,15 @@ pub struct Canvas {
 // 借りている間は、ほかからは触れない
 unsafe impl Send for Canvas {}
 unsafe impl Sync for Canvas {}
+
+impl Canvas {
+    // 自分で持つ画素の数を決める。借りている間は、何もしない
+    pub(crate) fn fit(&mut self, len: usize) {
+        if self.lent.is_none() {
+            self.own.resize(len);
+        }
+    }
+}
 
 impl core::ops::Deref for Canvas {
     type Target = [u32];
@@ -67,7 +77,10 @@ pub trait Draw {
     fn fine(&mut self, _mesh: &Mesh) -> bool { true } // 一番細かい形の絵が使えるか
     fn mesh(&mut self, camera: &Camera, mesh: &Mesh, bone: &Bone, colors: &[Vec3], glow: &Glow);
     fn bent(&mut self, camera: &Camera, mesh: &Mesh, bone: &Bone, colors: &[Vec3], glow: &Glow, shape: Option<(&dyn Fn(Vec3) -> Vec3, f32)>);
-    fn meshes(&mut self, workers: &impl Workers);
+    fn meshes(&mut self, camera: &Camera, workers: &impl Workers);
+    // 床に映る側の目。映る床が見えていなければ None。turn で描く先を替えて、同じ物をもう一度描く
+    fn mirror(&self, _camera: &Camera) -> Option<Camera> { None }
+    fn turn(&mut self) {}
     fn hidden(&self, camera: &Camera, min: Vec3, max: Vec3) -> bool;
     fn shade(&mut self, camera: &Camera, shade: &Shade);
     fn disc(&mut self, camera: &Camera, at: Vec3, radius: f32, color: Vec3, cover: f32, light: bool);
@@ -88,7 +101,9 @@ impl Draw for Renderer {
     fn fine(&mut self, mesh: &Mesh) -> bool { Renderer::fine(self, mesh) }
     fn mesh(&mut self, camera: &Camera, mesh: &Mesh, bone: &Bone, colors: &[Vec3], glow: &Glow) { Renderer::mesh(self, camera, mesh, bone, colors, glow) }
     fn bent(&mut self, camera: &Camera, mesh: &Mesh, bone: &Bone, colors: &[Vec3], glow: &Glow, shape: Option<(&dyn Fn(Vec3) -> Vec3, f32)>) { Renderer::bent(self, camera, mesh, bone, colors, glow, shape) }
-    fn meshes(&mut self, workers: &impl Workers) { Renderer::meshes(self, workers) }
+    fn meshes(&mut self, camera: &Camera, workers: &impl Workers) { Renderer::meshes(self, camera, workers) }
+    fn mirror(&self, camera: &Camera) -> Option<Camera> { Renderer::mirror(self, camera) }
+    fn turn(&mut self) { Renderer::turn(self) }
     fn hidden(&self, camera: &Camera, min: Vec3, max: Vec3) -> bool { Renderer::hidden(self, camera, min, max) }
     fn shade(&mut self, camera: &Camera, shade: &Shade) { Renderer::shade(self, camera, shade) }
     fn disc(&mut self, camera: &Camera, at: Vec3, radius: f32, color: Vec3, cover: f32, light: bool) { Renderer::disc(self, camera, at, radius, color, cover, light) }
@@ -108,8 +123,9 @@ pub struct Renderer {
     pub half: f32, // 縦の視野の半分の tan
     pub pixels: Canvas, // 0xAARRGGBB（色は light::encode した値。上の 8 ビットは、つやの強さの 3 乗根）。1 行は stride() 画素
     pub(crate) sight: Sight,
-    shapes: Shapes,
-    store: Store,
+    pub(crate) shapes: Shapes,
+    pub(crate) store: Store,
+    pub(crate) mirror: Mirror, // 床に映る側
     pub(crate) props: Option<Box<Props>>, // 使っている間だけ None
     pub(crate) batch: Batch,
     pub(crate) held: Vec<Mixed>, // 手に持った物の、今の明るさで混ぜた絵。新しい順
@@ -132,6 +148,7 @@ impl Renderer {
             sight: Sight::new(scene.faces.len()),
             shapes: Shapes::new(scene),
             store: Store::new(scene, limit, cpu),
+            mirror: Mirror::new(scene),
             props: Some(Box::new(Props::new())),
             batch: Batch::default(),
             held: Vec::new(),
@@ -147,6 +164,7 @@ impl Renderer {
         (self.width, self.height) = (width, height);
         self.half = half_height(width, height);
         self.sight.resize(width, height);
+        self.mirror.resize(width, height);
         self.pixels.own = Aligned::default(); // 描くときに作る
     }
 
@@ -205,13 +223,11 @@ impl Renderer {
         self.store.begin();
         self.closeups.begin();
         self.look(scene, camera);
-        if self.pixels.lent.is_none() {
-            self.pixels.own.resize(self.width * self.height);
-        }
+        self.pixels.fit(self.width * self.height);
         let stride = self.stride();
         let mut pixels = core::mem::take(&mut self.pixels);
         workers.each(pixels.chunks_mut(stride * BAND).enumerate().take(self.height.div_ceil(BAND)).collect(), |(band, pixels)| {
-            self.cpu.run(Paint { sight: &self.sight, store: &self.store, scene, camera, smooth: self.filter, top: band * BAND, stride, pixels });
+            self.cpu.run(Paint { sight: &self.sight, store: &self.store, scene, camera, smooth: self.filter, edges: true, top: band * BAND, stride, pixels });
         });
         // 帯の境目のふちは、上下の帯がそろってから混ぜる
         for y in (BAND..self.height).step_by(BAND) {
@@ -219,6 +235,7 @@ impl Renderer {
             self.sight.level(y, &mut above[(y - 1) * stride..], below);
         }
         self.pixels = pixels;
+        self.reflect(scene, camera, workers);
         self.store.fill(scene, TEXELS, self.cpu, workers);
     }
 
@@ -230,15 +247,16 @@ impl Renderer {
 }
 
 // 1 つの帯（BAND 行）を塗る
-struct Paint<'a> {
-    sight: &'a Sight,
-    store: &'a Store,
-    scene: &'a Scene,
-    camera: &'a Camera,
-    smooth: bool,
-    top: usize,
-    stride: usize,
-    pixels: &'a mut [u32],
+pub(crate) struct Paint<'a> {
+    pub sight: &'a Sight,
+    pub store: &'a Store,
+    pub scene: &'a Scene,
+    pub camera: &'a Camera,
+    pub smooth: bool,
+    pub edges: bool, // 面のふちをなめらかにする
+    pub top: usize,
+    pub stride: usize,
+    pub pixels: &'a mut [u32],
 }
 
 impl Job for Paint<'_> {
@@ -252,7 +270,7 @@ impl Job for Paint<'_> {
 impl Paint<'_> {
     #[inline(always)]
     fn rows<L: Lanes, const SMOOTH: bool>(self) {
-        let Paint { sight, store, scene, camera, top, stride, pixels, .. } = self;
+        let Paint { sight, store, scene, camera, edges, top, stride, pixels, .. } = self;
         let (pitch, width, height) = (sight.pitch(), sight.width as f32, sight.height as f32);
         let mut brush = Brush::<L, SMOOTH>::new(store);
         let domes = store.dome().then(|| domes(camera, pitch, width, height));
@@ -262,6 +280,10 @@ impl Paint<'_> {
             let row = &sight.rows[y][..];
             let mut cuts = None; // この行での、空の絵の面の区切り
             for (from, to, face) in stretches(row) {
+                if face == WALL as usize {
+                    line[from..to].fill(0);
+                    continue;
+                }
                 if face == SKY as usize && domes.is_none() {
                     let across = camera.up * ((height * 0.5 - y as f32) * pitch) + camera.forward;
                     background(line, from, to, scene, |x| camera.right * ((x as f32 - width * 0.5) * pitch) + across);
@@ -280,6 +302,9 @@ impl Paint<'_> {
                     unsafe { brush.texture(setup, face, line, y, at, end) };
                     at = end;
                 }
+            }
+            if !edges {
+                continue;
             }
             // 縦に近いふちは、左か右の画素と混ぜる
             for span in &row[1..row.len() - 1] {

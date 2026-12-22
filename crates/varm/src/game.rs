@@ -1537,7 +1537,7 @@ impl Game {
                     self.actors[i].body.draw(renderer, &camera, &art.models, self.appearance(i));
                 }
             }
-            renderer.meshes(workers);
+            renderer.meshes(&camera, workers);
             return;
         }
         self.bomb_draw(renderer, scene, &camera);
@@ -1546,11 +1546,18 @@ impl Game {
         let mut order: Vec<usize> = (0..self.actors.len()).filter(|i| *i != self.watched || !self.actors[*i].alive() && self.dead > 0.9).collect();
         let gap = |i: usize| (self.actors[i].player.at - camera.eye).length();
         order.sort_by(|a, b| gap(*a).total_cmp(&gap(*b)));
-        for i in order {
-            let actor = &self.actors[i];
-            actor.body.draw(renderer, &camera, &art.models, self.appearance(i));
+        for i in &order {
+            self.actors[*i].body.draw(renderer, &camera, &art.models, self.appearance(*i));
         }
-        renderer.meshes(workers);
+        // 床に映る人物
+        if let Some(below) = renderer.mirror(&camera) {
+            renderer.turn();
+            for i in &order {
+                self.actors[*i].body.draw(renderer, &below, &art.models, self.appearance(*i));
+            }
+            renderer.turn();
+        }
+        renderer.meshes(&camera, workers);
         for actor in self.actors.iter().enumerate().filter(|(i, actor)| *i != self.watched && actor.flash > 0.0).map(|(_, actor)| actor) {
             renderer.disc(&camera, actor.body.muzzle(), 0.16, v3(3.6, 2.2, 0.9), actor.flash / FLASH, true);
         }

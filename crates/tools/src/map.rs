@@ -114,7 +114,7 @@ fn sixteen() -> usize {
     16
 }
 
-// textures/materials.json の 1 件。模様は textures/<名前>.png
+// textures/materials.json の 1 件。模様は textures/<名前>.jpg か .png
 #[derive(Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct Material {
@@ -160,14 +160,14 @@ pub type Materials = BTreeMap<String, Material>;
 pub fn materials(path: &Path) -> Result<Materials, String> {
     let list: Materials = read(path)?;
     for (name, m) in &list {
-        if !m.size.is_power_of_two() || m.size > 1024 || m.meters.is_some_and(|v| v <= 0.0) {
-            return Err(format!("{}: {name}: size は 1024 までの 2 の累乗、meters は正の数で書きます", path.display()));
+        if !m.size.is_power_of_two() || m.size > 2048 || m.meters.is_some_and(|v| v <= 0.0) {
+            return Err(format!("{}: {name}: size は 2048 までの 2 の累乗、meters は正の数で書きます", path.display()));
         }
         if let Some(tile) = &m.edge_tile {
             let base = list.get(tile).ok_or_else(|| format!("{name}: 下地 {tile} がありません"))?;
-            if m.size != 2 * base.size || base.edge_tile.is_some() || base.meters.is_none()
+            if m.size > 2 * base.size || base.edge_tile.is_some() || base.meters.is_none()
                 || m.meters != base.meters.map(|width| 2.0 * width) {
-                return Err(format!("{name}: 下地の2倍のサイズと周期が必要です"));
+                return Err(format!("{name}: 下地の2倍の周期と、2倍までのサイズが必要です"));
             }
         }
     }
@@ -329,8 +329,8 @@ mod tests {
                 "spawns": {{"attack": [{{"at": [1, 0, 1], "yaw": 0}}], "defend": []}}, "solids": [{solids}]}}"#
         );
         let materials = [
-            ("wall".to_string(), Material { size: 256, meters: Some(2.0), bump: 1.0, edge_tile: None }),
-            ("panel".to_string(), Material { size: 256, meters: None, bump: 0.0, edge_tile: None }),
+            ("wall".to_string(), Material { size: 256, meters: Some(2.0), bump: 1.0, edge_tile: None, grain: Grain::None, gloss: 0.0 }),
+            ("panel".to_string(), Material { size: 256, meters: None, bump: 0.0, edge_tile: None, grain: Grain::None, gloss: 0.0 }),
         ].into();
         build(serde_json::from_str(&text).map_err(|e| e.to_string())?, &materials)
     }
@@ -441,7 +441,7 @@ mod tests {
                     renderer.draw(&scene, &camera, &Alone);
                 }
             }
-            assert!(renderers[0].pixels == renderers[1].pixels, "{i}");
+            assert!(renderers[0].pixels[..] == renderers[1].pixels[..], "{i}");
         }
         assert!(renderers[0].memory() < renderers[1].memory());
     }

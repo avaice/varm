@@ -311,7 +311,7 @@ impl Show {
             let glow = Glow { soft: v3(0.21, 0.24, 0.33), hard: v3(0.54, 0.4, 0.32), dir: v3(-0.42, 0.78, -0.47) };
             r.mesh(&c, &models.0[cast::BOMB][0], &b, &cast::colors(CAST[0], 0), &glow);
         }
-        r.meshes(workers);
+        r.meshes(&c, workers);
         let lamp = b.place(v3(0.125, 0.175, 0.078));
         if bulb > 0. {
             r.disc(&c, lamp, 0.28, v3(5., 0.08, 0.015), bulb * 0.74, true);

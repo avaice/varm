@@ -81,4 +81,9 @@ impl Camera {
         let (sp, cp) = (libm::sinf(pitch), libm::cosf(pitch));
         Camera { eye, right: v3(cy, 0.0, -sy), up: v3(-sy * sp, cp, -cy * sp), forward: v3(sy * cp, sp, cy * cp) }
     }
+
+    // 鏡に映した目（render::Draw::mirror）か
+    pub fn flipped(&self) -> bool {
+        self.right.cross(self.up).dot(self.forward) < 0.0
+    }
 }

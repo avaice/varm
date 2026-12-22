@@ -1,5 +1,6 @@
 // 面の絵（模様 × 焼いた光 × 凹凸の陰影）を、PAGE 画素四方のページに分けて作る
 use crate::baked::{self, CELLS};
+use crate::detail::SPAN;
 use crate::lanes::{Job, Lanes};
 use crate::light::{BASIS, MAX, cbrt};
 use crate::math::Vec3;
@@ -186,7 +187,10 @@ impl Job for Weave<'_> {
         let fine = fine * core::f32::consts::SQRT_2;
         let depth = (((fine.max(1.0).to_bits() >> 23) - 127) as usize).min(small.len());
         let texture = if depth == 0 { full } else { &small[depth - 1] };
-        let (size, mask) = (texture.size as f32, texture.size - 1);
+        // 目の前の面なら、さらに 2 倍細かい段
+        let detail = full.detail.as_ref().filter(|_| fine < 1.0);
+        let (side, bump) = if detail.is_some() { (full.size * 2, full.bump * 2.0) } else { (texture.size, texture.bump) };
+        let (size, mask) = (side as f32, side - 1);
         // 画素 i（ページの外の 1 画素が 0）の、模様の上での左（上）の点の番号と、右（下）の点の割合（32768 倍）
         let start = |page: usize| (page * PAGE) as f32 - 1.5;
         let along = |from: f32, scale: f32, page: usize, i: usize| {
@@ -194,16 +198,25 @@ impl Job for Weave<'_> {
             let whole = libm::floorf(at);
             (whole as i32, ((at - whole) * 32767.0) as i16)
         };
+        // detail のある段は、使う所だけを 1 行ずつ戻す。その左端（偶数）と画素の数
+        let ends = [0, WIDE - 1].map(|i| along(face.uv[0], face.uv[1], place.column, i).0);
+        let first = ends[0].min(ends[1]) & !1;
+        let reach = (ends[0].max(ends[1]) + 2 - first) as usize;
+        assert!(detail.is_none() || reach <= SPAN);
         let columns: [(u16, u16, i16); WIDE] = core::array::from_fn(|i| {
             let (at, part) = along(face.uv[0], face.uv[1], place.column, i);
-            ((at as usize & mask) as u16, ((at + 1) as usize & mask) as u16, part)
+            match detail {
+                Some(_) => ((at - first) as u16, (at + 1 - first) as u16, part),
+                None => ((at as usize & mask) as u16, ((at + 1) as usize & mask) as u16, part),
+            }
         });
+        let mut fresh = [0u32; SPAN];
         let mut held = [i32::MIN; 2]; // line に入っている、模様の行の番号
 
         // 模様の高さと、細かい凹凸を、傾きの単位にそろえる
         let (which, mean) = painter.looks[face.texture];
         let relief = &painter.reliefs[which];
-        let rise = 4.0 * texture.bump.max(0.01) / 255.0 * density / (face.uv[1].abs().max(face.uv[3].abs()) * size).max(1e-3);
+        let rise = 4.0 * bump.max(0.01) / 255.0 * density / (face.uv[1].abs().max(face.uv[3].abs()) * size).max(1e-3);
         let grain = relief.levels.get(place.level);
         let grain_size = GRAIN >> place.level;
         let (steep, shade) = (relief.steep / (1u32 << place.level) as f32, relief.tint);
@@ -224,7 +237,13 @@ impl Job for Weave<'_> {
                 }
                 let slot = (held[0] == other) as usize;
                 held[slot] = want;
-                let texels = &texture.texels[(want as usize & mask) * texture.size..][..texture.size];
+                let texels = match detail {
+                    Some(detail) => {
+                        detail.row::<L>(&full.texels, full.size, want as usize & mask, first as usize & mask, reach, &mut fresh);
+                        &fresh[..]
+                    }
+                    None => &texture.texels[(want as usize & mask) * side..][..side],
+                };
                 for x in (0..width + 2).step_by(4) {
                     let four = &columns[x..][..4];
                     let texel = |i: u16| texels[i as usize] as i32;
@@ -268,7 +287,7 @@ impl Job for Weave<'_> {
         let bright = 1.0 / (128.0 * libm::cbrtf(MAX));
         let emit = [face.emit.x, face.emit.y, face.emit.z].map(|v| all(libm::cbrtf(v) * bright));
         let ways = [BASIS[0].x, BASIS[1].x, BASIS[1].y, BASIS[0].z].map(all);
-        let gloss = if glowing || full.skin.gloss <= 0.0 { 0.0 } else { libm::cbrtf(full.skin.gloss) * 255.0 };
+        let gloss = if glowing { 0.0 } else { full.skin.mirror() * 255.0 };
         // つやは、模様の低い所（目地や傷）ほど弱い
         let (matte, polish) = (all(gloss * (1.0 - mean / 160.0)), all(gloss / (160.0 * 128.0)));
         let mut seed = (place.level as u32 + 1).wrapping_mul(0x9E37_79B1) ^ (place.column as u32).wrapping_mul(0x85EB_CA6B) ^ (place.row as u32).wrapping_mul(0xC2B2_AE35) ^ (face.light as u32) << 8 | 1;

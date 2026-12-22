@@ -1,11 +1,17 @@
-// 模様の画像（textures/<材質>.png）を読む
+// 模様の画像（textures/<材質>.jpg か .png）を読む
 use crate::map::Material;
 use varm::math::{Vec3, v3};
 use varm::scene::{Skin, Texture};
 use std::path::Path;
 
-// 画像を size × size の反射率にする
-fn read(path: &Path, size: usize) -> Result<Vec<Vec3>, String> {
+// 材質の画像を size × size の反射率にする
+fn read(folder: &Path, name: &str, size: usize) -> Result<Vec<Vec3>, String> {
+    let path = ["jpg", "png"].map(|kind| folder.join(format!("{name}.{kind}")));
+    let path = path.iter().find(|path| path.exists()).unwrap_or(&path[0]);
+    decode(path, size).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn decode(path: &Path, size: usize) -> Result<Vec<Vec3>, String> {
     let data = std::fs::read(path).map_err(|e| e.to_string())?;
     let image = image::decode(&data, None).map_err(|e| format!("{e:?}"))?;
     let (w, h) = (image.width as usize, image.height as usize);
@@ -29,13 +35,13 @@ fn read(path: &Path, size: usize) -> Result<Vec<Vec3>, String> {
 }
 
 // 模様と、その平均の反射率（照り返しの計算に使う）
-pub fn load(path: &Path, material: &Material) -> Result<(Texture, Vec3), String> {
+pub fn load(folder: &Path, name: &str, material: &Material) -> Result<(Texture, Vec3), String> {
     let size = material.size;
-    let mut colors = read(path, size).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut colors = read(folder, name, size)?;
     // 世界座標で貼った床を隣の下地とつなぐ。凹凸と照り返しも合成後に計算する。
     if let Some(tile) = &material.edge_tile {
         let half = size / 2;
-        let base = read(&path.with_file_name(format!("{tile}.png")), half)?;
+        let base = read(folder, tile, half)?;
         for (i, color) in colors.iter_mut().enumerate() {
             let (x, y) = (i % size, i / size);
             let u = (x as f32 + 0.5) / size as f32;

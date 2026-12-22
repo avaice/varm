@@ -8,8 +8,9 @@ use alloc::vec::Vec;
 
 pub(crate) const NEAR: f32 = 0.05;
 pub(crate) const DEPTH: f32 = (1u32 << 26) as f32; // 奥行きの表は、1/z をこの倍にした整数
-pub(crate) const SKY: u16 = 0x7FFF; // どの面も見えない所。番号は scene::MAX_FACES と同じ
-const TILE: usize = 16;
+pub(crate) const SKY: u16 = 0x7FFF; // どの面も見えない所
+pub(crate) const WALL: u16 = 0x7FFE; // 描かない所（Sight::open）。どの面よりも手前にあることにする。番号は scene::MAX_FACES と同じ
+pub(crate) const TILE: usize = 16;
 const ROOM: f32 = 4.0; // 面をまとめる升の一辺（m）
 
 // 行の中で、from から次の区間の手前まで見えている面。行の最後には、from が画面の幅の区切りを置く
@@ -117,6 +118,7 @@ pub(crate) struct Sight {
     pub height: usize,
     pub half: f32, // 縦の視野の半分の tan
     pub floor: Option<f32>, // 床に映った景色を求めるときの、床の高さ。これより下は見ない
+    pub open: Vec<bool>, // 空でなければ、TILE 画素四方ごとの、景色を求める所
     pub setups: Vec<Setup>,
     pub rows: Vec<Vec<Span>>,
     pub depth: Aligned, // 画素ごとの 1/z の DEPTH 倍。deep の立っている行だけ正しい
@@ -134,7 +136,9 @@ pub(crate) struct Sight {
 
 impl Sight {
     pub fn new(faces: usize) -> Sight {
-        Sight { setups: vec![Setup::default(); SKY as usize + 1], flats: vec![(0, 0); faces], seen: vec![0; faces.div_ceil(32)], ..Sight::default() } // setups の最後の 1 つは空（1/z が 0）
+        let mut setups = vec![Setup::default(); SKY as usize + 1]; // 最後の 1 つは空（1/z が 0）
+        setups[WALL as usize].w.at = 30.0;
+        Sight { setups, flats: vec![(0, 0); faces], seen: vec![0; faces.div_ceil(32)], ..Sight::default() }
     }
 
     pub fn resize(&mut self, width: usize, height: usize) {
@@ -156,7 +160,7 @@ impl Sight {
 
     // 見えている面の印を、bits（面 1 つが 1 ビット）に足す
     pub fn spot(&self, bits: &mut [u32]) {
-        for span in self.rows.iter().flatten().filter(|span| span.face != SKY) {
+        for span in self.rows.iter().flatten().filter(|span| span.face < WALL) {
             bits[span.face as usize / 32] |= 1 << (span.face % 32);
         }
     }
@@ -174,10 +178,16 @@ impl Sight {
     pub fn look(&mut self, scene: &Scene, shapes: &Shapes, camera: &Camera, listed: Option<&[u32]>) {
         self.deep.fill(false);
         let width = self.width as u16;
-        self.rows.iter_mut().for_each(|row| {
+        let across = self.width.div_ceil(TILE);
+        for (y, row) in self.rows.iter_mut().enumerate() {
             row.clear();
-            row.extend([Span { from: 0, face: SKY, part: 0 }, Span { from: width, face: SKY, part: 0 }]);
-        });
+            row.push(Span { from: 0, face: SKY, part: 0 });
+            for (i, open) in self.open.iter().skip(y / TILE * across).take(across).enumerate() {
+                let face = if *open { SKY } else { WALL };
+                if i == 0 { row[0].face = face } else if row[row.len() - 1].face != face { row.push(Span { from: (i * TILE) as u16, face, part: 0 }) }
+            }
+            row.push(Span { from: width, face: SKY, part: 0 });
+        }
         self.edges.clear();
         let (pitch, wide, tall) = (self.pitch(), self.pitch() * self.width as f32 * 0.5, self.pitch() * self.height as f32 * 0.5);
         self.lens = Lens { wide, tall, wide_length: libm::sqrtf(1.0 + wide * wide), tall_length: libm::sqrtf(1.0 + tall * tall), scale: 1.0 / pitch };

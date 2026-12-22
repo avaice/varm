@@ -104,6 +104,8 @@ impl Renderer {
         let scale = 1.0 / self.pitch();
         let (cx, cy) = (self.width as f32 * 0.5, self.height as f32 * 0.5);
         let right = bone.right * if bone.mirror { -1.0 } else { 1.0 };
+        // 床に映る側では、左右が逆に写る
+        let flip = bone.mirror != camera.flipped();
         // 形の座標から、目から見た座標へ一度に移す
         let seen = |v: Vec3| v3(v.dot(camera.right), v.dot(camera.up), v.dot(camera.forward));
         let (base, axes) = (seen(bone.at - camera.eye), [right, bone.up, bone.forward].map(seen));
@@ -184,7 +186,7 @@ impl Renderer {
         front.clear();
         for face in &mesh.faces {
             let (a, b, c) = (face[0] as usize, face[1] as usize, face[2] as usize);
-            let (b, c) = if bone.mirror { (c, b) } else { (b, c) };
+            let (b, c) = if flip { (c, b) } else { (b, c) };
             let (p, q, r) = (&dots[a], &dots[b], &dots[c]);
             let (bx, by, cx, cy) = (q.x - p.x, q.y - p.y, r.x - p.x, r.y - p.y);
             let area = bx as i64 * cy as i64 - cx as i64 * by as i64;
@@ -230,7 +232,7 @@ impl Renderer {
                     continue;
                 }
                 // 向こう側に面のない辺は、部品のつなぎ目かもしれないので、線は引かず色だけなじませる
-                let (a, b) = if bone.mirror { (b, a) } else { (a, b) };
+                let (a, b) = if flip { (b, a) } else { (a, b) };
                 let line = [(start + a) as u32 | if sides[k] == EDGE { FLAT } else { 0 }, (start + b) as u32, start as u32 + face[(k + 2) % 3] as u32];
                 lines[from.max(0) as usize / BAND..=(to.min(height) - 1) as usize / BAND].iter_mut().for_each(|band| band.push(line));
             }
@@ -238,7 +240,17 @@ impl Renderer {
     }
 
     // mesh で足した形を塗る
-    pub fn meshes(&mut self, workers: &impl Workers) {
+    pub fn meshes(&mut self, camera: &Camera, workers: &impl Workers) {
+        if self.mirror.ready {
+            self.turn();
+            self.fill(workers);
+            self.turn();
+        }
+        self.fill(workers);
+        self.polish(camera, workers);
+    }
+
+    fn fill(&mut self, workers: &impl Workers) {
         let (stride, width, height, cpu) = (self.stride(), self.width, self.height, self.cpu);
         for (band, _) in self.batch.bands.iter().enumerate().filter(|(_, faces)| !faces.is_empty()) {
             (band * BAND..((band + 1) * BAND).min(height)).for_each(|y| self.sight.sound(cpu, y));

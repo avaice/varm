@@ -52,9 +52,10 @@ build_bin() {
 
 # $1 のマップを焼く元のうち、$2 より新しいもの。模様は、マップが使うものだけを見る
 changed() {
-    find "$1" crates/tools/textures/materials.json crates/tools/src crates/varm/src/{scene,light,baked,squash,render,nav,player}.rs -type f -newer "$2" ! -name run.rs ! -name check.rs ! -name gun.rs ! -name models.rs ! -name minimap.rs ! -path '*/bin/models/*' ! -name threads.rs ! -name opening.rs ! -name font.rs ! -name song.rs ! -name 'speaker*.rs' ! -path '*/src/gpu/*' ! -name wire.rs
-    find crates/tools/textures -name '*.png' -newer "$2" | while read -r image; do
-        ! grep -q "\"$(basename "$image" .png)\"" "$1" || echo "$image"
+    find "$1" crates/tools/textures/materials.json crates/tools/src crates/varm/src/{scene,light,baked,squash,dome,render,nav,player}.rs -type f -newer "$2" ! -name run.rs ! -name check.rs ! -name gun.rs ! -name models.rs ! -name minimap.rs ! -path '*/bin/models/*' ! -name threads.rs ! -name opening.rs ! -name font.rs ! -name song.rs ! -name 'speaker*.rs' ! -path '*/src/gpu/*' ! -path '*/src/arms/*' ! -name lods.rs ! -name wire.rs
+    find crates/tools/textures -maxdepth 1 \( -name '*.png' -o -name '*.jpg' \) -newer "$2" | while read -r image; do
+        local name="$(basename "$image")"
+        ! grep -q "\"${name%.*}\"" "$1" || echo "$image"
     done
 }
 
@@ -90,12 +91,12 @@ stale() { [ ! -f "$1" ] || [ -n "$(find "${@:2}" -newer "$1")" ]; }
 for weapon in rifle sniper pistol turntable scratch; do
     held="build/fps/$weapon.bin"
     [ "$weapon" = rifle ] && held=build/fps/gun.bin
-    if stale "$held" crates/tools/src/bin/gun.rs crates/varm/src/sprite.rs; then
+    if stale "$held" crates/tools/src/{bin/gun.rs,arms,trace.rs} crates/varm/src/sprite.rs; then
         build_bin gun
         crates/tools/target/release/gun "$held" --weapon "$weapon" --samples 200 >&2
     fi
 done
-if stale build/fps/models.bin crates/tools/src/bin/models.rs crates/tools/src/bin/models crates/tools/cast/*.kpc crates/varm/src/{body,cast,model}.rs; then
+if stale build/fps/models.bin crates/tools/src/{bin/models.rs,bin/models,arms} crates/tools/cast/*.kpc crates/varm/src/{body,cast,model}.rs; then
     build_bin models
     crates/tools/target/release/models build/fps/models.bin >&2
 fi

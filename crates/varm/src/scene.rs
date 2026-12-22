@@ -2,6 +2,7 @@
 use crate::baked::{self, BLOCK, CELLS, SHIFTS, cells, points};
 use crate::lanes::{Job, Lanes};
 use crate::light::{Sky, cbrt};
+use crate::detail::{Detail, SPAN};
 use crate::math::{Vec3, v3};
 use crate::minimap::Minimap;
 use crate::simd::Cpu;
@@ -19,6 +20,13 @@ const MAGIC: u32 = 0x4153_504B; // "KPSA"
 pub struct Skin {
     pub grain: Grain,
     pub gloss: f32, // つや。1 なら鏡のように映り込む
+}
+
+impl Skin {
+    // 表面に映る光の割合（浅い角度で見たときの上限）の 3 乗根。ワックスや水の膜は薄くてもよく映るので、小さい値から立ち上げる
+    pub fn mirror(&self) -> f32 {
+        libm::cbrtf(1.0 - libm::expf(-6.0 * self.gloss))
+    }
 }
 
 // 模様の画素より細かい凹凸の種類。近くで見た面がぼやけないよう、絵を作るときに重ねる
@@ -45,7 +53,10 @@ pub struct Texture {
     pub skin: Skin,
     pub tone: Vec3, // 平均の反射率
     pub texels: Vec<u32>,
+    pub(crate) detail: Option<Detail>, // texels よりさらに 2 倍細かい段。目の前で見るときに使う
 }
+
+const THIN: usize = 128; // 一辺がこれ以上の模様は、一番細かい段を Detail で持つ
 
 impl Texture {
     // 高さは、明るい所を高いとみなして作る。ファイルには色だけを入れる
@@ -58,7 +69,7 @@ impl Texture {
         let part = |v: u32| (v & 255) as f32 / 255.0;
         let some = texels.iter().step_by(67).map(|p| [p >> 16, p >> 8, *p].map(part)).map(|[r, g, b]| v3(r * r * r, g * g * g, b * b * b));
         let tone = some.fold(Vec3::default(), |sum, color| sum + color) * (1.0 / texels.len().div_ceil(67).max(1) as f32);
-        Texture { size, bump, skin, tone, texels }
+        Texture { size, bump, skin, tone, texels, detail: None }
     }
 
     pub fn colors(&self) -> impl Iterator<Item = [u8; 3]> + '_ {
@@ -67,7 +78,23 @@ impl Texture {
 
     // 半分に縮めたもの。1 画素なら None
     pub fn half(&self) -> Option<Texture> {
-        (self.size > 1).then(|| Texture { size: self.size / 2, bump: self.bump * 0.5, skin: self.skin, tone: self.tone, texels: Cpu::detect().run(Half(self)) })
+        (self.size > 1).then(|| Texture { size: self.size / 2, bump: self.bump * 0.5, skin: self.skin, tone: self.tone, texels: Cpu::detect().run(Half(self)), detail: None })
+    }
+
+    // 一番細かい段を、半分の絵との差で持つ形にする
+    pub(crate) fn thin(self) -> Texture {
+        match self.half() {
+            Some(half) if self.size >= THIN => Texture { detail: Some(Detail::new(&self.texels, &half.texels, self.size)), ..half },
+            _ => self,
+        }
+    }
+
+    // 一番細かい段まで戻した絵の、一辺と画素。GPU に送るときに使う
+    pub fn finest(&self) -> (usize, Vec<u32>) {
+        match &self.detail {
+            Some(detail) => (self.size * 2, Cpu::detect().run(Whole(self, detail))),
+            None => (self.size, self.texels.clone()),
+        }
     }
 
     // data は JPEG か PNG
@@ -77,6 +104,25 @@ impl Texture {
             return None;
         }
         Some(Texture::new(size, bump, skin, image.pixels.iter().map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8])))
+    }
+}
+
+struct Whole<'a>(&'a Texture, &'a Detail);
+
+impl Job for Whole<'_> {
+    type Out = Vec<u32>;
+    #[inline(always)]
+    fn run<L: Lanes>(self) -> Vec<u32> {
+        let Whole(Texture { size: side, texels, .. }, detail) = self;
+        let mut out = Vec::with_capacity(side * side * 4);
+        let mut part = [0u32; SPAN];
+        for y in 0..side * 2 {
+            for x in (0..side * 2).step_by(THIN) {
+                detail.row::<L>(texels, *side, y, x, THIN, &mut part);
+                out.extend_from_slice(&part[..THIN]);
+            }
+        }
+        out
     }
 }
 
@@ -111,7 +157,7 @@ impl Job for Half<'_> {
     }
 }
 
-pub const MAX_FACES: usize = 0x7FFF; // 描画で、面の番号を 15 ビットで持つ
+pub const MAX_FACES: usize = 0x7FFE; // 描画で、面の番号を 15 ビットで持つ。上の 2 つは、空と、描かない所に使う
 pub const MAX_LENGTH: f32 = 200.0; // 面の一辺（m）
 
 pub struct Face {
@@ -482,10 +528,11 @@ impl Scene {
         }
         for ((size, bump, skin, data), mut fine) in pictures.into_iter().zip(finest) {
             let mut texture = Texture::read(size, bump, skin, data)?;
-            while fine >= 2.0 && let Some(half) = texture.half() {
+            // 一番細かいページでも使わない段は捨てる
+            while fine >= core::f32::consts::SQRT_2 && let Some(half) = texture.half() {
                 (texture, fine) = (half, fine / 2.0);
             }
-            scene.textures.push(texture);
+            scene.textures.push(texture.thin());
         }
         let words = Vis::words(scene.faces.len());
         let vis = &scene.vis;

@@ -721,8 +721,10 @@ impl Body {
         };
         // 日なたでは、日の光がほとんどを占める。日陰では、足元のまわりに柔らかく濃い影を置いて、床に立っているように見せる
         let (hard, soft) = if self.sunny { (0.72, 0.50) } else { (0.60, 0.92) };
-        let limbs = self.limbs(&bones, who, (!empty).then_some(&held));
-        renderer.shade(camera, &Shade::new(&limbs, self.ground, self.glow.dir, hard, soft));
+        if !camera.flipped() {
+            let limbs = self.limbs(&bones, who, (!empty).then_some(&held));
+            renderer.shade(camera, &Shade::new(&limbs, self.ground, self.glow.dir, hard, soft));
+        }
         let colors = cast::colors(who, side);
         // 逆光でも目と前髪が潰れないよう、頭には環境光を回す。
         let (soft, hard) = if pose.is_some() { (1.18, 0.36) } else { (1.32, 0.44) };
