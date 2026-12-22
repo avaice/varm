@@ -1,5 +1,6 @@
 // マップを描く。行ごとに「どの面が見えるか」の区間（sight）を求めてから塗るので、隠れる画素は塗らない
 use crate::lanes::{Aligned, Job, Lanes};
+use crate::closeup::Closeups;
 use crate::dome;
 use crate::light::pack;
 use crate::math::{Camera, Vec3, small};
@@ -63,6 +64,7 @@ pub trait Draw {
     fn grade(&mut self, _grade: crate::post::Grade) {}
     fn mark(&mut self, face: usize, mark: Mark);
     fn size_at(&self, camera: &Camera, p: Vec3, size: f32) -> Option<f32>;
+    fn fine(&mut self, _mesh: &Mesh) -> bool { true } // 一番細かい形の絵が使えるか
     fn mesh(&mut self, camera: &Camera, mesh: &Mesh, bone: &Bone, colors: &[Vec3], glow: &Glow);
     fn bent(&mut self, camera: &Camera, mesh: &Mesh, bone: &Bone, colors: &[Vec3], glow: &Glow, shape: Option<(&dyn Fn(Vec3) -> Vec3, f32)>);
     fn meshes(&mut self, workers: &impl Workers);
@@ -83,6 +85,7 @@ impl Draw for Renderer {
     fn settled(&self) -> bool { Renderer::settled(self) }
     fn mark(&mut self, face: usize, mark: Mark) { Renderer::mark(self, face, mark) }
     fn size_at(&self, camera: &Camera, p: Vec3, size: f32) -> Option<f32> { Renderer::size_at(self, camera, p, size) }
+    fn fine(&mut self, mesh: &Mesh) -> bool { Renderer::fine(self, mesh) }
     fn mesh(&mut self, camera: &Camera, mesh: &Mesh, bone: &Bone, colors: &[Vec3], glow: &Glow) { Renderer::mesh(self, camera, mesh, bone, colors, glow) }
     fn bent(&mut self, camera: &Camera, mesh: &Mesh, bone: &Bone, colors: &[Vec3], glow: &Glow, shape: Option<(&dyn Fn(Vec3) -> Vec3, f32)>) { Renderer::bent(self, camera, mesh, bone, colors, glow, shape) }
     fn meshes(&mut self, workers: &impl Workers) { Renderer::meshes(self, workers) }
@@ -110,6 +113,7 @@ pub struct Renderer {
     pub(crate) props: Option<Box<Props>>, // 使っている間だけ None
     pub(crate) batch: Batch,
     pub(crate) held: Vec<Mixed>, // 手に持った物の、今の明るさで混ぜた絵。新しい順
+    pub(crate) closeups: Closeups, // 目の前の人物に使う、細かい模様
 }
 
 impl Renderer {
@@ -131,6 +135,7 @@ impl Renderer {
             props: Some(Box::new(Props::new())),
             batch: Batch::default(),
             held: Vec::new(),
+            closeups: Closeups::default(),
         };
         renderer.resize(width, height);
         renderer
@@ -180,7 +185,7 @@ impl Renderer {
 
     // 見えている所が、全部できあがっているか
     pub fn settled(&self) -> bool {
-        self.store.settled()
+        self.store.settled() && self.closeups.settled()
     }
 
     // 面に弾痕を付ける
@@ -198,6 +203,7 @@ impl Renderer {
 
     pub fn draw(&mut self, scene: &Scene, camera: &Camera, workers: &impl Workers) {
         self.store.begin();
+        self.closeups.begin();
         self.look(scene, camera);
         if self.pixels.lent.is_none() {
             self.pixels.own.resize(self.width * self.height);

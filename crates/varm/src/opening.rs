@@ -190,7 +190,7 @@ fn bulb(t: f32) -> f32 {
 
 // 頂点ごとに混ぜた形。つながりは同じ
 fn blend(from: &Mesh, to: &Mesh, k: f32) -> Mesh {
-    let corners = from.corners.iter().zip(&to.corners).map(|(a, b)| Corner {
+    let corners = (0..from.count()).map(|i| (from.corner(i), to.corner(i))).map(|(a, b)| Corner {
         at: a.at + (b.at - a.at) * k,
         normal: (a.normal + (b.normal - a.normal) * k).unit(),
         stuff: b.stuff,
@@ -294,7 +294,7 @@ impl Show {
             let stock = &models.0[who.start() + cast::UPPER];
             // 伸ばしている途中は、伸ばす前と伸ばした形を混ぜる
             // Blender で作ったキャラは、手を伸ばした形がないので、そのままの上半身
-            let fits = (0..LEVELS).all(|l| stock[l].corners.len() == reached[l].corners.len());
+            let fits = (0..LEVELS).all(|l| stock[l].count() == reached[l].count());
             let blended: Option<Part> = (fits && pose.reach > 0. && pose.reach < 1.)
                 .then(|| core::array::from_fn(|l| blend(&stock[l], &reached[l], pose.reach)));
             let upper = if pose.reach <= 0. || !fits { None } else { Some(blended.as_ref().unwrap_or(reached)) };

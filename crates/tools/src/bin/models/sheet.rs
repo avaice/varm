@@ -3,10 +3,19 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use varm::model::{Atlas, Corner, Mesh};
 
+const LARGE: usize = 1536; // 幅がこれ以上の絵は、ゲームが使うときに少しずつ読む（varm の closeup）
+const STRIP: usize = 32; // そのための区切りを入れる間隔（行）
+
 pub fn picture(colors: &[[f32; 3]], width: usize, height: usize, quality: u8) -> Atlas {
     let bytes: Vec<u8> = colors.iter().flat_map(|c| c.map(|v| v.round().clamp(0.0, 255.0) as u8)).collect();
     let mut encoded = Vec::new();
-    jpeg_encoder::Encoder::new(&mut encoded, quality).encode(&bytes, width as u16, height as u16, jpeg_encoder::ColorType::Rgb).expect("JPEG にできません");
+    let mut encoder = jpeg_encoder::Encoder::new(&mut encoded, quality);
+    if width >= LARGE {
+        // 符号の 1 まとまりは、色を間引かなければ 8 画素四方
+        encoder.set_sampling_factor(jpeg_encoder::SamplingFactor::R_4_4_4);
+        encoder.set_restart_interval((width.div_ceil(8) * STRIP / 8) as u16);
+    }
+    encoder.encode(&bytes, width as u16, height as u16, jpeg_encoder::ColorType::Rgb).expect("JPEG にできません");
     Atlas::read(encoded).expect("書いた模様を読めません")
 }
 

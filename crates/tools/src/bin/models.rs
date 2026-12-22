@@ -147,7 +147,7 @@ fn cast_round_trip() {
             }
             assert_eq!(!part[HIT].faces.is_empty(), [UPPER, HEAD, SHIN, SHOE].contains(&index), "{who:?} {index}");
         }
-        let shapes = |part: usize| parts[part][0].corners.iter().map(|c| (c.at, c.uv));
+        let shapes = |part: usize| (0..parts[part][0].count()).map(move |i| parts[part][0].corner(i)).map(|c| (c.at, c.uv));
         for face in FACES {
             for other in FACES {
                 if face != other {

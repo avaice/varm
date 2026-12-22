@@ -1,5 +1,6 @@
 // 三角形でできた、動く物の形。描くのは figure
 use crate::cast::{Character, COUNT, PAINTED_COUNT, SHINE, TABLE_COUNT, THIGH};
+use crate::closeup::Strips;
 use crate::math::{Camera, Vec3, v3};
 use alloc::sync::Arc;
 use alloc::vec;
@@ -22,11 +23,11 @@ pub struct Corner {
 pub struct Atlas {
     pub width: usize,
     pub height: usize,
-    pub levels: Vec<Vec<u32>>, // 0x00RRGGBB。0 番が元の大きさで、縦横を半分ずつ縮めていく
+    pub levels: Vec<Vec<u32>>, // 0x00RRGGBB。0 番が元の大きさで、縦横を半分ずつ縮めていく。使うときに読む絵（closeup）なら空
     pub encoded: Vec<u8>,      // models.bin に入れる PNG か JPEG
 }
 
-const SHRINKS: usize = 3; // 模様を縮めた段の数。元の大きさも数える。これより縮めると、となりに並べた切れ端の色が混ざる
+pub(crate) const SHRINKS: usize = 3; // 模様を縮めた段の数。元の大きさも数える。これより縮めると、となりに並べた切れ端の色が混ざる
 const TILED: usize = 6; // 表情の絵の段の数。どの遠さでも同じ絵を使うので、多く縮める。升目の境目は 32 の倍数で、となりの表情とは混ざらない
 
 impl Atlas {
@@ -47,6 +48,15 @@ impl Atlas {
         }
         crisp(&mut levels, width);
         Some(Atlas { width, height, levels, encoded })
+    }
+
+    // 描くための絵。途中から読める JPEG は大きいので、使うときまで読まずに持つ
+    fn lazy(encoded: &[u8]) -> Option<Atlas> {
+        match Strips::new(encoded) {
+            Some(Strips { width, height, .. }) => Some(Atlas { width, height, levels: Vec::new(), encoded: encoded.to_vec() }),
+            // 描くだけなら、読んだ後の JPEG は要らない（書き出すのは、cast ファイルから作るときだけ）
+            None => Atlas::read(encoded.to_vec()).map(|atlas| Atlas { encoded: Vec::new(), ..atlas }),
+        }
     }
 }
 
@@ -77,7 +87,8 @@ fn crisp(levels: &mut [Vec<u32>], width: usize) {
 
 #[derive(Default)]
 pub struct Mesh {
-    pub corners: Vec<Corner>,
+    pub corners: Vec<Corner>, // 読み込んだ形のうち、描くだけのものでは空。count と corner で読む
+    total: usize,             // 作ったときの、頂点の数
     pub faces: Vec<[u16; 3]>, // 表から見て、法線が (b - a) × (c - a) の向き
     pub middle: Vec3,         // 形を包む球
     pub reach: f32,
@@ -133,7 +144,24 @@ impl Mesh {
             }
         }).collect();
         let sides = sides(&corners, &faces);
-        Mesh { corners, faces, middle, reach, atlas: None, texel: 0.0, fours, sides }
+        Mesh { total: corners.len(), corners, faces, middle, reach, atlas: None, texel: 0.0, fours, sides }
+    }
+}
+
+impl Mesh {
+    // 頂点の数
+    pub fn count(&self) -> usize {
+        if self.corners.is_empty() { self.total } else { self.corners.len() }
+    }
+
+    // i 番目の頂点
+    pub fn corner(&self, i: usize) -> Corner {
+        if let Some(corner) = self.corners.get(i) {
+            return *corner;
+        }
+        let (four, k) = (&self.fours[i / 4], i % 4);
+        let vec = |v: &[[i16; 4]; 3], unit: f32| v3(v[0][k] as f32, v[1][k] as f32, v[2][k] as f32) * unit;
+        Corner { at: vec(&four.at, UNIT), normal: vec(&four.normal, 1.0 / 127.0), stuff: four.stuff[k], shade: four.shade[k] as f32 / 255.0, uv: [four.uv[0][k], four.uv[1][k]] }
     }
 }
 
@@ -225,8 +253,7 @@ impl Models {
         if word(&mut data)? != count { return None; }
         let atlases = (0..word(&mut data)?).map(|_| {
             let len = word(&mut data)?;
-            // 描くだけなら元の JPEG は要らない（書き出すのは、cast ファイルから作るときだけ）
-            Atlas::read(bytes(&mut data, len)?.to_vec()).map(|atlas| Arc::new(Atlas { encoded: Vec::new(), ..atlas }))
+            Atlas::lazy(bytes(&mut data, len)?).map(Arc::new)
         }).collect::<Option<Vec<_>>>()?;
         let mesh = |data: &mut &[u8]| {
             let (corners, faces, atlas) = (word(data)?, word(data)?, word(data)?);
@@ -246,8 +273,12 @@ impl Models {
         };
         let parts = (0..count).map(|_| {
             let mut part = Part::default();
-            for level in &mut part {
-                *level = mesh(&mut data)?;
+            for (level, slot) in part.iter_mut().enumerate() {
+                *slot = mesh(&mut data)?;
+                // 描くだけの形は、まとめて計算する並び（fours）だけを持つ
+                if level != HIT {
+                    slot.corners = Vec::new();
+                }
             }
             Some(part)
         }).collect::<Option<_>>()?;
@@ -272,10 +303,10 @@ impl Models {
         }
         for mesh in self.0.iter().flatten() {
             let atlas = mesh.atlas.as_ref().map_or(NONE, |atlas| atlases.iter().position(|a| Arc::ptr_eq(a, atlas)).unwrap_or(0) as u32);
-            data.extend_from_slice(&(mesh.corners.len() as u32).to_le_bytes());
+            data.extend_from_slice(&(mesh.count() as u32).to_le_bytes());
             data.extend_from_slice(&(mesh.faces.len() as u32).to_le_bytes());
             data.extend_from_slice(&atlas.to_le_bytes());
-            for c in &mesh.corners {
+            for c in (0..mesh.count()).map(|i| mesh.corner(i)) {
                 [c.at.x, c.at.y, c.at.z].into_iter().for_each(|v| data.extend_from_slice(&(libm::roundf(v / UNIT) as i16).to_le_bytes()));
                 [c.normal.x, c.normal.y, c.normal.z].into_iter().for_each(|v| data.push((v * 127.0) as i8 as u8));
                 data.extend_from_slice(&[c.stuff, (c.shade.clamp(0.0, 1.0) * 255.0) as u8, 0]);

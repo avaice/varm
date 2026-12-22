@@ -88,6 +88,11 @@ impl Renderer {
         (z > -size && side < z.max(0.0) * reach + size * 1.5).then(|| size / (z.max(NEAR) * self.pitch()))
     }
 
+    // 形に貼る絵が、使えるか。使うときに読む絵なら、読み始める
+    pub fn fine(&mut self, mesh: &Mesh) -> bool {
+        mesh.atlas.as_ref().is_none_or(|atlas| !atlas.levels.is_empty() || self.closeups.get(atlas).is_some())
+    }
+
     // 形を、塗る物の列に足す。塗るのは meshes
     pub fn mesh(&mut self, camera: &Camera, mesh: &Mesh, bone: &Bone, colors: &[Vec3], glow: &Glow) {
         self.bent(camera, mesh, bone, colors, glow, None);
@@ -114,14 +119,24 @@ impl Renderer {
             return;
         }
 
+        // 使うときに読む絵が、まだ読めていなければ描けない。fine で確かめてから呼ぶ
+        let atlas = match &mesh.atlas {
+            Some(atlas) if atlas.levels.is_empty() => match self.closeups.get(atlas) {
+                None => return,
+                ready => ready,
+            },
+            atlas => atlas.clone(),
+        };
+
         let Batch { dots, pieces, bands, lines, front, moved, .. } = &mut self.batch;
         let piece = pieces.len() as u32;
         let size = scale / middle.z.max(NEAR); // 1m が画面で何画素になるか
         // 模様の段は、画面の 1 画素に合う細かさのもの
-        let atlas = mesh.atlas.as_ref().map(|atlas| {
+        let atlas = atlas.map(|atlas| {
             let fine = (1.0 / (size * mesh.texel).max(1e-6)) * core::f32::consts::SQRT_2;
             let level = (fine.max(1.0).to_bits() >> 23) as usize - 127;
-            (atlas.clone(), level.min(atlas.levels.len() - 1))
+            let level = level.min(atlas.levels.len() - 1);
+            (atlas, level)
         });
         let wide = atlas.as_ref().map_or((0.0, 0.0), |(atlas, level)| ((atlas.width >> level) as f32, (atlas.height >> level) as f32));
         let painted = atlas.is_some();
@@ -129,8 +144,8 @@ impl Renderer {
         pieces.push(Piece { atlas, line: ((size - 60.0) / 240.0).clamp(0.0, 1.0) * LINE });
         if let Some((shape, _)) = shape {
             moved.clear();
-            moved.extend(mesh.corners.chunks(4).map(|four| {
-                let four: [Vec3; 4] = core::array::from_fn(|i| shape(four[i.min(four.len() - 1)].at));
+            moved.extend(mesh.fours.iter().map(|Four { at: [x, y, z], .. }| {
+                let four: [Vec3; 4] = core::array::from_fn(|i| shape(v3(x[i] as f32, y[i] as f32, z[i] as f32) * UNIT));
                 [four.map(|p| p.x), four.map(|p| p.y), four.map(|p| p.z)]
             }));
         }

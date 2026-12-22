@@ -728,6 +728,8 @@ impl Body {
         let (soft, hard) = if pose.is_some() { (1.18, 0.36) } else { (1.32, 0.44) };
         let portrait = Glow { soft: self.glow.soft * soft + self.glow.hard * hard, hard: self.glow.hard * 0.76, dir: self.glow.dir };
         let start = who.start();
+        // 一番細かい形の絵は、近づいてから読む。読めるまでは、1 つ粗い形で描く
+        let level = if level == 0 && !renderer.fine(&models.0[start + cast::UPPER][0]) { 1 } else { level };
         let model = |part: usize| &models.0[part][level];
         // 視線の傾きは見た目だけに反映し、当たり判定の関節は動かさない。
         let mut head = bones.head;

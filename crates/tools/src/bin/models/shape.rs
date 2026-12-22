@@ -18,7 +18,7 @@ impl Shape {
         for v in &mut self.mesh.corners {
             v.at = v.at * 0.001 - joint;
         }
-        self.mesh
+        Mesh::new(self.mesh.corners, self.mesh.faces)
     }
 
     pub fn point(&mut self, at: Vec3, normal: Vec3, stuff: u8, shade: f32) -> u16 {
