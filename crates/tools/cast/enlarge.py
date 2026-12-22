@@ -9,6 +9,7 @@ from PIL import Image, ImageDraw
 from scipy import ndimage
 
 FINER = 4
+RIM = 16  # 表情の絵の 1 辺 256 画素の外へ、広げる幅。lods.rs の WIDER と合わせる
 
 
 def read(path):
@@ -35,6 +36,67 @@ def expressions(sheets, parts):
         sheet = sheets[index]
         tile = sheet.shape[0] if sheet.shape[0] == sheet.shape[1] else sheet.shape[0] // 2
         yield sheet if sheet.shape[1] == tile else sheet[i // 3 * tile:][:tile, i % 3 * tile:][:, :tile]
+
+
+def turned(shape, faces):
+    a, b, c = shape[:, :3][faces].astype(float).transpose(1, 0, 2)
+    return np.cross(b - a, c - a)
+
+
+def ends(parts, fine, boxes):
+    # 開いた目のまつ毛の端が、表情の絵の範囲の外に出ている人物がいる。頭の模様に残っているので、目を閉じても見えてしまう。
+    # その端のある頭の面の番号と、正面から見た模様を、広げた絵の上の（場所、色）で返す。boxes は、端のある所（絵の左上からの割合）
+    (shape, faces, _), (mask, _, _) = parts[1], parts[6]
+    faces, tile = faces.astype(int), 256
+    side = tile + RIM * 2
+    # 正面から見た位置 → 絵の上の割合
+    slopes = []
+    for k, count in ((0, 3), (1, 2)):
+        value = mask[:, 6 + k] * count
+        free = (value > 0.02) & (value < 0.98)
+        slopes.append(np.polyfit(mask[free, k], value[free], 1))
+    at = np.stack([np.polyval(line, shape[:, k]) for k, line in enumerate(slopes)], 1) * tile + RIM - 0.5
+    # 表情の面に写された頭の面は、もう絵が貼ってある
+    twin = np.linalg.norm(shape[:, None, :3] - mask[None, :, :3], axis=2).min(1) < 0.0022
+    front = turned(shape, faces)[:, 2] > 0
+    near, owner, color = np.full((side, side), -1e9), np.full((side, side), -1), np.zeros((side, side, 3), np.float32)
+    grid = np.stack(np.meshgrid(np.arange(side), np.arange(side)), -1).astype(float)
+    for i in np.where(front)[0]:
+        a, b, c = at[faces[i]]
+        low, high = np.floor(np.min((a, b, c), 0)).astype(int).clip(0, side), (np.ceil(np.max((a, b, c), 0)).astype(int) + 1).clip(0, side)
+        area = (b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])
+        if (low >= high).any() or abs(area) < 1e-9:
+            continue
+        spot = (slice(low[1], high[1]), slice(low[0], high[0]))
+        p = grid[spot]
+        v = ((p[..., 0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (p[..., 1] - a[1])) / area
+        w = ((b[0] - a[0]) * (p[..., 1] - a[1]) - (p[..., 0] - a[0]) * (b[1] - a[1])) / area
+        part = np.stack([1 - v - w, v, w], -1)
+        far = part @ shape[faces[i], 2]
+        # 縁の画素に隙間ができないように、少し外まで塗る
+        hit = (part > -0.1).all(-1) & (far > near[spot])
+        uv = (part @ shape[faces[i], 6:8] * fine.shape[0]).astype(int).clip(0, fine.shape[0] - 1)
+        near[spot][hit], owner[spot][hit], color[spot][hit] = far[hit], i, fine[uv[hit][:, 1], uv[hit][:, 0]]
+    inside = np.zeros((side, side), bool)
+    for left, top, right, bottom in boxes:
+        x0, y0, x1, y1 = (np.array([left, top, right, bottom]) * tile + RIM).round().astype(int).clip(0, side)
+        inside[y0:y1, x0:x1] = True
+    # 表情の面と辺でつながり、まつ毛の暗い色のある面だけを選ぶ
+    more = np.array([i for i in np.unique(owner[inside & (owner >= 0)]) if twin[faces[i]].sum() == 2 and color[owner == i].mean(-1).min() < 110], int)
+    return more, np.isin(owner, more), color
+
+
+def widen(tile, place, color=None):
+    # 絵のまわりを、縁の色で広げる。place の所だけは、開いた目では頭の模様（color）を写し、ほかの表情では、縁に掛かった線が外へ伸びないように、線を除いた色で埋める
+    around = ((RIM, RIM), (RIM, RIM), (0, 0))
+    wide = np.pad(tile, around, mode='edge')
+    if color is None:
+        calm = tile.copy()
+        for line in (calm[0], calm[-1], calm[:, 0], calm[:, -1]):
+            line[:] = ndimage.gaussian_filter1d(ndimage.grey_closing(line, (41, 1)), 4, axis=0)
+        far = np.pad(np.zeros(tile.shape[:2]), RIM, mode='linear_ramp', end_values=RIM)
+        color = wide + (np.pad(calm, around, mode='edge') - wide) * (far / 5).clip(0, 1)[:, :, None]
+    return np.where(ndimage.binary_dilation(place, iterations=2)[:, :, None], color, wide)
 
 
 def pad(sheet, parts):
@@ -101,7 +163,7 @@ def settle(new, old):
     return new
 
 
-def enlarge(cast, out):
+def enlarge(cast, out, boxes):
     from realcugan_ncnn_py import Realcugan
     from waifu2x_ncnn_py import Waifu2x
     crisp, calm = Realcugan(scale=4, noise=-1, tilesize=256), Waifu2x(scale=2, noise=0)
@@ -118,12 +180,15 @@ def enlarge(cast, out):
         whole = ndimage.grey_closing(new.min(-1), 9)
         new = np.where((whole > 225)[:, :, None], np.maximum(new, whole[:, :, None]), new)
         tiles.append(shrink(new, 2))
-    faces = np.concatenate([np.concatenate(tiles[i:i + 3], 1) for i in (0, 3)])
-    Image.fromarray((faces + 0.5).clip(0, 255).astype('u1')).save(out + 'faces.jpg', quality=95, subsampling=0)
     # 体の模様
     old = pad(sheets[0], parts)
     fine = settle(through(crisp, old), old)
     few = squeezed(parts, len(fine))
     fine += (ndimage.zoom(old, (FINER, FINER, 1), order=1, mode='nearest', grid_mode=True) - fine) * few
+    more, place, color = ends(parts, fine, boxes)
+    more.astype('<u4').tofile(out + 'ends')
+    tiles = [widen(tile, place, color if i == 0 else None) for i, tile in enumerate(tiles)]
+    faces = np.concatenate([np.concatenate(tiles[i:i + 3], 1) for i in (0, 3)])
+    Image.fromarray((faces + 0.5).clip(0, 255).astype('u1')).save(out + 'faces.jpg', quality=95, subsampling=0)
     (fine + 0.5).clip(0, 255).astype('u1').tofile(out + 'fine')
     open(out + 'fine.size', 'w').write(f'{fine.shape[1]} {fine.shape[0]}')

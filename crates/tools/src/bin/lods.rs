@@ -29,15 +29,18 @@ use varm::math::{Vec3, v3};
 use varm::model::{Atlas, Corner, HIT, LEVELS, Mesh, Part};
 
 // 段階ごとの、三角形を減らすときに許すずれ（m）と、模様の大きさ
-const STEPS: [(f32, usize); LEVELS] = [(0.0012, 1536), (0.0024, 1024), (0.0050, 512), (0.0110, 256)];
+const STEPS: [(f32, usize); LEVELS] = [(0.0008, 1536), (0.0024, 1024), (0.0050, 512), (0.0110, 256)];
+const WIDER: f32 = 1.125; // 表情の絵が覆う範囲。元の絵の何倍か（cast/enlarge.py の widen と同じ）
 const DARK: f32 = 0.5; // 元データの細かい凹凸の陰を、どれだけ付けるか
 const SKIN_DARK: f32 = 0.15; // 顔の肌は、細かい陰が汚れに見えるので、ごく薄くする
 
 struct Person {
     parts: Vec<Mesh>, // UPPER から SHOE まで。色を塗った腿があれば、その後
     trees: Vec<Tree>,
-    head: (Mesh, Tree), // 表情の面と入れ替えた頭
+    head: (Mesh, Tree), // 表情の絵を貼る面を、分けた頭
     painted: Vec<bool>, // head の面のうち、表情の絵を貼る物
+    held: Vec<bool>, // head の面のうち、近くで見る段階では動かさない物
+    masks: Vec<(Mesh, Tree)>, // 元の形の、表情ごとの面。頭から少し浮かせてある。閉じたまぶたを平らに見せるなど、法線は表情ごとに違うことがある
     fine: Paint, // 今の形の模様を、細かくした物
     crisp: Vec<Vec<f32>>, // 部位の面ごとの、今の形の模様の細かさが足りている度合い
     needs: Vec<Vec<f32>>, // 部位の面ごとの大事さ。外から見えない面は 0
@@ -68,9 +71,10 @@ impl Tile {
             let slope = points.iter().map(|p| (p.0 - mx) * (p.1 - mv)).sum::<f32>() / points.iter().map(|p| (p.0 - mx) * (p.0 - mx)).sum::<f32>();
             (slope, mv - slope * mx)
         };
-        let (u, v) = (line(0, |c| c.at.x), line(1, |c| c.at.y));
         let low = [(index % 3) as f32 * size[0], (index / 3) as f32 * size[1]];
-        Tile { u: (u.0, u.1 + low[0]), v: (v.0, v.1 + low[1]), low, high: [low[0] + size[0], low[1] + size[1]] }
+        let wide = |k: usize, line: (f32, f32)| (line.0 / WIDER, (line.1 - size[k] * 0.5) / WIDER + size[k] * 0.5 + low[k]);
+        let (u, v) = (wide(0, line(0, |c| c.at.x)), wide(1, line(1, |c| c.at.y)));
+        Tile { u, v, low, high: [low[0] + size[0], low[1] + size[1]] }
     }
 
     fn place(&self, p: Vec3) -> [f32; 2] {
@@ -136,47 +140,62 @@ fn grow(mesh: &Mesh) -> Tree {
     Tree::new(mesh.faces.iter().map(|f| f.map(|i| mesh.corners[i as usize].at)).collect())
 }
 
-// 頭の面のうち、目と口のまわりを、表情の面と入れ替えた頭と、面ごとの、表情の面かどうか。
-// 頭の面が下に残っていると、粗くしたときに前へ出て、閉じた目の上に開いた目が透ける
-fn swap(head: &Mesh, face: &Mesh) -> (Mesh, Vec<bool>) {
-    // 表情の面は、たいてい頭の面を写して 1.5mm ほど浮かせた物なので、頂点は一番近い頭の頂点と対応する
+// 表情の絵を貼る面を分けた頭と、面ごとの、その面かどうかと、動かしてはいけないかどうか。元の形では、頭の面を写して 1.5mm ほど浮かせた面に貼っている。
+// 2 枚重ねのまま減らすと、下の面が前へ出て、閉じた目の上に開いた目が透けるので、頭の面そのものを浮かせた所へ動かして貼る。
+// ends は、まつ毛の端が表情の面の外へ出ている、頭の面の番号
+fn swap(head: &Mesh, mask: &Mesh, ends: &[usize]) -> (Mesh, Vec<bool>, Vec<bool>) {
+    const DEEP: f32 = 0.008; // 重なっているとみなす、奥行きの差
     let net = Net::new(head, &|_| false, &|_| 1.0);
     let nearest = |c: &Corner| (0..net.places.len()).min_by(|a, b| (net.places[*a] - c.at).length().total_cmp(&(net.places[*b] - c.at).length())).expect("頭がありません") as u32;
-    let (twins, own): (Vec<u32>, Vec<u32>) = (face.corners.iter().map(nearest).collect(), head.corners.iter().map(nearest).collect());
     let near = |c: &Corner, twin: u32| (net.places[twin as usize] - c.at).length() < 0.0022;
+    let (twins, own): (Vec<u32>, Vec<u32>) = (mask.corners.iter().map(nearest).collect(), head.corners.iter().map(nearest).collect());
     let sorted = |mut points: [u32; 3]| {
         points.sort_unstable();
         points
     };
-    let copies: HashSet<[u32; 3]> = face.faces.iter().map(|f| sorted(f.map(|i| twins[i as usize]))).collect();
-    let points: HashSet<u32> = face.corners.iter().zip(&twins).filter(|(c, twin)| near(c, **twin)).map(|(_, twin)| *twin).collect();
-    // 前から見て、表情の面に隠れる点の割合。edge は、縁からこれより内側だけを隠れるとみなす幅
-    let cover = grow(face);
-    let hidden = |p: Vec3, deep: f32, edge: f32| [(0.0, 0.0), (edge, 0.0), (-edge, 0.0), (0.0, edge), (0.0, -edge)].into_iter().all(|(x, y)| cover.blocked(p + v3(x, y, 0.0), v3(0.0, 0.0, 1.0), deep));
-    let share = |f: &[u16; 3], deep: f32, edge: f32| {
+    let copies: HashSet<[u32; 3]> = mask.faces.iter().map(|f| sorted(f.map(|i| twins[i as usize]))).collect();
+    let cover = grow(mask);
+    // 前から見て、back だけ後ろから DEEP だけ前までに、表情の面がある点
+    let over = |p: Vec3, back: f32| [(0.0, 0.0), (0.0004, 0.0), (-0.0004, 0.0), (0.0, 0.0004), (0.0, -0.0004)].into_iter().any(|(x, y)| cover.blocked(p + v3(x, y, -back), v3(0.0, 0.0, 1.0), back + DEEP));
+    // 前から見て、縁から 2mm より内側で、表情の面の後ろに隠れる点
+    let under = |p: Vec3| [(0.0, 0.0), (0.002, 0.0), (-0.002, 0.0), (0.0, 0.002), (0.0, -0.002)].into_iter().all(|(x, y)| cover.blocked(p + v3(x, y, 0.0), v3(0.0, 0.0, 1.0), 0.03));
+    let share = |f: &[u16; 3], test: &dyn Fn(Vec3) -> bool| {
         let [a, b, c] = f.map(|i| head.corners[i as usize].at);
         let steps = ((b - a).length().max((c - a).length()).max((c - b).length()) / 0.0015).ceil().clamp(6.0, 40.0) as usize;
-        let spots: Vec<bool> = (1..steps).flat_map(|i| (1..steps - i).map(move |j| (i as f32 / steps as f32, j as f32 / steps as f32))).map(|(i, j)| hidden(a + (b - a) * i + (c - a) * j, deep, edge)).collect();
-        spots.iter().filter(|hidden| **hidden).count() as f32 / spots.len() as f32
+        let spots: Vec<bool> = (1..steps).flat_map(|i| (1..steps - i).map(move |j| (i as f32 / steps as f32, j as f32 / steps as f32))).map(|(i, j)| test(a + (b - a) * i + (c - a) * j)).collect();
+        spots.iter().filter(|hit| **hit).count() as f32 / spots.len() as f32
     };
-    // 目の所だけに板を足した物は、板が元の面から大きく離れている
-    let plates = face.corners.iter().zip(&twins).filter(|(c, twin)| !near(c, **twin)).count() * 5 > face.corners.len();
-    let covered = |f: &[u16; 3]| {
-        let whose = f.map(|i| own[i as usize]);
-        // 四角を 3 角に分ける向きだけが違う所は、頂点が同じで、前から見て重なる
-        copies.contains(&sorted(whose)) || whose.iter().all(|p| points.contains(p)) && share(f, 0.004, 0.0) > 0.9 || plates && share(f, 0.03, 0.002) == 1.0
-    };
-    let kept: Vec<[u16; 3]> = head.faces.iter().filter(|f| !covered(f)).copied().collect();
-    // 縁の頂点は、残る面につなぐ
-    let left: HashSet<u32> = kept.iter().flatten().map(|i| own[*i as usize]).collect();
-    let patch = face.corners.iter().zip(&twins).map(|(c, twin)| if left.contains(twin) && near(c, *twin) { Corner { at: net.places[*twin as usize], ..*c } } else { *c });
-    // 板の下へもぐる頂点は、板より前に出ないように、奥へ下げる
-    let own = head.corners.iter().map(|c| if plates && hidden(c.at, 0.03, 0.002) { Corner { at: c.at - v3(0.0, 0.0, 0.004), ..*c } } else { *c });
-    let from = head.corners.len() as u16;
-    let painted = (0..kept.len() + face.faces.len()).map(|i| i >= kept.len()).collect();
-    let corners = own.chain(patch).collect();
-    let faces = kept.into_iter().chain(face.faces.iter().map(|f| f.map(|i| i + from))).collect();
-    (Mesh::new(corners, faces), painted)
+    // 目の所だけに板を足した物は、板が元の面から大きく離れている。その板は、そのまま残す
+    let plate = |f: &[u16; 3]| !f.iter().all(|i| near(&mask.corners[*i as usize], twins[*i as usize]));
+    let plates = mask.faces.iter().filter(|f| plate(f)).count() * 5 > mask.faces.len();
+    // 面ごとの、(絵を貼るか、動かしてはいけないか)。板に隠れて見えない面は None
+    let marks: Vec<Option<(bool, bool)>> = head.faces.iter().enumerate().map(|(i, f)| {
+        // 髪は、表情の面のすぐ前にあるだけの物が多いので、後ろに隠れる物だけにする
+        let hair = f.iter().filter(|i| [HAIR, LIGHT_HAIR].contains(&head.corners[**i as usize].stuff)).count() > 1;
+        if ends.contains(&i) || copies.contains(&sorted(f.map(|i| own[i as usize]))) {
+            Some((true, true))
+        } else if plates {
+            // 板と交わる面が動くと、板の縁との間に段差が見える
+            let share = share(f, &under);
+            (share < 1.0).then_some((false, share > 0.0))
+        } else {
+            let share = share(f, &|p| over(p, if hair { 0.0005 } else { DEEP }));
+            Some((share > 0.9, share > 0.9))
+        }
+    }).collect();
+    let raised: HashMap<u32, Vec3> = mask.corners.iter().zip(&twins).filter(|(c, twin)| near(c, **twin)).map(|(c, twin)| (*twin, c.at)).collect();
+    let mut corners: Vec<Corner> = head.corners.iter().zip(&own).map(|(c, own)| Corner { at: *raised.get(own).unwrap_or(&c.at), ..*c }).collect();
+    let (mut faces, mut marks): (Vec<[u16; 3]>, Vec<(bool, bool)>) = head.faces.iter().zip(marks).filter_map(|(f, mark)| Some((*f, mark?))).unzip();
+    if plates {
+        let from = corners.len() as u16;
+        corners.extend(&mask.corners);
+        for face in mask.faces.iter().filter(|f| plate(f)) {
+            faces.push(face.map(|i| i + from));
+            marks.push((true, true));
+        }
+    }
+    let (painted, held) = marks.into_iter().unzip();
+    (Mesh::new(corners, faces), painted, held)
 }
 
 // 上から来る空の光の、面の向きによる強さ。figure.rs の Throw と同じ式
@@ -193,10 +212,15 @@ impl Person {
         let faces = parts.split_off(FACE);
         parts.extend(thigh);
         let trees: Vec<Tree> = parts.iter().map(grow).collect();
-        let (head, painted) = swap(&parts[HEAD], &faces[0]);
+        let ends: Vec<usize> = std::fs::read(scan.join("ends")).expect("ends がありません").chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize).collect();
+        let (head, painted, held) = swap(&parts[HEAD], &faces[0], &ends);
         let tree = grow(&head);
         let head = (head, tree);
         let tiles = FACES.iter().map(|face| Tile::new(&faces[0], *face as usize)).collect();
+        let masks = faces.into_iter().map(|face| {
+            let tree = grow(&face);
+            (face, tree)
+        }).collect();
         let mut needs: Vec<Vec<f32>> = (0..parts.len()).map(|i| need(if i == HEAD { &head.1 } else { &trees[i] })).collect();
         // 顔は一番よく見られるので、鼻筋や頬の丸みを残す
         needs[HEAD].iter_mut().zip(&painted).filter(|(_, painted)| **painted).for_each(|(need, _)| *need = need.max(1.0) * 4.0);
@@ -211,7 +235,7 @@ impl Person {
             eprintln!("部位 {i}: ずれ {:.2} → {:.2} mm", before * 1000.0, after * 1000.0);
             warp
         });
-        Person { parts, trees, head, painted, fine, crisp, tiles, scan, warps, needs, hits }
+        Person { parts, trees, head, painted, held, masks, fine, crisp, tiles, scan, warps, needs, hits }
     }
 
     // 部位の、減らす前の形
@@ -251,70 +275,104 @@ impl Person {
     // ずれが limit くらいの形を作る。返すのは、部位ごとの形と、表情ごとの顔
     fn coarse(&self, limit: f32, size: usize, picture: &Arc<Atlas>) -> (Vec<Mesh>, Vec<Mesh>) {
         let nets: Vec<Net> = parallel(self.parts.len(), |part| {
-            // 近くで見る段階では、表情の面を動かさない
             let painted = |face: usize| part == HEAD && self.painted[face];
-            let still = if limit < 0.003 { 1000.0 } else { 1.0 };
-            let mut s = Simplifier::new(Net::new(self.shape(part).0, &painted, &|face| self.needs[part][face] * if painted(face) { still } else { 1.0 }));
+            let still = |face: usize| part == HEAD && self.held[face] && limit < 0.003;
+            let mut s = Simplifier::new(Net::new(self.shape(part).0, &painted, &|face| self.needs[part][face] * if still(face) { 1000.0 } else { 1.0 }));
             s.run(limit);
-            s.net(limit * 6.0)
+            let mut net = s.net(limit * 6.0);
+            net.needs.iter_mut().for_each(|need| *need = need.min(1.0)); // 動かさないための重みを、模様の細かさには使わない
+            net
         });
-        // 頂点の法線と材質は、一番細かい形の、一番近い所のもの。粗い形ほど、まわりの広い範囲の法線をならす。
-        // 1 点だけの向きを使うと、たまたまひだの横に当たった頂点から、暗い筋が広がる
         let reach = (limit - STEPS[0].0) * 4.5;
-        let (normals, stuffs): (Vec<Vec<Vec3>>, Vec<Vec<u8>>) = parallel(nets.len(), |part| {
-            let (net, (mesh, tree)) = (&nets[part], self.shape(part));
-            let spots: Vec<(Vec3, Vec3)> = mesh.faces.iter().map(|f| {
-                let [a, b, c] = f.map(|i| &mesh.corners[i as usize]);
-                ((a.at + b.at + c.at) * (1.0 / 3.0), (a.normal + b.normal + c.normal) * ((b.at - a.at).cross(c.at - a.at).length() / 6.0))
-            }).collect();
-            let mut sum = vec![Vec3::default(); net.places.len()];
-            for (i, face) in net.faces.iter().enumerate() {
-                let (normal, area) = net.facing(i);
-                face.iter().for_each(|p| sum[*p as usize] = sum[*p as usize] + normal * area);
-            }
-            sum.iter().zip(&net.places).map(|(sum, at)| {
-                let own = sum.unit();
-                let hit = tree.nearest(*at, own).expect("面のない部位です");
-                let corners = mesh.faces[hit.face].map(|c| &mesh.corners[c as usize]);
-                let normal = blend(hit.part, corners.map(|c| c.normal)).unit();
-                let normal = spots.iter().filter(|(at_spot, normal)| (*at_spot - *at).length() < reach && normal.dot(own) > 0.0).fold(normal * (reach * reach * 0.3 + 1e-9), |sum, (at_spot, normal)| {
-                    let far = (*at_spot - *at).length() / reach;
-                    sum + *normal * (1.0 - far * far)
-                }).unit();
-                let near = (0..3).max_by(|a, b| hit.part[*a].total_cmp(&hit.part[*b])).unwrap();
-                (if normal.dot(own) > 0.0 { normal } else { own }, corners[near].stuff)
-            }).unzip()
-        }).into_iter().unzip();
+        let (normals, stuffs): (Vec<Vec<[Vec3; 3]>>, Vec<Vec<[u8; 3]>>) = parallel(nets.len(), |part| self.dress(part, &nets[part], reach, 0)).into_iter().unzip();
         let layout = unwrap(&nets, size);
         let atlas = Arc::new(self.bake(&nets, &normals, &layout, size));
         let mut made: Vec<Builder> = nets.iter().map(|_| Builder::default()).collect();
         for chart in &layout.charts {
             let net = &nets[chart.part];
             for face in &chart.faces {
-                made[chart.part].add(net.faces[*face as usize], |p| {
-                    let at = net.places[p as usize];
+                let face = *face as usize;
+                made[chart.part].add(net.faces[face], |k| {
+                    let at = net.places[net.faces[face][k] as usize];
                     let uv = chart.place(at, layout.density).map(|v| v / size as f32);
-                    Corner { at, normal: normals[chart.part][p as usize], stuff: stuffs[chart.part][p as usize], shade: 1.0, uv: uv.map(short) }
+                    Corner { at, normal: normals[chart.part][face][k], stuff: stuffs[chart.part][face][k], shade: 1.0, uv: uv.map(short) }
                 });
             }
         }
-        let faces = self.tiles.iter().map(|tile| {
-            let mut face = Builder::default();
-            for (points, _) in nets[HEAD].faces.iter().zip(&nets[HEAD].marks).filter(|(_, mark)| **mark) {
-                face.add(*points, |p| {
-                    let at = nets[HEAD].places[p as usize];
-                    Corner { at, normal: normals[HEAD][p as usize], stuff: SKIN, shade: 1.0, uv: tile.place(at).map(short) }
+        let faces = self.tiles.iter().enumerate().map(|(i, tile)| {
+            let (net, normals) = (&nets[HEAD], self.dress(HEAD, &nets[HEAD], reach, i).0);
+            let mut made = Builder::default();
+            for face in (0..net.faces.len()).filter(|face| net.marks[*face]) {
+                made.add(net.faces[face], |k| {
+                    let at = net.places[net.faces[face][k] as usize];
+                    Corner { at, normal: normals[face][k], stuff: SKIN, shade: 1.0, uv: tile.place(at).map(short) }
                 });
             }
-            face.finish(picture)
+            made.finish(picture)
         }).collect();
         let count = nets.iter().map(|net| net.faces.len()).sum::<usize>();
         eprintln!("ずれ {:.1} mm: 三角形 {count}、切れ端 {}、1m あたり {:.0} 画素", limit * 1000.0, layout.charts.len(), layout.density);
         (made.into_iter().map(|b| b.finish(&atlas)).collect(), faces)
     }
 
+    // 面の角ごとの法線と材質。元の形の、一番近い所のものを使う。粗い形ほど、まわりの広い範囲（reach）の法線をならす。
+    // 1 点だけの向きを使うと、たまたまひだの横に当たった頂点から、暗い筋が広がる。mask は、絵を貼る面の法線に使う表情の番号
+    fn dress(&self, part: usize, net: &Net, reach: f32, mask: usize) -> (Vec<[Vec3; 3]>, Vec<[u8; 3]>) {
+        const SAME: f32 = 0.6; // 1 つの頂点で、向きの差がこれ（cos）より小さい角は、同じ法線にする
+        let (own, mask) = ((&self.parts[part], &self.trees[part]), (&self.masks[mask].0, &self.masks[mask].1));
+        let spread = |mesh: &Mesh| -> Vec<(Vec3, Vec3)> {
+            mesh.faces.iter().map(|f| {
+                let [a, b, c] = f.map(|i| &mesh.corners[i as usize]);
+                ((a.at + b.at + c.at) * (1.0 / 3.0), (a.normal + b.normal + c.normal) * ((b.at - a.at).cross(c.at - a.at).length() / 6.0))
+            }).collect()
+        };
+        let spots = [spread(own.0), spread(mask.0)];
+        let (mut normals, stuffs): (Vec<[Vec3; 3]>, Vec<[u8; 3]>) = (0..net.faces.len()).map(|i| {
+            let (corners, facing) = (net.corners(i), net.facing(i).0);
+            let (mesh, tree) = if net.marks[i] { mask } else { own };
+            let middle = blend([1.0 / 3.0; 3], corners);
+            let found = corners.map(|at| {
+                let at = at + (middle - at) * 0.08; // となりの面の向きを拾わない
+                let hit = tree.nearest(at, facing).expect("面のない部位です");
+                let corners = mesh.faces[hit.face].map(|c| &mesh.corners[c as usize]);
+                let normal = blend(hit.part, corners.map(|c| c.normal)).unit();
+                let normal = spots[net.marks[i] as usize].iter().filter(|(spot, normal)| (*spot - at).length() < reach && normal.dot(facing) > 0.0).fold(normal * (reach * reach * 0.3 + 1e-9), |sum, (spot, normal)| {
+                    let far = (*spot - at).length() / reach;
+                    sum + *normal * (1.0 - far * far)
+                }).unit();
+                let near = (0..3).max_by(|a, b| hit.part[*a].total_cmp(&hit.part[*b])).unwrap();
+                // 表情の面には、面の向きと違う法線を、わざと付けた所がある
+                (if net.marks[i] || normal.dot(facing) > 0.0 { normal } else { facing }, corners[near].stuff)
+            });
+            (found.map(|f| f.0), found.map(|f| f.1))
+        }).unzip();
+        // 頂点のまわりの角を、向きの近い物どうしでまとめる。毛先のように表と裏が 1 点に集まる所は、別の法線になる
+        let mut around: Vec<Vec<(usize, usize)>> = vec![Vec::new(); net.places.len()];
+        for (i, face) in net.faces.iter().enumerate() {
+            face.iter().enumerate().for_each(|(k, p)| around[*p as usize].push((i, k)));
+        }
+        for corners in around {
+            let mut groups: Vec<(Vec3, Vec<(usize, usize)>)> = Vec::new();
+            for (i, k) in corners {
+                let [a, b, c] = [0, 1, 2].map(|j| net.places[net.faces[i][(k + j) % 3] as usize]);
+                let wide = (b - a).unit().dot((c - a).unit()).clamp(-1.0, 1.0).acos().max(0.01);
+                let normal = normals[i][k];
+                let best = groups.iter_mut().map(|group| (group.0.unit().dot(normal), group)).filter(|(same, _)| *same > SAME).max_by(|a, b| a.0.total_cmp(&b.0));
+                match best {
+                    Some((_, group)) => {
+                        group.0 = group.0 + normal * wide;
+                        group.1.push((i, k));
+                    }
+                    None => groups.push((normal * wide, vec![(i, k)])),
+                }
+            }
+            groups.into_iter().for_each(|(sum, corners)| corners.into_iter().for_each(|(i, k)| normals[i][k] = sum.unit()));
+        }
+        (normals, stuffs)
+    }
+
     // 新しい割り付けの画素ごとに、元データの一番近い所の色を写す
-    fn bake(&self, nets: &[Net], normals: &[Vec<Vec3>], layout: &Layout, size: usize) -> Atlas {
+    fn bake(&self, nets: &[Net], normals: &[Vec<[Vec3; 3]>], layout: &Layout, size: usize) -> Atlas {
         // 画素ごとの、三角形の番号と、そこからのはみ出し
         let mut spots = vec![(0u32, 0u32, f32::MAX); size * size];
         for (index, chart) in layout.charts.iter().enumerate() {
@@ -341,7 +399,7 @@ impl Person {
                 let at = |s: f32, t: f32| weights([x as f32 + s, y as f32 + t], p);
                 let points = (0..steps * steps).map(|k| blend(at(((k % steps) as f32 + 0.5) / steps as f32, ((k / steps) as f32 + 0.5) / steps as f32), corners));
                 let middle = at(0.5, 0.5);
-                let smooth = blend(middle, net.faces[face as usize].map(|p| normals[chart.part][p as usize])).unit();
+                let smooth = blend(middle, normals[chart.part][face as usize]).unit();
                 Some(self.dab(chart.part, points, blend(middle, corners), net.facing(face as usize).0, smooth))
             }).collect::<Vec<_>>()
         }).concat();
@@ -503,16 +561,18 @@ fn fill(colors: &mut [[f32; 3]], known: &mut [bool], size: usize) {
 // 頂点をまとめながら、三角形を足していく
 #[derive(Default)]
 struct Builder {
-    found: HashMap<(u32, [u16; 2]), u16>,
+    found: HashMap<(u32, [u16; 2], [u32; 3]), u16>,
     corners: Vec<Corner>,
     faces: Vec<[u16; 3]>,
 }
 
 impl Builder {
-    fn add(&mut self, points: [u32; 3], corner: impl Fn(u32) -> Corner) {
-        let face = points.map(|p| {
-            let corner = corner(p);
-            *self.found.entry((p, corner.uv)).or_insert_with(|| {
+    // corner は、面の k 番目の角
+    fn add(&mut self, points: [u32; 3], corner: impl Fn(usize) -> Corner) {
+        let face = [0, 1, 2].map(|k| {
+            let corner = corner(k);
+            let normal = corner.normal;
+            *self.found.entry((points[k], corner.uv, [normal.x, normal.y, normal.z].map(f32::to_bits))).or_insert_with(|| {
                 self.corners.push(corner);
                 u16::try_from(self.corners.len() - 1).expect("頂点が多すぎます")
             })

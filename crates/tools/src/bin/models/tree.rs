@@ -36,7 +36,7 @@ fn axis(v: Vec3, k: usize) -> f32 {
 }
 
 // 三角形の上で、p に一番近い点の重み
-fn closest(p: Vec3, [a, b, c]: [Vec3; 3]) -> [f32; 3] {
+pub fn closest(p: Vec3, [a, b, c]: [Vec3; 3]) -> [f32; 3] {
     let (ab, ac, ap) = (b - a, c - a, p - a);
     let (d1, d2) = (ab.dot(ap), ac.dot(ap));
     if d1 <= 0.0 && d2 <= 0.0 {

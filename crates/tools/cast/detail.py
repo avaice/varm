@@ -113,7 +113,7 @@ def main(name, glb, cast, out=None):
         unpack(glb, out)
     if not os.path.exists(out + 'kept'):
         pose(C, out)
-    enlarge.enlarge(cast, out)
+    enlarge.enlarge(cast, out, C.LASH_ENDS)
     subprocess.run([HERE + '../target/release/lods', cast, out, HERE + name + '.kpc'], check=True)
 
 

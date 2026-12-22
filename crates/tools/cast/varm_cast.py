@@ -83,6 +83,7 @@ DEFAULTS = dict(
     FACE_CENTER=(0.0, 1.565), FACE_SPAN=0.15,  # 表情の絵に写す範囲（X, Z の中心と幅）
     FACE_TOP=0.075,               # 表情の面の上端（FACE_CENTER の Z から）。前髪を含めない高さにする
     EYES=None, EYE=(80, 74), MOUTH=None,       # 表情の絵（512 四方、上が 0）の上の目と口
+    LASH_ENDS=(),                 # 開いた目のまつ毛の端が、表情の絵の外に出ている所（絵の左上からの割合で、左、上、右、下）
     LINE=(0.24, 0.11, 0.12), LIP=(0.62, 0.24, 0.28), TONGUE=(0.88, 0.48, 0.50),
     hair=colors_none,             # 髪の色
     LOD_RATIOS=None,              # optional three geometry ratios, near to far
