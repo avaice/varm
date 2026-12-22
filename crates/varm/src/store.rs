@@ -1,5 +1,6 @@
 // 面の絵のページ置き場。見えたページを、作れる分だけ作っていく
-use crate::scene::{Face, Scene};
+use crate::dome::{Dome, SIDE, tall};
+use crate::scene::Scene;
 use crate::simd::Cpu;
 use crate::surface::{DENSITY, LEVELS, Level, Mark, PAGE, Painter, Place};
 use crate::work::Workers;
@@ -36,9 +37,10 @@ pub(crate) struct Sheet {
 }
 
 impl Sheet {
-    fn new(index: usize, face: &Face, pages: &mut Vec<Page>) -> Sheet {
+    // width と height は、面の大きさ（m）
+    fn new(index: usize, (width, height): (f32, f32), pages: &mut Vec<Page>) -> Sheet {
         let size = |length: f32| ((length * DENSITY * (1 << SUB) as f32) as i32 - 1).max(0);
-        let size = (size(face.width), size(face.height));
+        let size = (size(width), size(height));
         let levels = core::array::from_fn(|level| {
             let first = pages.len() as u32;
             let count = |size: i32| (size >> level >> SUB) as usize + 1; // 画素の数
@@ -56,8 +58,9 @@ impl Sheet {
 }
 
 pub(crate) struct Store {
-    pub sheets: Vec<Sheet>, // 面の順
-    pages: Vec<Page>,       // 面の順
+    pub sheets: Vec<Sheet>, // 面の順。空の絵があれば、その後に dome::FACES の順
+    pub faces: usize,       // 空の絵を除いた、面の数
+    pages: Vec<Page>,       // sheets の順
     marks: Vec<(usize, Mark)>, // 弾痕と、付いている面の番号
     painter: Painter,
     frame: u32,
@@ -70,18 +73,39 @@ pub(crate) struct Store {
 impl Store {
     pub fn new(scene: &Scene, limit: usize, cpu: Cpu) -> Store {
         let mut pages = Vec::new();
-        let sheets = scene.faces.iter().enumerate().map(|(i, face)| Sheet::new(i, face, &mut pages)).collect();
+        let faces = scene.faces.len();
+        let mut sheets: Vec<Sheet> = scene.faces.iter().enumerate().map(|(i, face)| Sheet::new(i, (face.width, face.height), &mut pages)).collect();
+        let dome = Dome::open(&scene.dome, LEVELS);
+        if dome.is_some() {
+            sheets.extend((0..5).map(|side| Sheet::new(faces + side, (SIDE as f32 / DENSITY, tall(side) as f32 / DENSITY), &mut pages)));
+        }
         pages.shrink_to_fit(); // 伸ばした余りを返す
         let wanted = (0..WANTED).map(|_| AtomicU32::new(0)).collect();
-        let mut store = Store { sheets, pages, marks: Vec::new(), painter: Painter::new(scene), frame: 1, wanted, count: AtomicUsize::new(0), memory: 0, limit };
+        let mut store = Store { sheets, faces, pages, marks: Vec::new(), painter: Painter::new(scene), frame: 1, wanted, count: AtomicUsize::new(0), memory: 0, limit };
         for i in 0..store.pages.len() {
             let page = &store.pages[i];
-            if page.level as usize >= KEPT {
-                let image = store.painter.page(scene, &scene.faces[page.face as usize], page.place(), cpu);
-                store.put(i, image.pixels);
+            match (page.face as usize).checked_sub(faces).zip(dome.as_ref()) {
+                // 空は、どこを向いても見えるので、最初に全部作って手放さない
+                Some((side, dome)) => {
+                    let Place { level, column, row, width, height } = page.place();
+                    let at = |i: usize, start: usize| (start * PAGE + i) as i32 - 1;
+                    let pixels: Vec<u32> = (0..(width + 2) * (height + 2)).map(|i| dome.texel(side, level, at(i % (width + 2), column), at(i / (width + 2), row))).collect();
+                    store.limit += pixels.capacity() * 4;
+                    store.put(i, pixels);
+                }
+                None if page.level as usize >= KEPT => {
+                    let image = store.painter.page(scene, &scene.faces[page.face as usize], page.place(), cpu);
+                    store.put(i, image.pixels);
+                }
+                None => {}
             }
         }
         store
+    }
+
+    // 空の絵があるか
+    pub fn dome(&self) -> bool {
+        self.sheets.len() > self.faces
     }
 
     // 新しい絵を描き始める
@@ -169,7 +193,7 @@ impl Store {
     fn drop_old(&mut self) {
         let age = |page: &Page| self.frame.wrapping_sub(page.used.load(Relaxed));
         let mut old: Vec<(u32, usize)> = self.pages.iter().enumerate()
-            .filter(|(_, page)| !page.pixels.is_empty() && (page.level as usize) < KEPT && age(page) > 0)
+            .filter(|(_, page)| !page.pixels.is_empty() && (page.level as usize) < KEPT && (page.face as usize) < self.faces && age(page) > 0)
             .map(|(i, page)| (age(page), i)).collect();
         old.sort_unstable();
         while self.memory > self.limit / 8 * 7 {

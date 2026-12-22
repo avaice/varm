@@ -53,7 +53,7 @@ impl Level {
             sun: v3(0.0, 1.0, 0.0),
             sunlight: Vec3::default(),
             sky,
-            cloud: 0.45,
+            cloud: 0.36,
             attack: Vec::new(),
             defend: Vec::new(),
             sites: Vec::new(),

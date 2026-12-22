@@ -1,5 +1,6 @@
 // マップを描く。行ごとに「どの面が見えるか」の区間（sight）を求めてから塗るので、隠れる画素は塗らない
 use crate::lanes::{Aligned, Job, Lanes};
+use crate::dome;
 use crate::light::pack;
 use crate::math::{Camera, Vec3, small};
 use crate::figure::Batch;
@@ -245,17 +246,31 @@ impl Paint<'_> {
         let Paint { sight, store, scene, camera, top, stride, pixels, .. } = self;
         let (pitch, width, height) = (sight.pitch(), sight.width as f32, sight.height as f32);
         let mut brush = Brush::<L, SMOOTH>::new(store);
+        let domes = store.dome().then(|| domes(camera, pitch, width, height));
         for (i, y) in (top..sight.height.min(top + BAND)).enumerate() {
             let (above, below) = pixels.split_at_mut(i * stride);
             let line = &mut below[..sight.width];
             let row = &sight.rows[y][..];
+            let mut cuts = None; // この行での、空の絵の面の区切り
             for (from, to, face) in stretches(row) {
-                if face == SKY as usize {
+                if face == SKY as usize && domes.is_none() {
                     let across = camera.up * ((height * 0.5 - y as f32) * pitch) + camera.forward;
                     background(line, from, to, scene, |x| camera.right * ((x as f32 - width * 0.5) * pitch) + across);
                     continue;
                 }
-                unsafe { brush.texture(&sight.setups[face], face, line, y, from, to) };
+                let mut at = from;
+                while at < to {
+                    let (setup, face, end) = match &domes {
+                        Some(domes) if face == SKY as usize => {
+                            let cuts = cuts.get_or_insert_with(|| sides(camera, pitch, width, height, y));
+                            let (end, side) = cuts.iter().find(|(end, _)| *end > at).copied().unwrap_or((to, 0));
+                            (&domes[side], store.faces + side, end.min(to))
+                        }
+                        _ => (&sight.setups[face], face, to),
+                    };
+                    unsafe { brush.texture(setup, face, line, y, at, end) };
+                    at = end;
+                }
             }
             // 縦に近いふちは、左か右の画素と混ぜる
             for span in &row[1..row.len() - 1] {
@@ -504,7 +519,41 @@ fn slot(spot: u32, face: usize) -> usize {
     (spot ^ spot >> 11 ^ spot >> 28 ^ face as u32 * 37) as usize % LEAVES
 }
 
-// 何もない所は空。ray は、行の中の x から向きを求める
+// 空の絵の面を、目のまわりの、一辺 2m の立方体の面とみなした値
+fn domes(camera: &Camera, pitch: f32, width: f32, height: f32) -> [Setup; 5] {
+    const HALF: f32 = dome::SIDE as f32 / DENSITY / 2.0; // 絵の幅の半分（面の絵の上の m）
+    dome::FACES.map(|[out, right, down]| {
+        let along = |axis: Vec3| {
+            let (x, y) = (axis.dot(camera.right) * pitch, -axis.dot(camera.up) * pitch);
+            Linear { x, y, at: axis.dot(camera.forward) - (x * width + y * height) * 0.5 }
+        };
+        Setup { w: along(out), s: along((out + right) * HALF), t: along((out + down) * HALF) }
+    })
+}
+
+// 行 y を左から見て、空の絵の面が変わる所。(右端, 面の番号) の並び
+fn sides(camera: &Camera, pitch: f32, width: f32, height: f32, y: usize) -> [(usize, usize); 7] {
+    let step = camera.right * pitch;
+    let start = camera.forward + camera.up * ((height * 0.5 - y as f32 - 0.5) * pitch) - step * (width * 0.5 - 0.5);
+    // 面が変わるのは、向きの成分のうちの 2 つが、同じ大きさになる所
+    let mut ends = [width as usize; 7];
+    let gap = |v: Vec3| [v.x - v.z, v.x + v.z, v.y - v.x, v.y + v.x, v.y - v.z, v.y + v.z];
+    for (end, (at, by)) in ends.iter_mut().zip(gap(start).into_iter().zip(gap(step))) {
+        let x = -at / by;
+        if x > 0.0 && x < width {
+            *end = (x as usize + 1).min(width as usize);
+        }
+    }
+    ends.sort_unstable();
+    let mut from = 0;
+    ends.map(|end| {
+        let middle = start + step * ((from + end) as f32 * 0.5 - 0.5);
+        from = end;
+        (end, dome::place(middle).0)
+    })
+}
+
+// 何もない所は空。空の絵がないマップでは、滑らかな色だけを塗る。ray は、行の中の x から向きを求める
 fn background(line: &mut [u32], from: usize, to: usize, scene: &Scene, ray: impl Fn(usize) -> Vec3) {
     let mut x = from;
     while x < to {

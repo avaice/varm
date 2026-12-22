@@ -377,7 +377,7 @@ mod tests {
     fn walk(solids: &str) -> Vec3 {
         let floor = r#"{"type": "box", "material": "wall", "min": [0, -1, 0], "max": [9, 0, 9]}"#;
         let level = level(&format!("{floor}, {solids}")).unwrap();
-        let scene = Scene { sun: level.sun, sky: level.sky, attack: level.attack, defend: vec![], sites: vec![], links: vec![], textures: vec![], faces: vec![], solids: level.solids, blocks: vec![], points: vec![], vis: Default::default(), index: Default::default(), minimap: None };
+        let scene = Scene { sun: level.sun, sky: level.sky, attack: level.attack, defend: vec![], sites: vec![], links: vec![], textures: vec![], faces: vec![], solids: level.solids, blocks: vec![], points: vec![], vis: Default::default(), index: Default::default(), minimap: None, dome: vec![] };
         let mut player = Player::new(scene.attack[0].at, scene.attack[0].yaw);
         for _ in 0..90 {
             player.step(&scene, Input { forward: 1.0, ..Input::default() }, 1.0, 1.0 / 60.0);
@@ -400,7 +400,7 @@ mod tests {
     #[test]
     fn shots_hit_the_part_they_point_at() {
         let level = level(r#"{"type": "box", "material": "wall", "min": [0, -1, 0], "max": [9, 0, 9]}"#).unwrap();
-        let scene = Scene { sun: level.sun, sky: level.sky, attack: level.attack, defend: vec![], sites: vec![], links: vec![], textures: vec![], faces: vec![], solids: level.solids, blocks: vec![], points: vec![], vis: Default::default(), index: Default::default(), minimap: None };
+        let scene = Scene { sun: level.sun, sky: level.sky, attack: level.attack, defend: vec![], sites: vec![], links: vec![], textures: vec![], faces: vec![], solids: level.solids, blocks: vec![], points: vec![], vis: Default::default(), index: Default::default(), minimap: None, dome: vec![] };
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../build/fps/models.bin");
         let models = Models::read(&std::fs::read(path).expect("./dev.sh で build/fps/models.bin を作る")).unwrap();
         let mut body = Body::new(&scene, &Player::new(v3(4.0, 0.0, 6.0), std::f32::consts::PI));
@@ -430,7 +430,7 @@ mod tests {
             pack(grid, &mut blocks, &mut points);
         }
         let texture = || Texture::new(4, 1.0, Skin::default(), (0..16u8).map(|i| [i * 15, i * 9, i * 3]));
-        let scene = Scene { sun: level.sun, sky: level.sky, attack: level.attack, defend: vec![], sites: vec![], links: vec![], textures: vec![texture(), texture()], faces, solids: level.solids, blocks, points, vis: Default::default(), index: Default::default(), minimap: None };
+        let scene = Scene { sun: level.sun, sky: level.sky, attack: level.attack, defend: vec![], sites: vec![], links: vec![], textures: vec![texture(), texture()], faces, solids: level.solids, blocks, points, vis: Default::default(), index: Default::default(), minimap: None, dome: vec![] };
         let scene = Scene::read(&scene.write(crate::texture::pack)).unwrap();
         let mut renderers = [0, 64 << 20].map(|limit| Renderer::new(&scene, 160, 120, limit));
         for i in 0..24 {

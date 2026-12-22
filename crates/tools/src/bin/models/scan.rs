@@ -16,8 +16,8 @@ pub struct Scan {
 
 // 色の絵。<名前> に画素を RGB で、<名前>.size に幅と高さを書いておく
 pub struct Paint {
-    width: usize,
-    height: usize,
+    pub width: usize,
+    pub height: usize,
     bytes: Vec<u8>,
 }
 

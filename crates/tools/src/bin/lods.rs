@@ -22,7 +22,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use tree::{Tree, blend};
-use unwrap::{Layout, unwrap};
+use unwrap::{Layout, Spots, unwrap};
 use varm::body::{ANKLE, HIP, KNEE, NECK, WAIST};
 use varm::cast::{FACE, FACES, HAIR, HEAD, KNOT, LIGHT_HAIR, LOCKS, PARTS, SHIN, SKIN};
 use varm::math::{Vec3, v3};
@@ -242,23 +242,27 @@ impl Person {
     }
 
     // 部位の形の上の点に、色を写す。facing は面の向き、smooth は描くときの法線、roots は元の形の対応する面
-    fn dab(&self, part: usize, points: impl Iterator<Item = Vec3>, middle: Vec3, facing: Vec3, smooth: Vec3, roots: &[u32]) -> Dab {
+    fn dab(&self, part: usize, points: &[Vec3], middle: Vec3, facing: Vec3, smooth: Vec3, roots: &[u32]) -> Dab {
         let (warp, mesh) = (&self.warps[part], &self.parts[part]);
-        let hit = self.trees[part].nearest_of(roots, middle, facing).expect("元の面がありません");
-        let corners = mesh.faces[hit.face].map(|c| &mesh.corners[c as usize]);
-        // 模様が押し縮められた所は、細かくした模様だと、画素の間に作られた線が大きく引き伸ばされる
-        let uv = [0, 1].map(|k| (0..3).map(|i| corners[i].uv[k] as f32 / 65535.0 * hit.part[i]).sum());
-        let (fine, rough, crisp) = (self.fine.sample(uv), self.rough.sample(uv), self.crisp[part][hit.face]);
-        let base = [0, 1, 2].map(|k| rough[k] + (fine[k] - rough[k]) * crisp);
+        let hit = |p: Vec3| {
+            let hit = self.trees[part].nearest_of(roots, p, facing).expect("元の面がありません");
+            (mesh.faces[hit.face].map(|c| &mesh.corners[c as usize]), self.crisp[part][hit.face], hit)
+        };
+        let base = points.iter().map(|p| {
+            let (corners, crisp, hit) = hit(*p);
+            let uv = [0, 1].map(|k| (0..3).map(|i| corners[i].uv[k] as f32 / 65535.0 * hit.part[i]).sum());
+            // 模様が押し縮められた所は、細かくした模様だと、画素の間に作られた線が大きく引き伸ばされる
+            let (fine, rough) = (self.fine.sample(uv), self.rough.sample(uv));
+            [0, 1, 2].map(|k| rough[k] + (fine[k] - rough[k]) * crisp)
+        }).fold([0.0; 3], |sum, color| [0, 1, 2].map(|k| sum[k] + color[k] / points.len() as f32));
+        let (corners, crisp, hit) = hit(middle);
         let skin = (0..3).filter(|i| corners[*i].stuff == SKIN).map(|i| hit.part[i]).sum::<f32>() > 0.5;
         // 顔と髪の色は、いつも今の形の模様から取る
         let face = part == HEAD || part == LOCKS;
         let mut out = Dab { part, at: middle, base, crisp: if face { 1.0 } else { crisp }, skin: part == HEAD && skin, hair: face && !skin, ..Dab::default() };
         let (facing_whole, smooth) = (warp.turn(facing), warp.turn(smooth));
-        let mut count = 0.0;
         for p in points {
-            count += 1.0;
-            let Some(spot) = self.scan.spot(warp.place(p), facing_whole).filter(|spot| spot.far < 0.004) else { continue };
+            let Some(spot) = self.scan.spot(warp.place(*p), facing_whole).filter(|spot| spot.far < 0.004) else { continue };
             out.sure += 1.0;
             out.fit += (1.5 - spot.far * 1000.0).clamp(0.0, 1.0);
             let bump = (sky(spot.normal) / sky(smooth).max(0.2)).clamp(0.70, 1.25);
@@ -271,8 +275,32 @@ impl Person {
         out.detail = out.detail.map(|v| v / f32::max(out.sure, 1.0));
         out.shade = if out.sure > 0.0 { out.shade.map(|v| v / out.sure) } else { [1.0; 3] };
         out.fit /= f32::max(out.sure, 1.0);
-        out.sure /= f32::max(count, 1.0);
+        out.sure /= points.len() as f32;
         out
+    }
+
+    // 元の形のままの頭と髪で、今の形の模様をそのまま写す面の、模様の上の位置（画素）。
+    // 押し縮められた模様は、伸ばすと細い筋になって見える。割り付け直すと画素が足りずに消えるので、元データの筋で補えない所は、そのまま使う
+    fn copies(&self, part: usize, net: &Net) -> Vec<Option<Spots>> {
+        const SAME: f32 = 1e-6;
+        let (mesh, warp) = (&self.parts[part], &self.warps[part]);
+        parallel(net.faces.len(), |i| {
+            let (places, facing) = (net.corners(i), net.facing(i).0);
+            if net.marks[i] {
+                return None;
+            }
+            let (face, spots) = net.roots[i].iter().find_map(|face| {
+                let corners = mesh.faces[*face as usize].map(|c| &mesh.corners[c as usize]);
+                let same = |p: Vec3| corners.iter().find(|c| (c.at - p).length() < SAME).map(|c| [c.uv[0] as f32 / 65536.0 * self.rough.width as f32, c.uv[1] as f32 / 65536.0 * self.rough.height as f32]);
+                let [Some(a), Some(b), Some(c)] = places.map(same) else { return None };
+                Some((*face as usize, [a, b, c]))
+            })?;
+            let fit = [[0.34, 0.33, 0.33], [0.8, 0.1, 0.1], [0.1, 0.8, 0.1], [0.1, 0.1, 0.8]].iter().filter_map(|part| {
+                let spot = self.scan.spot(warp.place(blend(*part, places)), warp.turn(facing))?;
+                Some((1.5 - spot.far * 1000.0).clamp(0.0, 1.0) / 4.0)
+            }).sum::<f32>();
+            (self.crisp[part][face] < 0.5 && fit < 0.5).then_some(spots)
+        })
     }
 
     // ずれが limit くらいの形を作る。返すのは、部位ごとの形と、表情ごとの顔
@@ -288,17 +316,17 @@ impl Person {
         });
         let reach = limit * 4.5;
         let (normals, stuffs): (Vec<Vec<[Vec3; 3]>>, Vec<Vec<[u8; 3]>>) = parallel(nets.len(), |part| self.dress(part, &nets[part], reach, 0)).into_iter().unzip();
-        let layout = unwrap(&nets, size);
+        let copies: Vec<Vec<Option<Spots>>> = nets.iter().enumerate().map(|(part, net)| if limit == 0.0 && [HEAD, LOCKS].contains(&part) { self.copies(part, net) } else { Vec::new() }).collect();
+        let layout = unwrap(&nets, &copies, size);
         let atlas = Arc::new(self.bake(&nets, &normals, &layout, size));
         let mut made: Vec<Builder> = nets.iter().map(|_| Builder::default()).collect();
         for chart in &layout.charts {
             let net = &nets[chart.part];
-            for face in &chart.faces {
-                let face = *face as usize;
+            for (index, face) in chart.faces.iter().enumerate() {
+                let (face, spots) = (*face as usize, chart.corners(net, index, layout.density));
                 made[chart.part].add(net.faces[face], |k| {
                     let at = net.places[net.faces[face][k] as usize];
-                    let uv = chart.place(at, layout.density).map(|v| v / size as f32);
-                    Corner { at, normal: normals[chart.part][face][k], stuff: stuffs[chart.part][face][k], shade: 1.0, uv: uv.map(short) }
+                    Corner { at, normal: normals[chart.part][face][k], stuff: stuffs[chart.part][face][k], shade: 1.0, uv: spots[k].map(|v| short(v / size as f32)) }
                 });
             }
         }
@@ -314,7 +342,8 @@ impl Person {
             made.finish(picture)
         }).collect();
         let count = nets.iter().map(|net| net.faces.len()).sum::<usize>();
-        eprintln!("ずれ {:.1} mm: 三角形 {count}、切れ端 {}、1m あたり {:.0} 画素", limit * 1000.0, layout.charts.len(), layout.density);
+        let kept: Vec<usize> = layout.charts.iter().filter(|chart| !chart.own.is_empty()).map(|chart| chart.own.len()).collect();
+        eprintln!("ずれ {:.1} mm: 三角形 {count}、切れ端 {}（そのまま写す物 {}、{} 面）、1m あたり {:.0} 画素", limit * 1000.0, layout.charts.len(), kept.len(), kept.iter().sum::<usize>(), layout.density);
         (made.into_iter().map(|b| b.finish(&atlas)).collect(), faces)
     }
 
@@ -376,14 +405,13 @@ impl Person {
 
     // 新しい割り付けの画素ごとに、元データの一番近い所の色を写す
     fn bake(&self, nets: &[Net], normals: &[Vec<[Vec3; 3]>], layout: &Layout, size: usize) -> Atlas {
-        // 画素ごとの、三角形の番号と、そこからのはみ出し
+        // 画素ごとの、切れ端の番号と、その中の面の順番と、そこからのはみ出し
         let mut spots = vec![(0u32, 0u32, f32::MAX); size * size];
         for (index, chart) in layout.charts.iter().enumerate() {
-            for face in &chart.faces {
-                let p = nets[chart.part].corners(*face as usize).map(|p| chart.place(p, layout.density));
-                each_near(p, 2.0, size, |i, far| {
+            for face in 0..chart.faces.len() {
+                each_near(chart.corners(&nets[chart.part], face, layout.density), 2.0, size, |i, far| {
                     if far < spots[i].2 {
-                        spots[i] = (index as u32, *face, far);
+                        spots[i] = (index as u32, face as u32, far);
                     }
                 });
             }
@@ -391,23 +419,29 @@ impl Person {
         let steps = (1400.0 / layout.density).round().clamp(2.0, 5.0) as usize; // 元データの細かさに合わせて、1 画素を何点かに分けて写す
         let dabs: Vec<Option<Dab>> = parallel(size, |y| {
             (0..size).map(|x| {
-                let (chart, face, far) = spots[y * size + x];
+                let (chart, index, far) = spots[y * size + x];
                 if far == f32::MAX {
                     return None;
                 }
                 let chart = &layout.charts[chart as usize];
-                let net = &nets[chart.part];
+                let (net, face) = (&nets[chart.part], chart.faces[index as usize]);
                 let corners = net.corners(face as usize);
-                let p = corners.map(|p| chart.place(p, layout.density));
+                if !chart.own.is_empty() {
+                    let spot = [(x as f32 + 0.5 - chart.at[0] + chart.low[0]) / self.rough.width as f32, (y as f32 + 0.5 - chart.at[1] + chart.low[1]) / self.rough.height as f32];
+                    return Some(Dab { part: chart.part, at: corners[0], base: self.rough.sample(spot), shade: [1.0; 3], crisp: 1.0, hair: true, ..Dab::default() });
+                }
+                let p = chart.corners(net, index as usize, layout.density);
                 let at = |s: f32, t: f32| weights([x as f32 + s, y as f32 + t], p);
-                let points = (0..steps * steps).map(|k| blend(at(((k % steps) as f32 + 0.5) / steps as f32, ((k / steps) as f32 + 0.5) / steps as f32), corners));
+                let points: Vec<Vec3> = (0..steps * steps).map(|k| blend(at(((k % steps) as f32 + 0.5) / steps as f32, ((k / steps) as f32 + 0.5) / steps as f32), corners)).collect();
                 let middle = at(0.5, 0.5);
                 let smooth = blend(middle, normals[chart.part][face as usize]).unit();
-                Some(self.dab(chart.part, points, blend(middle, corners), net.facing(face as usize).0, smooth, &net.roots[face as usize]))
+                Some(self.dab(chart.part, &points, blend(middle, corners), net.facing(face as usize).0, smooth, &net.roots[face as usize]))
             }).collect::<Vec<_>>()
         }).concat();
         let charts: Vec<u32> = spots.iter().map(|spot| if spot.2 == f32::MAX { u32::MAX } else { spot.0 }).collect();
-        picture(&finish(&dabs, &charts, size, (layout.density * 0.004).ceil() as usize), size, size)
+        // 押し縮められた模様は、JPEG のむらも引き伸ばして見せるので、きれいに残す
+        let quality = if layout.charts.iter().any(|chart| !chart.own.is_empty()) { 97 } else { 92 };
+        picture(&finish(&dabs, &charts, size, (layout.density * 0.004).ceil() as usize), size, size, quality)
     }
 }
 
@@ -491,10 +525,10 @@ fn finish(dabs: &[Option<Dab>], charts: &[u32], size: usize, reach: usize) -> Ve
     colors
 }
 
-fn picture(colors: &[[f32; 3]], width: usize, height: usize) -> Atlas {
+fn picture(colors: &[[f32; 3]], width: usize, height: usize, quality: u8) -> Atlas {
     let bytes: Vec<u8> = colors.iter().flat_map(|c| c.map(|v| v.round().clamp(0.0, 255.0) as u8)).collect();
     let mut encoded = Vec::new();
-    jpeg_encoder::Encoder::new(&mut encoded, 92).encode(&bytes, width as u16, height as u16, jpeg_encoder::ColorType::Rgb).expect("JPEG にできません");
+    jpeg_encoder::Encoder::new(&mut encoded, quality).encode(&bytes, width as u16, height as u16, jpeg_encoder::ColorType::Rgb).expect("JPEG にできません");
     Atlas::read(encoded).expect("書いた模様を読めません")
 }
 

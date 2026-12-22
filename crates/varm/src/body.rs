@@ -19,7 +19,7 @@ const SHIN: f32 = KNEE.y - ANKLE.y;
 const MUZZLE: Vec3 = v3(0.10, 1.49, 0.82);
 const SNIPER_MUZZLE: Vec3 = v3(0.10, 1.49, 1.156);
 
-pub const ERRORS: [f32; LEVELS] = [0.0011, 0.0026, 0.0070, 0.0220]; // 形ごとの、元の形とのずれ（m）
+pub const ERRORS: [f32; LEVELS] = [0.0, 0.0018, 0.0050, 0.0125]; // 形ごとの、元の形とのずれ（m）。tools の lods.rs の STEPS に、丸めの分を少し足したもの
 const NEAR: f32 = 1.0; // 画面でのずれがこの画素数より小さければ、粗い形を使う
 const DUCK: f32 = 0.55; // 解除でしゃがむと、目の下がる高さ
 

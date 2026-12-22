@@ -1,10 +1,11 @@
 // マップの光を焼いて、ゲームが読むファイルにする
 //   bake <マップ.json> <出力.bin> [--samples 数]
+use varm::dome;
 use varm::scene::{Face, MAX_FACES, Scene, Vis};
-use varm_tools::{map, pack::pack, texture, trace::{Tracer, stage}, vis};
+use varm_tools::{clouds, map, pack::pack, texture, trace::{Tracer, stage}, vis};
 use std::path::Path;
 
-const LIGHT_PART: f32 = 0.55; // 焼く時間のうち、光の分。残りは見える面
+const LIGHT_PART: f32 = 0.55; // 焼く時間のうち、光の分。残りは見える面。空の絵は、その前に作る
 
 fn main() {
     if let Err(error) = bake() {
@@ -26,6 +27,7 @@ fn bake() -> Result<(), String> {
         Some(material) => texture::load(&folder.join(format!("{}.png", level.used[i])), material),
         None => Ok(texture::white()),
     }).collect::<Result<Vec<_>, _>>()?.into_iter().unzip();
+    let sky = clouds::picture(&clouds::weather(&level, Path::new(input)), samples < 24);
     let tracer = Tracer::new(&level, albedo);
 
     stage(0.0, LIGHT_PART);
@@ -42,11 +44,11 @@ fn bake() -> Result<(), String> {
     if faces.len() > MAX_FACES {
         return Err(format!("面が多すぎます（{}。{MAX_FACES} まで）", faces.len()));
     }
-    let mut scene = Scene { sun: level.sun, sky: level.sky, attack: level.attack, defend: level.defend, sites: level.sites, links: level.links, textures, faces, solids: level.solids, blocks, points, vis: Vis::default(), index: Default::default(), minimap: None };
+    let mut scene = Scene { sun: level.sun, sky: level.sky, attack: level.attack, defend: level.defend, sites: level.sites, links: level.links, textures, faces, solids: level.solids, blocks, points, vis: Vis::default(), index: Default::default(), minimap: None, dome: vec![] };
     stage(LIGHT_PART, 1.0);
     scene.vis = vis::bake(&scene, &solids);
     eprintln!();
-    let data = scene.write(texture::pack);
+    let data = [scene.write(texture::pack), dome::tail(&sky)].concat();
     if let Some(folder) = Path::new(out).parent() {
         std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
     }

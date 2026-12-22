@@ -342,6 +342,7 @@ pub struct Scene {
     pub vis: Vis,
     pub index: Index,
     pub minimap: Option<Minimap>, // 手書きのミニマップ。なければ None
+    pub dome: Vec<u8>, // 空の絵の JPEG（dome）。なければ空
 }
 
 struct Reader<'a> {
@@ -402,6 +403,7 @@ fn unpack(data: &[u8], size: usize) -> Option<Vec<u8>> {
 impl Scene {
     pub fn read(data: &[u8]) -> Option<Scene> {
         let (data, minimap) = Minimap::split(data);
+        let (data, dome) = crate::dome::split(data);
         let mut r = Reader { data };
         if r.u32()? != MAGIC {
             return None;
@@ -460,6 +462,7 @@ impl Scene {
             },
             index: Index::default(),
             minimap,
+            dome: dome.to_vec(),
         };
         let shifts = r.u32()? as usize;
         let shifts = r.bytes(shifts)?.to_vec();

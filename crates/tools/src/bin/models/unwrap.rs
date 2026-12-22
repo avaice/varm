@@ -9,12 +9,15 @@ const CELL: usize = 4;   // 並べるときの升（画素）。縮めた模様�
 const MARGIN: f32 = 1.0; // 切れ端のまわりに空ける幅（画素）
 const NONE: u32 = u32::MAX;
 
+pub type Spots = [[f32; 2]; 3]; // 三角形の角の、模様の上の位置（画素）
+
 pub struct Chart {
     pub part: usize,
     pub faces: Vec<u32>,
+    pub own: Vec<Spots>, // faces ごとの、もとの模様での位置。空でなければ、もとの模様の画素をそのまま写す切れ端
     axes: [Vec3; 2], // 模様の横と縦の向き。1m が 1
     pub at: [f32; 2], // 並べた場所（画素）
-    low: [f32; 2],
+    pub low: [f32; 2],
     high: [f32; 2],
     need: f32, // 細かさの割合。めったに見えない所は、粗くする
 }
@@ -25,9 +28,25 @@ pub struct Layout {
 }
 
 impl Chart {
-    // 点の、模様の上での位置（画素）
-    pub fn place(&self, p: Vec3, density: f32) -> [f32; 2] {
-        [0, 1].map(|k| (self.axes[k].dot(p) - self.low[k]) * density * self.need + self.at[k])
+    // index 番目の面の角の、模様の上での位置（画素）
+    pub fn corners(&self, net: &Net, index: usize, density: f32) -> Spots {
+        self.local(net, index, density).map(|p| [p[0] + self.at[0], p[1] + self.at[1]])
+    }
+
+    // 切れ端の左上から見た位置
+    fn local(&self, net: &Net, index: usize, density: f32) -> Spots {
+        match self.own.get(index) {
+            Some(own) => own.map(|p| [0, 1].map(|k| p[k] - self.low[k])),
+            None => net.corners(self.faces[index] as usize).map(|p| [0, 1].map(|k| (self.axes[k].dot(p) - self.low[k]) * density * self.need)),
+        }
+    }
+
+    // もとの模様の画素を、向きも大きさも変えずに写す切れ端
+    fn copied(part: usize, faces: Vec<u32>, own: Vec<Spots>) -> Chart {
+        let points = || own.iter().flatten();
+        let low = [0, 1].map(|k| points().map(|p| p[k]).fold(f32::MAX, f32::min).floor());
+        let high = [0, 1].map(|k| points().map(|p| p[k]).fold(f32::MIN, f32::max).ceil());
+        Chart { part, faces, own, axes: [Vec3::default(); 2], at: [0.0; 2], low, high, need: 1.0 }
     }
 
     // 切れ端の向きを決め、囲む四角が一番小さくなるように回す
@@ -59,12 +78,12 @@ impl Chart {
 
     // 占める升
     fn cells(&self, net: &Net, density: f32) -> (usize, usize, Vec<u64>) {
-        let density = density * self.need;
-        let size = [0, 1].map(|k| (((self.high[k] - self.low[k]) * density + MARGIN * 2.0) / CELL as f32).ceil().max(1.0) as usize);
+        let scale = if self.own.is_empty() { density * self.need } else { 1.0 };
+        let size = [0, 1].map(|k| (((self.high[k] - self.low[k]) * scale + MARGIN * 2.0) / CELL as f32).ceil().max(1.0) as usize);
         let words = size[0].div_ceil(64);
         let mut cells = vec![0u64; words * size[1]];
-        for face in &self.faces {
-            let corners = net.corners(*face as usize).map(|p| [0, 1].map(|k| (self.axes[k].dot(p) - self.low[k]) * density + MARGIN));
+        for index in 0..self.faces.len() {
+            let corners = self.local(net, index, density).map(|p| p.map(|v| v + MARGIN));
             let span = |k: usize| {
                 let (low, high) = corners.iter().fold((f32::MAX, f32::MIN), |(l, h), p| (l.min(p[k]), h.max(p[k])));
                 ((low - MARGIN).max(0.0) as usize / CELL, ((high + MARGIN) as usize / CELL).min(size[k] - 1))
@@ -90,8 +109,9 @@ impl Chart {
     }
 }
 
-// つながった面を、向きの近い順に足していく
-fn charts(part: usize, net: &Net) -> Vec<Chart> {
+// つながった面を、向きの近い順に足していく。own は面ごとの、もとの模様をそのまま写すときの位置
+fn charts(part: usize, net: &Net, own: &[Option<Spots>]) -> Vec<Chart> {
+    let own = |face: u32| own.get(face as usize).copied().flatten();
     let facing: Vec<(Vec3, f32)> = (0..net.faces.len()).map(|i| net.facing(i)).collect();
     let mut edges: HashMap<(u32, u32), Vec<u32>> = HashMap::new();
     for (i, face) in net.faces.iter().enumerate().filter(|(i, _)| !net.marks[*i]) {
@@ -110,8 +130,30 @@ fn charts(part: usize, net: &Net) -> Vec<Chart> {
         }
     }
     let mut owner = vec![NONE; net.faces.len()];
+    // もとの模様を写す面は、もとの模様の上でもつながっている物どうしでまとめる
+    let mut copied: Vec<Chart> = Vec::new();
+    for seed in (0..net.faces.len() as u32).filter(|i| own(*i).is_some()) {
+        let mut faces = Vec::new();
+        let mut left = vec![seed];
+        while let Some(face) = left.pop() {
+            if owner[face as usize] != NONE {
+                continue;
+            }
+            owner[face as usize] = 0;
+            faces.push(face);
+            let spots = |face: u32| net.faces[face as usize].into_iter().zip(own(face).unwrap());
+            left.extend(across[face as usize].into_iter().filter(|n| *n != NONE && owner[*n as usize] == NONE && own(*n).is_some()).filter(|next| {
+                spots(face).all(|(p, a)| spots(*next).filter(|(q, _)| *q == p).all(|(_, b)| (a[0] - b[0]).abs() + (a[1] - b[1]).abs() < 0.1))
+            }));
+        }
+        if !faces.is_empty() {
+            let own = faces.iter().filter_map(|f| own(*f)).collect();
+            copied.push(Chart::copied(part, faces, own));
+        }
+    }
+    owner.fill(NONE);
     let mut made: Vec<(Vec<u32>, Vec3)> = Vec::new();
-    let mut order: Vec<u32> = (0..net.faces.len() as u32).filter(|i| !net.marks[*i as usize]).collect();
+    let mut order: Vec<u32> = (0..net.faces.len() as u32).filter(|i| !net.marks[*i as usize] && own(*i).is_none()).collect();
     order.sort_by(|a, b| facing[*b as usize].1.total_cmp(&facing[*a as usize].1));
     let mut left = order;
     while !left.is_empty() {
@@ -130,7 +172,7 @@ fn charts(part: usize, net: &Net) -> Vec<Chart> {
                 owner[face as usize] = id;
                 faces.push(face);
                 sum = sum + normal * area.max(1e-9);
-                for next in across[face as usize].into_iter().filter(|n| *n != NONE && owner[*n as usize] == NONE) {
+                for next in across[face as usize].into_iter().filter(|n| *n != NONE && owner[*n as usize] == NONE && own(*n).is_none()) {
                     heap.push(((facing[next as usize].0.dot(sum.unit()) * 1000.0) as i32, next));
                 }
             }
@@ -160,7 +202,7 @@ fn charts(part: usize, net: &Net) -> Vec<Chart> {
             continue;
         }
         let mut votes: HashMap<u32, usize> = HashMap::new();
-        for next in faces.iter().flat_map(|f| across[*f as usize]).filter(|n| *n != NONE) {
+        for next in faces.iter().flat_map(|f| across[*f as usize]).filter(|n| *n != NONE && own(*n).is_none()) {
             *votes.entry(owner[next as usize]).or_default() += 1;
         }
         let fits = |id: &u32| *id != i as u32 && faces.iter().all(|f| facing[*f as usize].0.dot(made[*id as usize].1) >= KEEP);
@@ -175,7 +217,7 @@ fn charts(part: usize, net: &Net) -> Vec<Chart> {
         let mut out = Vec::new();
         let mut rest = faces;
         while !rest.is_empty() {
-            let mut chart = Chart { part, faces: Vec::new(), axes: [Vec3::default(); 2], at: [0.0; 2], low: [0.0; 2], high: [0.0; 2], need: 1.0 };
+            let mut chart = Chart { part, faces: Vec::new(), own: Vec::new(), axes: [Vec3::default(); 2], at: [0.0; 2], low: [0.0; 2], high: [0.0; 2], need: 1.0 };
             chart.faces = rest.clone();
             chart.fit(net, normal);
             let mut used: HashSet<(i32, i32)> = HashSet::new();
@@ -210,7 +252,7 @@ fn charts(part: usize, net: &Net) -> Vec<Chart> {
             out.push(chart);
         }
         out
-    }).collect()
+    }).chain(copied).collect()
 }
 
 // 全部の切れ端を、大きい順に、空いている一番上の左へ置く
@@ -253,10 +295,10 @@ fn pack(charts: &mut [Chart], nets: &[Net], density: f32, size: usize) -> bool {
     true
 }
 
-// 印のある面は、並べない
-pub fn unwrap(nets: &[Net], size: usize) -> Layout {
-    let mut charts: Vec<Chart> = nets.iter().enumerate().flat_map(|(part, net)| charts(part, net)).collect();
-    let area: f32 = charts.iter().map(|c| (c.high[0] - c.low[0]) * (c.high[1] - c.low[1]) * c.need * c.need).sum();
+// 印のある面は、並べない。own は、部位の面ごとの、もとの模様をそのまま写すときの位置
+pub fn unwrap(nets: &[Net], own: &[Vec<Option<Spots>>], size: usize) -> Layout {
+    let mut charts: Vec<Chart> = nets.iter().enumerate().flat_map(|(part, net)| charts(part, net, &own[part])).collect();
+    let area: f32 = charts.iter().filter(|c| c.own.is_empty()).map(|c| (c.high[0] - c.low[0]) * (c.high[1] - c.low[1]) * c.need * c.need).sum();
     let mut density = size as f32 / area.sqrt() * 1.25;
     while !pack(&mut charts, nets, density, size) {
         density *= 0.96;

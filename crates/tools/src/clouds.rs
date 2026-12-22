@@ -9,13 +9,17 @@ use varm::math::{Vec3, v3};
 use varm::work::Workers;
 
 const EARTH: f32 = 6.371e6; // 地球の半径（m）
-const LOW: f32 = 1300.0; // 雲の底と、一番上の高さ（m）
-const TOP: f32 = 3300.0;
+const LOW: f32 = 1200.0; // 雲の底と、一番上の高さ（m）
+const TOP: f32 = 3000.0;
 const THIN: f32 = 8500.0; // 薄い筋雲の高さ
-const DENSE: f32 = 0.030; // 一番濃い所で、1m 進むごとに散る光の割合
-const STEPS: usize = 110;
-const SHAPE: usize = 128; // 雲の形の模様の一辺
-const DETAIL: usize = 48; // ふちの細かい模様の一辺
+const DENSE: f32 = 0.045; // 一番濃い所で、1m 進むごとに散る光の割合
+const SHAPE: usize = 128; // 雲の形の模様の、一辺の点の数と、長さ（m）
+const SHAPE_WIDE: f32 = 4600.0;
+const DETAIL: usize = 64; // ふちの細かい模様の、一辺の点の数と、長さ（m）
+const DETAIL_WIDE: f32 = 620.0;
+const REGION: usize = 768; // 雲の多い所と少ない所の表の、一辺の点の数と、間隔（m）
+const REGION_STEP: f32 = 160.0;
+const SUNLIT: f32 = 0.19; // 日の当たる雲の明るさ
 const DARK: f32 = 0.3; // 地平線の色がこれより暗ければ、夜とみなす
 
 fn mix(a: f32, b: f32, t: f32) -> f32 {
@@ -117,6 +121,7 @@ pub struct Weather {
     seed: u32,
     shape: Volume,
     detail: Volume,
+    region: Vec<f32>, // 真上を中心とした表
 }
 
 impl Weather {
@@ -132,9 +137,15 @@ impl Weather {
             let lumps = sum(p, 5, seed + 10);
             ((wave * 0.62 + 0.5 - (lumps - 1.0)) / (2.0 - lumps)).clamp(0.0, 1.0)
         });
-        let detail = Volume::new(DETAIL, |p| sum(p, 3, seed + 20));
+        let detail = Volume::new(DETAIL, |p| sum(p, 4, seed + 20));
         let drift = v3(unit(hash(1, 0, 0, seed)), 0.0, unit(hash(2, 0, 0, seed))) * 60_000.0;
-        Weather { sky, sun, light, cover, drift, seed, shape, detail }
+        // 広い範囲で、雲の多い所と少ない所を作る
+        let region = (0..REGION * REGION).map(|i| {
+            let [x, z] = [i % REGION, i / REGION].map(|v| (v as f32 - REGION as f32 / 2.0) * REGION_STEP);
+            let (x, z) = (x + drift.x, z + drift.z);
+            waves(v3(x / 11_000.0, 7.3, z / 11_000.0), 64, seed + 30) * 0.36 + waves(v3(x / 4_100.0, 3.1, z / 4_100.0), 64, seed + 31) * 0.22
+        }).collect();
+        Weather { sky, sun, light, cover, drift, seed, shape, detail, region }
     }
 
     fn night(&self) -> bool {
@@ -146,22 +157,28 @@ impl Weather {
         if !(0.0..1.0).contains(&high) {
             return 0.0;
         }
-        let p = p + self.drift;
-        // 広い範囲で、雲の多い所と少ない所を作る
-        let region = waves(v3(p.x / 14_000.0, 7.3, p.z / 14_000.0), 64, self.seed + 30) * 0.5 + waves(v3(p.x / 5_200.0, 3.1, p.z / 5_200.0), 64, self.seed + 31) * 0.28;
-        let cover = (self.cover + region * 0.75).clamp(0.0, 1.0);
+        let [x, z] = [p.x, p.z].map(|v| (v / REGION_STEP + REGION as f32 / 2.0).clamp(0.0, REGION as f32 - 1.01));
+        let line = &self.region[z as usize * REGION + x as usize..];
+        let region = mix(mix(line[0], line[1], x.fract()), mix(line.get(REGION).copied().unwrap_or(line[0]), line.get(REGION + 1).copied().unwrap_or(line[1]), x.fract()), z.fract());
+        let cover = (self.cover + region).clamp(0.0, 1.0);
+        if cover <= 0.02 {
+            return 0.0;
+        }
         // 底は平らで、上へ行くほど細る。雲の多い所ほど高く育つ
-        let tall = mix(0.35, 1.0, smooth(0.15, 0.75, cover));
-        let body = smooth(0.0, 0.10, high) * (1.0 - smooth(tall * 0.45, tall, high));
-        let shape = self.shape.at(v3(p.x, p.y * 1.25, p.z) * (1.0 / 6400.0)) * body;
+        let tall = mix(0.30, 1.0, smooth(0.15, 0.85, cover));
+        let body = smooth(0.0, 0.07, high) * (1.0 - smooth(tall * 0.35, tall, high));
+        let p = p + self.drift;
+        let shape = self.shape.at(v3(p.x, p.y * 1.15, p.z) * (1.0 / SHAPE_WIDE)) * body;
         let dense = ((shape - (1.0 - cover)) / cover.max(0.05)).clamp(0.0, 1.0);
         if dense <= 0.0 || rough {
-            return dense;
+            return (dense * 4.0).min(1.0);
         }
         // ふちを細かく削る。底は糸のように、上は粒のように
-        let fine = self.detail.at(v3(p.x, p.y, p.z) * (1.0 / 760.0));
-        let fine = mix(1.0 - fine, fine, smooth(0.0, 0.35, high));
-        ((dense - (1.0 - fine) * 0.42 * (1.0 - dense)) / (1.0 - (1.0 - fine) * 0.42 * (1.0 - dense)).max(0.2)).clamp(0.0, 1.0)
+        let fine = self.detail.at(p * (1.0 / DETAIL_WIDE)) * 0.72 + self.detail.at(p * (3.7 / DETAIL_WIDE)) * 0.28;
+        let fine = mix(1.0 - fine, fine, smooth(0.02, 0.25, high));
+        let cut = (1.0 - fine) * 0.38;
+        // 雲の中は、ふちからすぐに濃くなる
+        ((dense - cut) / (1.0 - cut) * 7.0).clamp(0.0, 1.0)
     }
 
     // 地面から dir へ進んで、高さ high（m）に届くまでの距離
@@ -182,10 +199,12 @@ impl Weather {
             return (Vec3::default(), 1.0);
         }
         let (near, far) = (Weather::reach(dir, LOW), Weather::reach(dir, TOP).min(60_000.0));
-        let step = (far - near) / STEPS as f32;
-        if step <= 0.0 {
+        if far <= near {
             return (Vec3::default(), 1.0);
         }
+        // 雲のない所は大きく、雲の中は細かく進む。遠い雲ほど小さく見えるので、どちらも広げてよい
+        let wide = |at: f32| (at * 0.022).clamp(50.0, 500.0);
+        const FINE: f32 = 0.2;
         let lit = self.sun.length() > 0.0;
         let along = if lit { dir.dot(self.sun) } else { 0.0 };
         // 光は前へ強く散る（太陽の近くの雲のふちが輝く）
@@ -193,45 +212,58 @@ impl Weather {
         let (zenith, horizon) = (self.sky.zenith, self.sky.horizon);
         let (mut sum, mut clear) = (Vec3::default(), 1.0f32);
         let (mut depth, mut weight) = (0.0, 0.0);
-        for i in 0..STEPS {
-            let at = near + step * (i as f32 + jitter);
+        let mut at = near + wide(near) * jitter;
+        let mut inside = 0; // 細かく進む残りの回数
+        while at < far {
             let (p, high) = (dir * at, Weather::high(at, dir));
-            let dense = self.density(p, high, false);
-            if dense <= 0.002 {
+            if inside == 0 {
+                if self.density(p, high, true) <= 0.0 {
+                    at += wide(at);
+                    continue;
+                }
+                // 雲に入る手前まで戻って、細かく進む
+                at = (at - wide(at) * (1.0 - FINE * jitter)).max(near);
+                inside = 12;
                 continue;
             }
+            let step = wide(at) * FINE;
+            let dense = self.density(p, high, false);
+            at += step;
+            if dense <= 0.002 {
+                inside -= 1;
+                continue;
+            }
+            inside = 12;
             let thick = dense * DENSE;
             let mut light = Vec3::default();
             if lit {
                 // 光の来る方へ進んで、どれだけ雲を通ってきたか
-                let (mut shade, mut far, mut wide) = (0.0, 0.0, 45.0);
+                let (mut shade, mut far, mut wide) = (0.0, 0.0, 24.0);
                 for k in 0..6 {
                     let mid = far + wide * 0.5;
                     let q = p + self.sun * mid;
                     shade += self.density(q, high + self.sun.y * mid / (TOP - LOW), k > 2) * wide;
-                    (far, wide) = (far + wide, wide * 1.75);
+                    (far, wide) = (far + wide, wide * 1.9);
                 }
                 let shade = shade * DENSE;
                 // 何度も散った光ほど、奥まで届いて、向きがなくなる
                 let mut part = 0.0;
                 let (mut gain, mut soft) = (1.0, 1.0);
-                for _ in 0..4 {
-                    part += gain * (-shade * soft).exp() * (lobe(0.72 * soft) * 0.55 + lobe(-0.18 * soft) * 0.45);
-                    (gain, soft) = (gain * 0.52, soft * 0.42);
+                for _ in 0..5 {
+                    part += gain * (-shade * soft).exp() * (lobe(0.72 * soft) * 0.5 + lobe(-0.2 * soft) * 0.5);
+                    (gain, soft) = (gain * 0.60, soft * 0.36);
                 }
-                // 光の当たる側の薄い所は、まだ散り方が足りずに少し暗い
-                let powder = 1.0 - 0.55 * (-thick * 260.0).exp() * (1.0 - along.max(0.0));
-                light = self.light * (part * powder * 0.115);
+                light = self.light * (part * SUNLIT);
             }
             // 空からの光。上ほど強く、底は地面の照り返しで少し温かい
-            let around = blend(horizon * 0.42, zenith * 0.65 + horizon * 0.34, high.clamp(0.0, 1.0));
+            let around = blend(horizon * 0.30 + zenith * 0.12, zenith * 0.80 + horizon * 0.34, high.clamp(0.0, 1.0));
             light = light + around;
             let left = (-thick * step).exp();
             let gain = clear * (1.0 - left);
             sum = sum + light * gain;
             (depth, weight) = (depth + at * gain, weight + gain);
             clear *= left;
-            if clear < 0.004 {
+            if clear < 0.01 {
                 clear = 0.0;
                 break;
             }
@@ -269,6 +301,11 @@ impl Weather {
     fn air(&self, dir: Vec3) -> Vec3 {
         let up = v3(dir.x, dir.y.max(0.0), dir.z);
         let mut color = self.sky.color(up, self.sun);
+        if !self.night() {
+            // 雲が映えるように、青みを少し強める
+            let grey = color.x * 0.25 + color.y * 0.6 + color.z * 0.15;
+            color = blend(v3(grey, grey, grey), color, 1.28) * mix(0.90, 0.82, smooth(0.0, 0.6, up.unit().y));
+        }
         if self.sun.length() > 0.0 && !self.night() {
             // 太陽のすぐまわりの強い光と、地平線の近くの明るい帯
             let near = up.unit().dot(self.sun).max(0.0);
@@ -360,15 +397,19 @@ impl Weather {
         color * clear + cloud
     }
 
-    // 絵にする。色は light::encode した値
-    pub fn paint(&self) -> Vec<[u8; 3]> {
+    // 絵にする。色は light::encode した値。draft なら、縦横 4 点に 1 つだけを計算して伸ばす
+    pub fn paint(&self, draft: bool) -> Vec<[u8; 3]> {
         const FINE: usize = 2; // 1 点を、縦横この数に分けて平均する
+        const ROUGH: usize = 4;
         let mut pixels = vec![[0u8; 3]; SIDE * HIGH];
         Threads::new().each(pixels.chunks_mut(SIDE).enumerate().collect(), |(row, line)| {
             let face = (row / TALL).min(4);
             let y = row - face * TALL;
             debug_assert!(y < tall(face));
-            for (x, out) in line.iter_mut().enumerate() {
+            if draft && y % ROUGH != 0 {
+                return;
+            }
+            for (x, out) in line.iter_mut().enumerate().filter(|(x, _)| !draft || x % ROUGH == 0) {
                 let mut sum = Vec3::default();
                 for i in 0..FINE * FINE {
                     let part = |k: usize| (k as f32 + 0.5) / FINE as f32;
@@ -382,6 +423,14 @@ impl Weather {
                 *out = [color.x, color.y, color.z].map(encode);
             }
         });
+        if draft {
+            for row in 0..HIGH {
+                let y = row - (row / TALL).min(4) * TALL;
+                for x in 0..SIDE {
+                    pixels[row * SIDE + x] = pixels[(row - y % ROUGH) * SIDE + x / ROUGH * ROUGH];
+                }
+            }
+        }
         pixels
     }
 }
@@ -395,10 +444,10 @@ pub fn weather(level: &Level, path: &Path) -> Weather {
 }
 
 // マップの末尾に付ける JPEG
-pub fn picture(weather: &Weather) -> Vec<u8> {
+pub fn picture(weather: &Weather, draft: bool) -> Vec<u8> {
     let mut out = Vec::new();
     jpeg_encoder::Encoder::new(&mut out, 88)
-        .encode(weather.paint().as_flattened(), SIDE as u16, HIGH as u16, jpeg_encoder::ColorType::Rgb)
+        .encode(weather.paint(draft).as_flattened(), SIDE as u16, HIGH as u16, jpeg_encoder::ColorType::Rgb)
         .expect("JPEG を作れません");
     out
 }
