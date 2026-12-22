@@ -7,6 +7,7 @@ pub const OFF: u16 = u16::MAX; // ラベルでない画素
 
 // 絵の中で回るレコードのラベル。spots は left, top から width × height の範囲の画素ごとの、ラベルの上の位置。
 // 上の 8 ビットが角度（1 周 256、上から見て反時計回り）、下の 8 ビットが半径（縁で 255）
+#[derive(Clone)]
 pub struct Disc {
     pub left: usize,
     pub top: usize,

@@ -79,3 +79,9 @@ def knee_backing(p, n, uv, mat):
                 faces.append(tri if np.dot(cross,v.mean(0)-center)>0 else tri[::-1])
     index=np.asarray(faces,int).ravel()
     return verts[index],normals[index],np.tile(tex,(len(index),1)),np.full(len(index),5)
+
+# 目と口の絵（face.py）
+IRIS = [(.34, .16, .08), (.74, .42, .12), (1.0, .85, .45), (.22, .09, .05)]
+LASH = (.27, .13, .09)
+BROW = (.50, .31, .24)
+LIPS = 'smile'

@@ -1,8 +1,10 @@
 // 焼いたマップのデータ。bake が書き、ゲームが読む
 use crate::baked::{self, BLOCK, CELLS, SHIFTS, cells, points};
-use crate::light::Sky;
+use crate::lanes::{Job, Lanes};
+use crate::light::{Sky, cbrt};
 use crate::math::{Vec3, v3};
 use crate::minimap::Minimap;
+use crate::simd::Cpu;
 use crate::squash;
 use crate::surface::fineness;
 use alloc::string::String;
@@ -10,72 +12,100 @@ use alloc::vec::Vec;
 use compression::deflate::Deflate;
 use compression::inflate::{Format, Inflate};
 
-const MAGIC: u32 = 0x3953_504B; // "KPS9"
+const MAGIC: u32 = 0x4153_504B; // "KPSA"
 
-// 一辺 size の、並べてつながる模様。1 画素は R, G, B（平方根で詰めた反射率）と、法線の x, y
+// 材質の表面の様子
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub struct Skin {
+    pub grain: Grain,
+    pub gloss: f32, // つや。1 なら鏡のように映り込む
+}
+
+// 模様の画素より細かい凹凸の種類。近くで見た面がぼやけないよう、絵を作るときに重ねる
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Grain {
+    #[default]
+    None, // 看板や画面
+    Stone, // コンクリートや漆喰
+    Metal,
+    Wood,
+    Cloth,
+    Soil, // 土や雪
+}
+
+impl Grain {
+    pub const ALL: [Grain; 6] = [Grain::None, Grain::Stone, Grain::Metal, Grain::Wood, Grain::Cloth, Grain::Soil];
+}
+
+// 一辺 size の、並べてつながる模様。1 画素は 高さ << 24 | R << 16 | G << 8 | B で、色は反射率の 3 乗根（1 が 255）。
+// 3 乗根なら、light::encode した光との積が、そのまま面の色になる
 pub struct Texture {
     pub size: usize,
     pub bump: f32, // 凹凸の強さ
-    pub texels: Vec<u8>,
+    pub skin: Skin,
+    pub texels: Vec<u32>,
 }
 
 impl Texture {
-    // 法線は、明るい所を高いとみなして作る。ファイルには色だけを入れる
-    pub fn new(size: usize, bump: f32, colors: &[[u8; 3]]) -> Texture {
-        let heights: Vec<f32> = colors.iter().map(|c| libm::sqrtf(c.iter().map(|v| *v as u32 * *v as u32).sum::<u32>() as f32)).collect();
-        let scale = bump.max(0.01) * 2.0 / 255.0;
-        let mut texels = Vec::with_capacity(size * size * TEXEL);
-        for y in 0..size {
-            let row = |y: usize| &heights[y % size * size..][..size];
-            let (above, line, below) = (row(y + size - 1), row(y), row(y + 1));
-            for x in 0..size {
-                let (s, t) = ((line[(x + size - 1) % size] - line[(x + 1) % size]) * scale, (above[x] - below[x]) * scale);
-                let part = 127.0 / libm::sqrtf(1.0 + s * s + t * t);
-                texels.extend(colors[y * size + x]);
-                texels.extend([(s * part + 128.0) as u8, (t * part + 128.0) as u8]);
-            }
-        }
-        Texture { size, bump, texels }
+    // 高さは、明るい所を高いとみなして作る。ファイルには色だけを入れる
+    pub fn new(size: usize, bump: f32, skin: Skin, colors: impl Iterator<Item = [u8; 3]>) -> Texture {
+        let texels = colors.map(|[r, g, b]| {
+            let high = (r as u32 * 77 + g as u32 * 150 + b as u32 * 29) >> 8;
+            high << 24 | (r as u32) << 16 | (g as u32) << 8 | b as u32
+        }).collect();
+        Texture { size, bump, skin, texels }
     }
 
     pub fn colors(&self) -> impl Iterator<Item = [u8; 3]> + '_ {
-        self.texels.chunks_exact(TEXEL).map(|texel| [texel[0], texel[1], texel[2]])
+        self.texels.iter().map(|texel| [(texel >> 16) as u8, (texel >> 8) as u8, *texel as u8])
     }
 
     // 半分に縮めたもの。1 画素なら None
     pub fn half(&self) -> Option<Texture> {
-        if self.size <= 1 {
-            return None;
-        }
-        let size = self.size / 2;
-        let mut texels = Vec::with_capacity(size * size * TEXEL);
-        for i in 0..size * size {
-            let first = (i / size * 2 * self.size + i % size * 2) * TEXEL;
-            let four = [0, TEXEL, self.size * TEXEL, (self.size + 1) * TEXEL].map(|at| &self.texels[first + at..][..TEXEL]);
-            for c in 0..TEXEL {
-                let values = four.map(|t| t[c] as u32);
-                texels.push(if c < 3 {
-                    libm::sqrtf(values.iter().map(|v| v * v).sum::<u32>() as f32 * 0.25) as u8
-                } else {
-                    (values.iter().sum::<u32>() / 4) as u8
-                });
-            }
-        }
-        Some(Texture { size, bump: self.bump, texels })
+        (self.size > 1).then(|| Texture { size: self.size / 2, bump: self.bump * 0.5, skin: self.skin, texels: Cpu::detect().run(Half(self)) })
     }
 
     // data は JPEG か PNG
-    fn read(size: usize, bump: f32, data: &[u8]) -> Option<Texture> {
+    fn read(size: usize, bump: f32, skin: Skin, data: &[u8]) -> Option<Texture> {
         let image = image::decode(data, None).ok()?;
         if size == 0 || image.width as usize != size || image.height as usize != size {
             return None;
         }
-        let colors: Vec<[u8; 3]> = image.pixels.iter().map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]).collect();
-        Some(Texture::new(size, bump, &colors))
+        Some(Texture::new(size, bump, skin, image.pixels.iter().map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8])))
     }
 }
 
-pub const TEXEL: usize = 5;
+// 模様を半分に縮める。色は、明るさに直してから平均する
+struct Half<'a>(&'a Texture);
+
+impl Job for Half<'_> {
+    type Out = Vec<u32>;
+    #[inline(always)]
+    fn run<L: Lanes>(self) -> Vec<u32> {
+        let Texture { size, texels, .. } = self.0;
+        let half = size / 2;
+        assert!(texels.len() == size * size);
+        // 高さ（一番上の 8 ビット）は、そのまま平均する
+        let high = L::set32([0, 0, 0, !0]);
+        let mut out = Vec::with_capacity(half * half);
+        for (above, below) in texels.chunks_exact(size * 2).map(|rows| rows.split_at(*size)) {
+            for (a, b) in above.as_chunks::<2>().0.iter().zip(below.as_chunks::<2>().0) {
+                let mut sum = L::zero();
+                for texel in [a[0], a[1], b[0], b[1]] {
+                    let v = L::low8(L::set32([texel as i32, 0, 0, 0]), L::zero());
+                    let v = L::small(L::low16(v, L::zero()));
+                    sum = L::addf(sum, L::pick(high, v, L::mulf(L::mulf(v, v), v)));
+                }
+                let mean = L::mulf(sum, L::allf(0.25));
+                let v = L::whole(L::addf(L::pick(high, mean, cbrt::<L>(mean)), L::allf(0.5)));
+                let v = L::pack32(v, v);
+                out.push(L::low32(L::pack16(v, v)));
+            }
+        }
+        out
+    }
+}
+
 pub const MAX_FACES: usize = 0x7FFF; // 描画で、面の番号を 15 ビットで持つ
 pub const MAX_LENGTH: f32 = 200.0; // 面の一辺（m）
 
@@ -386,8 +416,10 @@ impl Scene {
         })?;
         let pictures = r.list(|r| {
             let size = r.u32()? as usize;
-            let (bump, len) = (r.f32()?, r.u32()? as usize);
-            Some((size, bump, r.bytes(len)?))
+            let (bump, gloss) = (r.f32()?, r.f32()?);
+            let grain = *Grain::ALL.get(r.u32()? as usize)?;
+            let len = r.u32()? as usize;
+            Some((size, bump, Skin { grain, gloss }, r.bytes(len)?))
         })?;
         let (size, len) = (r.u32()? as usize, r.u32()? as usize);
         let shape = unpack(r.bytes(len)?, size)?;
@@ -440,8 +472,8 @@ impl Scene {
             let finest = finest.get_mut(face.texture)?;
             *finest = finest.min(fineness(&face.uv, pictures[face.texture].0));
         }
-        for ((size, bump, data), mut fine) in pictures.into_iter().zip(finest) {
-            let mut texture = Texture::read(size, bump, data)?;
+        for ((size, bump, skin, data), mut fine) in pictures.into_iter().zip(finest) {
+            let mut texture = Texture::read(size, bump, skin, data)?;
             while fine >= 2.0 && let Some(half) = texture.half() {
                 (texture, fine) = (half, fine / 2.0);
             }
@@ -597,6 +629,8 @@ impl Scene {
         w.list(&self.textures, |w, t| {
             w.u32(t.size);
             w.f32(t.bump);
+            w.f32(t.skin.gloss);
+            w.u32(t.skin.grain as usize);
             let data = pack(t);
             w.u32(data.len());
             w.data.extend_from_slice(&data);

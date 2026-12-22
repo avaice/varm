@@ -52,3 +52,10 @@ def upper(co, col, edges, hair):
     brown = (r>g+.035) & (g>b+.02)
     bag = (x < -.033) & (x > -.185) & (y < -.115) & (z > .828) & (z < 1.12)
     return (bag & (brown | (r > .4))) | ((z > 1.04) & (y < -.089) & brown)
+
+# 目と口の絵（face.py）
+IRIS = [(.05, .20, .17), (.10, .47, .33), (.60, .91, .68), (.03, .11, .11)]
+LASH = (.10, .08, .09)
+BROW = (.24, .20, .21)
+LIPS = 'faint'
+FACE_HAIR = False

@@ -213,7 +213,7 @@ pub struct Show {
 impl Show {
     pub fn new(scene: &Scene, width: usize, height: usize, limit: usize) -> Show {
         let mut post = Post::new();
-        post.look = Look { bloom: 0.115, grain: 3, target: 0.172 };
+        post.look = Look { bloom: 0.125, grain: 0.7, target: 0.172, corner: 0.0 };
         Show { renderer: Renderer::new(scene, width, height, limit), post, fresh: true }
     }
 
@@ -231,8 +231,18 @@ impl Show {
     // 時刻 t の場面を描き、仕上げて out（縦横が scale 倍、1 行 stride 画素）に書く
     #[allow(clippy::too_many_arguments)]
     pub fn draw(&mut self, opening: &Opening, scene: &Scene, art: &Art, t: f32, seconds: f32, out: &mut [u32], stride: usize, scale: usize, workers: &impl Workers) {
-        self.post.grade = Some(Self::render(&mut self.renderer, opening, scene, art, t, core::mem::take(&mut self.fresh), workers));
-        self.post.finish(&mut self.renderer, seconds, out, stride, scale, workers);
+        let Show { renderer, post, fresh } = self;
+        let fresh = core::mem::take(fresh);
+        let mut paint = |renderer: &mut Renderer| {
+            post.grade = Some(Self::render(renderer, opening, scene, art, t, fresh, workers));
+            post.develop(renderer, seconds, workers);
+        };
+        if scale == 1 && renderer.fits(out, stride) {
+            renderer.on(out, stride, paint);
+        } else {
+            paint(renderer);
+            post.enlarge(renderer, out, stride, scale, workers);
+        }
     }
 
     pub fn render(r: &mut impl Draw, opening: &Opening, scene: &Scene, art: &Art, t: f32, fresh: bool, workers: &impl Workers) -> Grade {
@@ -290,7 +300,7 @@ impl Show {
             let upper = if pose.reach <= 0. || !fits { None } else { Some(blended.as_ref().unwrap_or(reached)) };
             let extra = (id == SCOPED).then_some(&opening.parts.0[SNIPER]);
             let expression = FACES[(m[15] as usize).min(FACES.len() - 1)];
-            body.draw_posed(r, &c, models, &art.shadow, Appearance { who, side: id / CAST.len(), expression }, Some((pose, upper, extra)));
+            body.draw_posed(r, &c, models, Appearance { who, side: id / CAST.len(), expression }, Some((pose, upper, extra)));
             if m[8] > 0. {
                 lights.push((body.muzzle_posed(pose, extra.is_some()), m[8]));
                 flashes = flashes.max(m[8]);

@@ -1,7 +1,7 @@
 // 模様の画像（textures/<材質>.png）を読む
 use crate::map::Material;
 use varm::math::{Vec3, v3};
-use varm::scene::Texture;
+use varm::scene::{Skin, Texture};
 use std::path::Path;
 
 // 画像を size × size の反射率にする
@@ -48,13 +48,13 @@ pub fn load(path: &Path, material: &Material) -> Result<(Texture, Vec3), String>
         }
     }
     let sum = colors.iter().fold(Vec3::default(), |sum, c| sum + *c);
-    let bytes: Vec<[u8; 3]> = colors.iter().map(|c| [c.x, c.y, c.z].map(|v| (v.clamp(0.0, 1.0).sqrt() * 255.0 + 0.5) as u8)).collect();
-    Ok((Texture::new(size, material.bump, &bytes), sum * (1.0 / (size * size) as f32)))
+    let bytes = colors.iter().map(|c| [c.x, c.y, c.z].map(|v| (v.clamp(0.0, 1.0).cbrt() * 255.0 + 0.5) as u8));
+    Ok((Texture::new(size, material.bump, material.skin(), bytes), sum * (1.0 / (size * size) as f32)))
 }
 
 // 光っている面に貼る、真っ白な模様
 pub fn white() -> (Texture, Vec3) {
-    (Texture::new(1, 1.0, &[[255; 3]]), v3(1.0, 1.0, 1.0))
+    (Texture::new(1, 1.0, Skin::default(), [[255; 3]].into_iter()), v3(1.0, 1.0, 1.0))
 }
 
 // 模様の色を、JPEG と PNG の小さい方にする。文字や無地は PNG の方が小さくて、にじまない

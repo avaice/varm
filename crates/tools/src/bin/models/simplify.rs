@@ -1,0 +1,293 @@
+// 形の三角形を減らす。辺を、ずれの小さい順に 1 つずつ 1 点へつぶしていく。模様の割り付けは unwrap が作り直す
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashMap};
+use varm::math::{Vec3, v3};
+use varm::model::Mesh;
+
+// 模様の継ぎ目で分かれた頂点を、1 つの点にまとめた形
+#[derive(Clone, Default)]
+pub struct Net {
+    pub places: Vec<Vec3>,
+    pub faces: Vec<[u32; 3]>,
+    pub marks: Vec<bool>, // 面ごとの印。印の違う面の境目は、なるべく動かさない
+}
+
+impl Net {
+    pub fn new(mesh: &Mesh, mark: &dyn Fn(usize) -> bool) -> Net {
+        let mut found = HashMap::new();
+        let mut places = Vec::new();
+        let whose: Vec<u32> = mesh.corners.iter().map(|c| {
+            let key = [c.at.x, c.at.y, c.at.z].map(|v| (v * 20000.0).round() as i32);
+            *found.entry(key).or_insert_with(|| {
+                places.push(c.at);
+                places.len() as u32 - 1
+            })
+        }).collect();
+        let whole = |[a, b, c]: &[u32; 3]| a != b && b != c && c != a;
+        let (faces, marks) = mesh.faces.iter().map(|f| f.map(|i| whose[i as usize])).enumerate().filter(|(_, f)| whole(f)).map(|(i, f)| (f, mark(i))).unzip();
+        Net { places, faces, marks }
+    }
+
+    pub fn corners(&self, face: usize) -> [Vec3; 3] {
+        self.faces[face].map(|p| self.places[p as usize])
+    }
+
+    // 向きと面積
+    pub fn facing(&self, face: usize) -> (Vec3, f32) {
+        let [a, b, c] = self.corners(face);
+        let turn = (b - a).cross(c - a);
+        let long = turn.length();
+        (turn * (1.0 / long.max(1e-12)), long * 0.5)
+    }
+
+    // 選んだ面だけの形
+    fn pick(&self, faces: impl Iterator<Item = usize>) -> Net {
+        let mut place = HashMap::new();
+        let mut net = Net::default();
+        for face in faces {
+            net.marks.push(self.marks[face]);
+            net.faces.push(self.faces[face].map(|p| *place.entry(p).or_insert_with(|| {
+                net.places.push(self.places[p as usize]);
+                net.places.len() as u32 - 1
+            })));
+        }
+        net
+    }
+}
+
+// 平面の集まりから離れた距離の 2 乗の和（面積の重み付き）
+#[derive(Clone, Copy, Default)]
+struct Quadric {
+    a: [f64; 10],
+    weight: f64,
+}
+
+fn wide(v: Vec3) -> [f64; 3] {
+    [v.x as f64, v.y as f64, v.z as f64]
+}
+
+impl Quadric {
+    fn plane(normal: Vec3, at: Vec3, weight: f64) -> Quadric {
+        let ([x, y, z], at) = (wide(normal), wide(at));
+        let d = -(x * at[0] + y * at[1] + z * at[2]);
+        Quadric { a: [x * x, x * y, x * z, x * d, y * y, y * z, y * d, z * z, z * d, d * d].map(|v| v * weight), weight }
+    }
+
+    fn add(&mut self, other: &Quadric) {
+        self.a.iter_mut().zip(other.a).for_each(|(a, b)| *a += b);
+        self.weight += other.weight;
+    }
+
+    // p が平面からどれだけ離れているか（m、2 乗平均の平方根）
+    fn at(&self, p: Vec3) -> f32 {
+        let ([x, y, z], a) = (wide(p), &self.a);
+        let sum = x * (x * a[0] + 2.0 * (y * a[1] + z * a[2] + a[3])) + y * (y * a[4] + 2.0 * (z * a[5] + a[6])) + z * (z * a[7] + 2.0 * a[8]) + a[9];
+        (sum.max(0.0) / self.weight.max(1e-12)).sqrt() as f32
+    }
+
+    // 一番離れていない点。平らで決まらない向きは、near に近い所にする
+    fn best(&self, near: Vec3) -> Vec3 {
+        let (a, soft, near) = (&self.a, self.weight * 0.004, wide(near));
+        let (xx, yy, zz, xy, xz, yz) = (a[0] + soft, a[4] + soft, a[7] + soft, a[1], a[2], a[5]);
+        let b = [soft * near[0] - a[3], soft * near[1] - a[6], soft * near[2] - a[8]];
+        let (p, q, r) = (yy * zz - yz * yz, xz * yz - xy * zz, xy * yz - xz * yy);
+        let det = xx * p + xy * q + xz * r;
+        let (s, t, u) = (xx * zz - xz * xz, xy * xz - xx * yz, xx * yy - xy * xy);
+        let solve = [p * b[0] + q * b[1] + r * b[2], q * b[0] + s * b[1] + t * b[2], r * b[0] + t * b[1] + u * b[2]].map(|v| (v / det.max(1e-300)) as f32);
+        v3(solve[0], solve[1], solve[2])
+    }
+}
+
+// 辺 (a, b) を place へつぶす候補。ずれの小さい順に取り出す
+struct Fold {
+    cost: f32,
+    ends: (u32, u32),
+    made: (u32, u32), // 作ったときの、2 点の版
+}
+
+impl PartialEq for Fold {
+    fn eq(&self, other: &Fold) -> bool { self.cmp(other) == Ordering::Equal }
+}
+impl Eq for Fold {}
+impl PartialOrd for Fold {
+    fn partial_cmp(&self, other: &Fold) -> Option<Ordering> { Some(self.cmp(other)) }
+}
+impl Ord for Fold {
+    fn cmp(&self, other: &Fold) -> Ordering {
+        other.cost.total_cmp(&self.cost).then_with(|| other.ends.cmp(&self.ends))
+    }
+}
+
+pub struct Simplifier {
+    net: Net,
+    alive: Vec<bool>,
+    around: Vec<Vec<u32>>, // 点ごとの、まわりの面
+    quadrics: Vec<Quadric>,
+    versions: Vec<u32>,
+    heap: BinaryHeap<Fold>,
+}
+
+impl Simplifier {
+    pub fn new(net: Net) -> Simplifier {
+        let count = net.places.len();
+        let mut s = Simplifier { alive: vec![true; net.faces.len()], around: vec![Vec::new(); count], quadrics: vec![Quadric::default(); count], versions: vec![0; count], heap: BinaryHeap::new(), net };
+        let mut edges: HashMap<(u32, u32), [u32; 2]> = HashMap::new(); // 辺ごとの、印のない面と、ある面の数
+        let ends = |face: [u32; 3], k: usize| (face[k], face[(k + 1) % 3]);
+        for (i, face) in s.net.faces.iter().enumerate() {
+            for k in 0..3 {
+                let (a, b) = ends(*face, k);
+                edges.entry((a.min(b), a.max(b))).or_default()[s.net.marks[i] as usize] += 1;
+                s.around[a as usize].push(i as u32);
+            }
+        }
+        for (i, face) in s.net.faces.iter().enumerate() {
+            let (normal, area) = s.net.facing(i);
+            let own = Quadric::plane(normal, s.net.places[face[0] as usize], area as f64);
+            face.iter().for_each(|p| s.quadrics[*p as usize].add(&own));
+            // 向こう側に面のない辺と、印の境目は、辺に沿ってだけ動かす
+            for (p, q) in (0..3).map(|k| ends(*face, k)).filter(|(p, q)| edges[&(*p.min(q), *p.max(q))].contains(&1)) {
+                let (a, b) = (s.net.places[p as usize], s.net.places[q as usize]);
+                let long = (b - a).length() as f64;
+                let wall = Quadric { weight: 0.0, ..Quadric::plane((b - a).cross(normal).unit(), a, long * long * 2.0) };
+                s.quadrics[p as usize].add(&wall);
+                s.quadrics[q as usize].add(&wall);
+            }
+        }
+        for (a, b) in edges.into_keys() {
+            s.offer(a, b);
+        }
+        s
+    }
+
+    // 点のまわりの点と、つながる面の数
+    fn neighbours(&self, point: u32) -> Vec<(u32, u32)> {
+        let mut out: Vec<(u32, u32)> = Vec::new();
+        for p in self.around[point as usize].iter().flat_map(|f| self.net.faces[*f as usize]).filter(|p| *p != point) {
+            match out.iter_mut().find(|(q, _)| *q == p) {
+                Some((_, count)) => *count += 1,
+                None => out.push((p, 1)),
+            }
+        }
+        out
+    }
+
+    // 辺をつぶしてよければ、ずれと、つぶした先
+    fn price(&self, a: u32, b: u32) -> Option<(f32, Vec3)> {
+        let (mine, theirs) = (self.neighbours(a), self.neighbours(b));
+        let shared = mine.iter().find(|(p, _)| *p == b)?.1;
+        let edge = |near: &[(u32, u32)]| near.iter().any(|(_, count)| *count == 1);
+        let (p, q) = (self.net.places[a as usize], self.net.places[b as usize]);
+        let near = match (edge(&mine), edge(&theirs)) {
+            (true, true) if shared == 2 => return None,
+            (true, false) => p,
+            (false, true) => q,
+            _ => (p + q) * 0.5,
+        };
+        let mut quadric = self.quadrics[a as usize];
+        quadric.add(&self.quadrics[b as usize]);
+        let best = quadric.best(near);
+        let place = if (best - near).length() < (p - q).length() { best } else { near };
+        // 裏返る面と、細くつぶれる面を作らない
+        for (own, other) in [(a, b), (b, a)] {
+            for face in self.around[own as usize].iter().map(|f| self.net.faces[*f as usize]).filter(|f| !f.contains(&other)) {
+                let was = face.map(|p| self.net.places[p as usize]);
+                let now = face.map(|p| if p == own { place } else { self.net.places[p as usize] });
+                let turn = |[a, b, c]: [Vec3; 3]| (b - a).cross(c - a);
+                let long = |t: [Vec3; 3]| (0..3).map(|k| t[(k + 1) % 3] - t[k]).map(|v| v.dot(v)).fold(0.0, f32::max);
+                let (before, after) = (turn(was), turn(now));
+                let (from, to) = (before.length(), after.length());
+                if after.dot(before) < 0.2 * from * to || to < 0.04 * long(now) && to * long(was) < from * long(now) {
+                    return None;
+                }
+            }
+        }
+        Some((quadric.at(place), place))
+    }
+
+    // 細い管や小さな穴がつぶれて、同じ 3 点を使う面が重なったら、片付ける。裏表なら両方、同じ向きなら片方を消す
+    fn merge(&mut self, point: u32) {
+        let mut i = 0;
+        while let Some(&face) = self.around[point as usize].get(i) {
+            let [a, b, c] = self.net.faces[face as usize];
+            let twin = self.around[point as usize][i + 1..].iter().copied().find(|other| self.net.faces[*other as usize].iter().all(|p| [a, b, c].contains(p)));
+            let Some(twin) = twin else {
+                i += 1;
+                continue;
+            };
+            let other = self.net.faces[twin as usize];
+            let start = other.iter().position(|p| *p == a).unwrap_or(0);
+            let same = other[(start + 1) % 3] == b;
+            for gone in [Some(twin), (!same).then_some(face)].into_iter().flatten() {
+                self.alive[gone as usize] = false;
+                [a, b, c].iter().for_each(|p| self.around[*p as usize].retain(|f| *f != gone));
+            }
+            i = 0;
+        }
+    }
+
+    fn offer(&mut self, a: u32, b: u32) {
+        if let Some((cost, _)) = self.price(a, b) {
+            self.heap.push(Fold { cost, ends: (a, b), made: (self.versions[a as usize], self.versions[b as usize]) });
+        }
+    }
+
+    // ずれが limit（m）までのつぶし方を、全部する
+    pub fn run(&mut self, limit: f32) {
+        while self.heap.peek().is_some_and(|next| next.cost <= limit) {
+            let Some(Fold { ends: (a, b), made, .. }) = self.heap.pop() else { return };
+            if (self.versions[a as usize], self.versions[b as usize]) != made {
+                continue;
+            }
+            let Some((_, place)) = self.price(a, b) else { continue };
+            for face in std::mem::take(&mut self.around[b as usize]) {
+                let points = self.net.faces[face as usize];
+                if points.contains(&a) {
+                    self.alive[face as usize] = false;
+                    points.iter().for_each(|p| self.around[*p as usize].retain(|f| *f != face));
+                } else {
+                    self.net.faces[face as usize] = points.map(|p| if p == b { a } else { p });
+                    self.around[a as usize].push(face);
+                }
+            }
+            self.merge(a);
+            self.net.places[a as usize] = place;
+            let moved = self.quadrics[b as usize];
+            self.quadrics[a as usize].add(&moved);
+            self.versions[a as usize] += 1;
+            self.versions[b as usize] += 1;
+            for (near, _) in self.neighbours(a) {
+                self.offer(a, near);
+            }
+        }
+    }
+
+    // 残っている形。差し渡しが dust（m）より小さい離れ島は捨てる
+    pub fn net(&self, dust: f32) -> Net {
+        let mut root: Vec<u32> = (0..self.net.places.len() as u32).collect();
+        fn find(root: &mut [u32], mut i: u32) -> u32 {
+            while root[i as usize] != i {
+                root[i as usize] = root[root[i as usize] as usize];
+                i = root[i as usize];
+            }
+            i
+        }
+        let faces: Vec<usize> = (0..self.net.faces.len()).filter(|i| self.alive[*i]).collect();
+        for [a, b, c] in faces.iter().map(|i| self.net.faces[*i]) {
+            for p in [b, c] {
+                let (x, y) = (find(&mut root, a), find(&mut root, p));
+                root[x as usize] = y;
+            }
+        }
+        let mut boxes: HashMap<u32, (Vec3, Vec3)> = HashMap::new();
+        for p in faces.iter().flat_map(|i| self.net.faces[*i]) {
+            let at = self.net.places[p as usize];
+            let (low, high) = boxes.entry(find(&mut root, p)).or_insert((at, at));
+            *low = v3(low.x.min(at.x), low.y.min(at.y), low.z.min(at.z));
+            *high = v3(high.x.max(at.x), high.y.max(at.y), high.z.max(at.z));
+        }
+        self.net.pick(faces.into_iter().filter(|i| {
+            let (low, high) = boxes[&find(&mut root, self.net.faces[*i][0])];
+            (high - low).length() >= dust
+        }))
+    }
+}

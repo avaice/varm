@@ -1,0 +1,207 @@
+// 形の三角形から、ある点に一番近い所や、光線に当たる面を速く探す
+use varm::math::{Vec3, v3};
+
+const DEPTH: usize = 64; // 枝分かれは半分ずつなので、面が何億あっても足りる
+
+struct Node {
+    low: Vec3,
+    high: Vec3,
+    from: u32,  // 葉なら order の始まり、枝なら子の番号（続く 2 つ）
+    count: u32, // 葉の面の数。枝は 0
+}
+
+pub struct Tree {
+    corners: Vec<[Vec3; 3]>,
+    facing: Vec<Vec3>,
+    order: Vec<u32>,
+    nodes: Vec<Node>,
+}
+
+pub struct Hit {
+    pub face: usize,
+    pub part: [f32; 3], // 3 頂点の重み
+    pub far: f32,
+}
+
+fn low(a: Vec3, b: Vec3) -> Vec3 {
+    v3(a.x.min(b.x), a.y.min(b.y), a.z.min(b.z))
+}
+
+fn high(a: Vec3, b: Vec3) -> Vec3 {
+    v3(a.x.max(b.x), a.y.max(b.y), a.z.max(b.z))
+}
+
+fn axis(v: Vec3, k: usize) -> f32 {
+    [v.x, v.y, v.z][k]
+}
+
+// 三角形の上で、p に一番近い点の重み
+fn closest(p: Vec3, [a, b, c]: [Vec3; 3]) -> [f32; 3] {
+    let (ab, ac, ap) = (b - a, c - a, p - a);
+    let (d1, d2) = (ab.dot(ap), ac.dot(ap));
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return [1.0, 0.0, 0.0];
+    }
+    let bp = p - b;
+    let (d3, d4) = (ab.dot(bp), ac.dot(bp));
+    if d3 >= 0.0 && d4 <= d3 {
+        return [0.0, 1.0, 0.0];
+    }
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let t = d1 / (d1 - d3).max(1e-20);
+        return [1.0 - t, t, 0.0];
+    }
+    let cp = p - c;
+    let (d5, d6) = (ab.dot(cp), ac.dot(cp));
+    if d6 >= 0.0 && d5 <= d6 {
+        return [0.0, 0.0, 1.0];
+    }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let t = d2 / (d2 - d6).max(1e-20);
+        return [1.0 - t, 0.0, t];
+    }
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && d4 - d3 >= 0.0 && d5 - d6 >= 0.0 {
+        let t = (d4 - d3) / (d4 - d3 + d5 - d6).max(1e-20);
+        return [0.0, 1.0 - t, t];
+    }
+    let all = (va + vb + vc).max(1e-30);
+    [va / all, vb / all, vc / all]
+}
+
+pub fn blend(part: [f32; 3], [a, b, c]: [Vec3; 3]) -> Vec3 {
+    a * part[0] + b * part[1] + c * part[2]
+}
+
+impl Tree {
+    pub fn new(corners: Vec<[Vec3; 3]>) -> Tree {
+        let facing = corners.iter().map(|[a, b, c]| {
+            let turn = (*b - *a).cross(*c - *a);
+            turn * (1.0 / turn.length().max(1e-20))
+        }).collect();
+        let mut tree = Tree { order: (0..corners.len() as u32).collect(), corners, facing, nodes: Vec::new() };
+        tree.nodes.push(Node { low: Vec3::default(), high: Vec3::default(), from: 0, count: 0 });
+        tree.split(0, 0, tree.order.len());
+        tree
+    }
+
+    pub fn corners(&self, face: usize) -> [Vec3; 3] {
+        self.corners[face]
+    }
+
+    pub fn facing(&self, face: usize) -> Vec3 {
+        self.facing[face]
+    }
+
+    fn split(&mut self, node: usize, from: usize, to: usize) {
+        let points = || self.order[from..to].iter().flat_map(|f| self.corners[*f as usize]);
+        let (lowest, highest) = points().fold((v3(9e9, 9e9, 9e9), v3(-9e9, -9e9, -9e9)), |(l, h), p| (low(l, p), high(h, p)));
+        self.nodes[node] = Node { low: lowest, high: highest, from: from as u32, count: (to - from) as u32 };
+        if to - from <= 4 {
+            return;
+        }
+        let size = highest - lowest;
+        let k = if size.x >= size.y && size.x >= size.z { 0 } else if size.y >= size.z { 1 } else { 2 };
+        let middle = (from + to) / 2;
+        let corners = &self.corners;
+        let key = |f: &u32| corners[*f as usize].iter().map(|p| axis(*p, k)).sum::<f32>();
+        self.order[from..to].select_nth_unstable_by(middle - from, |a, b| key(a).total_cmp(&key(b)));
+        let child = self.nodes.len();
+        for _ in 0..2 {
+            self.nodes.push(Node { low: Vec3::default(), high: Vec3::default(), from: 0, count: 0 });
+        }
+        (self.nodes[node].from, self.nodes[node].count) = (child as u32, 0);
+        self.split(child, from, middle);
+        self.split(child + 1, middle, to);
+    }
+
+    // p に一番近い所。向きが facing と違う面は、その分だけ遠いとみなす（薄い布の裏側を選ばない）
+    pub fn nearest(&self, p: Vec3, facing: Vec3) -> Option<Hit> {
+        const TURN: f32 = 0.012; // 向きが 90 度違う面は、これだけ遠いとみなす（m）
+        let apart = |node: &Node| {
+            let d = high(high(node.low - p, p - node.high), Vec3::default());
+            d.dot(d)
+        };
+        let mut best: Option<Hit> = None;
+        let mut limit = f32::MAX;
+        let mut stack = [(0u32, 0.0f32); DEPTH];
+        let mut left = 1;
+        while left > 0 {
+            left -= 1;
+            let (at, far) = stack[left];
+            if far >= limit {
+                continue;
+            }
+            let node = &self.nodes[at as usize];
+            if node.count == 0 {
+                let [a, b] = [node.from, node.from + 1].map(|child| (child, apart(&self.nodes[child as usize])));
+                (stack[left], stack[left + 1]) = if a.1 < b.1 { (b, a) } else { (a, b) };
+                left += 2;
+                continue;
+            }
+            for face in &self.order[node.from as usize..(node.from + node.count) as usize] {
+                let corners = self.corners[*face as usize];
+                let part = closest(p, corners);
+                let d = blend(part, corners) - p;
+                let turn = (1.0 - self.facing[*face as usize].dot(facing)) * TURN;
+                let far = d.dot(d) + turn * turn;
+                if far < limit {
+                    limit = far;
+                    best = Some(Hit { face: *face as usize, part, far: d.length() });
+                }
+            }
+        }
+        best
+    }
+
+    // from から dir へ、far までの間に面があるか
+    pub fn blocked(&self, from: Vec3, dir: Vec3, far: f32) -> bool {
+        self.first(from, dir, far, true) < far
+    }
+
+    // from から dir へ、最初の面までの距離。なければ far。any なら、どれか 1 つ見つけた所でやめる
+    pub fn first(&self, from: Vec3, dir: Vec3, mut far: f32, any: bool) -> f32 {
+        let turn = |v: f32| 1.0 / if v.abs() < 1e-9 { 1e-9 } else { v };
+        let inverse = v3(turn(dir.x), turn(dir.y), turn(dir.z));
+        let mut stack = [0u32; DEPTH];
+        let mut left = 1;
+        while left > 0 {
+            left -= 1;
+            let node = &self.nodes[stack[left] as usize];
+            let (a, b) = ((node.low - from) * inverse, (node.high - from) * inverse);
+            let (near, end) = (low(a, b), high(a, b));
+            let (near, end) = (near.x.max(near.y).max(near.z).max(0.0), end.x.min(end.y).min(end.z).min(far));
+            if near > end {
+                continue;
+            }
+            if node.count == 0 {
+                (stack[left], stack[left + 1]) = (node.from, node.from + 1);
+                left += 2;
+                continue;
+            }
+            for face in &self.order[node.from as usize..(node.from + node.count) as usize] {
+                let [a, b, c] = self.corners[*face as usize];
+                let (ab, ac) = (b - a, c - a);
+                let p = dir.cross(ac);
+                let det = ab.dot(p);
+                if det.abs() < 1e-14 {
+                    continue;
+                }
+                let s = from - a;
+                let u = s.dot(p) / det;
+                let q = s.cross(ab);
+                let v = dir.dot(q) / det;
+                let t = ac.dot(q) / det;
+                if u >= 0.0 && v >= 0.0 && u + v <= 1.0 && t > 0.0 && t < far {
+                    far = t;
+                    if any {
+                        return far;
+                    }
+                }
+            }
+        }
+        far
+    }
+}

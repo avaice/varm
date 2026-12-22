@@ -11,9 +11,13 @@ import os
 import time
 from types import SimpleNamespace
 
-import bmesh
-import bpy
 import numpy as np
+
+try:
+    import bmesh
+    import bpy
+except ImportError:
+    pass  # detail.py は、設定と腕を曲げる計算だけを、Blender の外で使う
 
 HERE = os.path.dirname(__file__) + '/'
 REPO = os.path.normpath(HERE + '../../..') + '/'
@@ -80,6 +84,9 @@ DEFAULTS = dict(
     FACE_TOP=0.075,               # 表情の面の上端（FACE_CENTER の Z から）。前髪を含めない高さにする
     EYES=None, EYE=(80, 74), MOUTH=None,       # 表情の絵（512 四方、上が 0）の上の目と口
     LINE=(0.24, 0.11, 0.12), LIP=(0.62, 0.24, 0.28), TONGUE=(0.88, 0.48, 0.50),
+    # face.py が描く目と口。虹彩は、上、真ん中、下、瞳の色
+    IRIS=None, LASH=(0.20, 0.10, 0.11), BROW=(0.40, 0.25, 0.25), SPARK=None, LIPS='smile',
+    FACE_HAIR=True,               # 表情の面に、前髪の形が入っているか
     hair=colors_none,             # 髪の色
     LOD_RATIOS=None,              # optional three geometry ratios, near to far
     FAR_SHOE_FALLBACK=False,      # retain L1 shoe if an opt-in character loses it at L2

@@ -65,3 +65,10 @@ def extra(co, col, edges):
     box = (co[:, 0] > 0.10) & (co[:, 2] > 0.84) & (co[:, 2] < 1.14) & (co[:, 1] < 0.09)
     allowed = box & ~blue(col) & ((co[:, 1] < 0.03) | leather)
     return flood(leather & box & (co[:, 1] < 0.03), allowed, edges)
+
+# 目と口の絵（face.py）
+IRIS = [(.11, .12, .46), (.19, .33, .86), (.58, .86, 1.0), (.07, .07, .30)]
+LASH = (.23, .10, .10)
+BROW = (.42, .26, .24)
+SPARK = 'star'
+LIPS = 'smile'

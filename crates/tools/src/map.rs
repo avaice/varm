@@ -2,7 +2,7 @@
 use crate::level::Level;
 use varm::light::Sky;
 use varm::math::{Vec3, v3};
-use varm::scene::{Link, MAX_LENGTH};
+use varm::scene::{Link, MAX_LENGTH, Skin};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -121,6 +121,37 @@ pub struct Material {
     pub meters: Option<f32>, // 模様 1 枚が何 m か。なければ、面 1 つに 1 枚をぴったり貼る
     pub bump: f32,           // 凹凸の強さ
     pub edge_tile: Option<String>, // 端をなじませる下地。半分の周期で2回繰り返す
+    #[serde(default)]
+    pub grain: Grain, // 近くで見たときの細かい凹凸の種類
+    #[serde(default)]
+    pub gloss: f32, // つや（0〜1）。磨いた床や水は、まわりが映り込む
+}
+
+#[derive(Deserialize, Clone, Copy, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Grain {
+    #[default]
+    None,
+    Stone,
+    Metal,
+    Wood,
+    Cloth,
+    Soil,
+}
+
+impl Material {
+    pub fn skin(&self) -> Skin {
+        use varm::scene::Grain as To;
+        let grain = match self.grain {
+            Grain::None => To::None,
+            Grain::Stone => To::Stone,
+            Grain::Metal => To::Metal,
+            Grain::Wood => To::Wood,
+            Grain::Cloth => To::Cloth,
+            Grain::Soil => To::Soil,
+        };
+        Skin { grain, gloss: self.gloss }
+    }
 }
 
 pub type Materials = BTreeMap<String, Material>;
@@ -396,7 +427,7 @@ mod tests {
             faces.push(Face { light: blocks.len(), ..part.face });
             pack(grid, &mut blocks, &mut points);
         }
-        let texture = || Texture::new(4, 1.0, &std::array::from_fn::<_, 16, _>(|i| [i as u8 * 15, i as u8 * 9, i as u8 * 3]));
+        let texture = || Texture::new(4, 1.0, Skin::default(), (0..16u8).map(|i| [i * 15, i * 9, i * 3]));
         let scene = Scene { sun: level.sun, sky: level.sky, attack: level.attack, defend: vec![], sites: vec![], links: vec![], textures: vec![texture(), texture()], faces, solids: level.solids, blocks, points, vis: Default::default(), index: Default::default(), minimap: None };
         let scene = Scene::read(&scene.write(crate::texture::pack)).unwrap();
         let mut renderers = [0, 64 << 20].map(|limit| Renderer::new(&scene, 160, 120, limit));

@@ -1693,16 +1693,6 @@ impl App {
         } else if let Some(world) = &mut self.world {
             let renderer = world.renderer.get_or_insert_with(|| Renderer::new(&world.scene, drawn.width, drawn.height, self.limit));
             (renderer.filter, renderer.sharp) = (self.quality[SMOOTH], self.quality[FINE]);
-            let start = (self.clock)();
-            world.game.draw(renderer, &world.scene, workers);
-            // 移った直後は、粗い絵を見せない
-            for _ in 0..if core::mem::take(&mut self.fresh) { FILLS } else { 0 } {
-                if renderer.settled() {
-                    break;
-                }
-                world.game.draw(renderer, &world.scene, workers);
-            }
-            self.drawn = (self.clock)() - start;
             // 描く大きさが出す画面より小さければ、真ん中に出して、まわりを黒くする
             let (inner, tall) = drawn.out();
             let (left, top) = ((width - inner) / 2, (height - tall) / 2);
@@ -1711,7 +1701,29 @@ impl App {
                 line[..inside.start].fill(0);
                 line[inside.end..width].fill(0);
             }
-            self.post.finish(renderer, seconds, &mut out[top * stride + left..], stride, drawn.scale, workers);
+            let out = &mut out[top * stride + left..];
+            let (post, clock) = (&mut self.post, self.clock);
+            let (fresh, spent) = (core::mem::take(&mut self.fresh), &mut self.drawn);
+            let mut paint = |renderer: &mut Renderer| {
+                let start = clock();
+                world.game.draw(renderer, &world.scene, workers);
+                // 移った直後は、粗い絵を見せない
+                for _ in 0..if fresh { FILLS } else { 0 } {
+                    if renderer.settled() {
+                        break;
+                    }
+                    world.game.draw(renderer, &world.scene, workers);
+                }
+                *spent = clock() - start;
+                post.develop(renderer, seconds, workers);
+            };
+            // 実寸なら、出す画面にそのまま描く
+            if drawn.scale == 1 && renderer.fits(out, stride) {
+                renderer.on(out, stride, paint);
+            } else {
+                paint(renderer);
+                self.post.enlarge(renderer, out, stride, drawn.scale, workers);
+            }
         } else if let (Backdrop::Ready { scene, opening, .. }, true) = (&self.backdrop, self.stage == Stage::Title && !self.starting) {
             let show = self.show.get_or_insert_with(|| Show::new(scene, drawn.width, drawn.height, self.limit));
             show.quality(self.quality[SMOOTH], self.quality[FINE], self.quality[GLOW]);

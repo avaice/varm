@@ -1,6 +1,6 @@
 // 対戦の進行。5 対 5 で、爆弾を置く側と守る側に分かれてラウンドを重ねる。TDM では倒されても生き返り、倒した数を競う
 use crate::actor::{Actor, FLASH};
-use crate::body::{self, Body, Place};
+use crate::body::{Body, Place};
 use crate::cast::{self, Appearance, CAST, Expression};
 use crate::bot::{Brain, Post, flat};
 use crate::chat::{Chat, Tone, Topic};
@@ -10,12 +10,13 @@ use crate::math::{Camera, Vec3, v3};
 use crate::mind::Mind;
 use crate::model::{Bone, Glow, Models};
 use crate::nav::{Nav, covered, sees, walled};
-use crate::objects::{Held, Panel, Picture, Tint};
+use crate::objects::{Held, Tint};
 use crate::player::{Input, Player, SPEED};
 use crate::radio::{Area, Radio, Say};
 use crate::render::Draw;
 use crate::roster::{LUCK, PEOPLE, between, draft};
 use crate::scene::Scene;
+use crate::shade::{Limb, Shade};
 use crate::sound::{Noise, Sound};
 use crate::sprite::Sprite;
 use crate::surface::Mark;
@@ -63,12 +64,11 @@ pub struct Art {
     pub guns: [Held; WEAPONS], // Weapon の順
     pub scratch: Held,
     pub models: Models,
-    pub shadow: Picture,
 }
 
 impl Art {
     pub fn new(guns: [Sprite; WEAPONS], scratch: Sprite, models: Models) -> Art {
-        Art { guns: guns.map(Held::new), scratch: Held::new(scratch), models, shadow: body::shadow() }
+        Art { guns: guns.map(Held::new), scratch: Held::new(scratch), models }
     }
 }
 
@@ -1528,7 +1528,7 @@ impl Game {
         if self.mode == Mode::Walk {
             for i in 1..self.actors.len() {
                 if self.actors[i].alive() {
-                    self.actors[i].body.draw(renderer, &camera, &art.models, &art.shadow, self.appearance(i));
+                    self.actors[i].body.draw(renderer, &camera, &art.models, self.appearance(i));
                 }
             }
             renderer.meshes(workers);
@@ -1542,7 +1542,7 @@ impl Game {
         order.sort_by(|a, b| gap(*a).total_cmp(&gap(*b)));
         for i in order {
             let actor = &self.actors[i];
-            actor.body.draw(renderer, &camera, &art.models, &art.shadow, self.appearance(i));
+            actor.body.draw(renderer, &camera, &art.models, self.appearance(i));
         }
         renderer.meshes(workers);
         for actor in self.actors.iter().enumerate().filter(|(i, actor)| *i != self.watched && actor.flash > 0.0).map(|(_, actor)| actor) {
@@ -1599,9 +1599,10 @@ impl Game {
         let Some(size) = renderer.size_at(camera, at, 0.4) else { return };
         let light = scene.light_at(at + v3(0.0, 0.4, 0.0));
         let glow = Glow { soft: light * 0.9, hard: light * 0.6, dir: v3(0.35, 0.80, 0.48) };
-        let side = v3(0.28, 0.0, 0.0);
-        renderer.panel(camera, &Panel { picture: &self.art.shadow, origin: at - side + v3(0.0, 0.004, -0.2), s: side * 2.0, t: v3(0.0, 0.0, 0.4), tint: Tint::new(Vec3::default()), solid: false });
-        renderer.mesh(camera, &self.art.models.0[cast::BOMB][(size < 120.0) as usize + (size < 60.0) as usize], &bomb_bone(at), &cast::colors(CAST[0], ATTACK), &glow);
+        let bone = bomb_bone(at);
+        let across = |z: f32| Limb { from: bone.place(v3(-0.13, 0.06, z)), to: bone.place(v3(0.13, 0.06, z)), thick: (0.07, 0.07) };
+        renderer.shade(camera, &Shade::new(&[across(-0.05), across(0.05)], at.y, glow.dir, 0.42, 0.62));
+        renderer.mesh(camera, &self.art.models.0[cast::BOMB][(size < 120.0) as usize + (size < 60.0) as usize], &bone, &cast::colors(CAST[0], ATTACK), &glow);
     }
 }
 

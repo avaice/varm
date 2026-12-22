@@ -1,22 +1,31 @@
-// 仕上げ。にじみ、自動露出、色の調整、粒子を足して、拡大する。にじみと粒子、拡大のなめらかさは、外して軽くできる
-use crate::light::{LINEAR_BITS, MAX, decode};
+// 仕上げ。自動露出、フィルムのような明るさの曲線、にじみ、周辺の暗さ、粒子を、描いた画素の上でそのまま掛ける
+use crate::lanes::{Aligned, Job, Lanes};
+use crate::light::{MAX, cbrt};
 use crate::render::Renderer;
 use crate::work::{BAND, Workers};
-use alloc::vec;
 use alloc::vec::Vec;
 
-const SMALL: usize = 4; // にじみの計算に使う縮小の割合
-const LINEAR: usize = 1 << LINEAR_BITS;
+const CELL: usize = 8; // にじみと露出は、この大きさの升の平均から求める
+const GRAIN: usize = 64; // 粒子の模様の 1 辺
+
+// 明るさの曲線。色の値（明るさの 3 乗根）に露出の 3 乗根を掛けたものを z として、t = 1 - z / TOP から 1 - (CURVE[0] t + CURVE[1] t^2 + …)。
+// フィルムの曲線と、画面のガンマ 2.2 をまとめたもの
+const TOP: f32 = 0.84;
+const CURVE: [f32; 5] = [1.409, -10.316, 30.266, -30.264, 9.905];
+const LIFT: [f32; 3] = [0.012, 0.006, 0.0]; // 青、緑、赤の順。一番暗い所の色
+const GAIN: [f32; 3] = [0.93, 1.0, 1.04];   // 明るさに掛ける割合。暗い所は青緑、明るい所は橙に寄る
+const EXPOSURE: (f32, f32) = (0.4, 4.0);
 
 #[derive(Clone, Copy)]
 pub struct Look {
-    pub bloom: f32,
-    pub grain: u32,
+    pub bloom: f32,  // にじみとして足す割合
+    pub grain: f32,  // 粒子の強さ。1 で、色の 1 段分
     pub target: f32, // 画面の明るさの目安
+    pub corner: f32, // 画面の角の暗さ
 }
 
 impl Default for Look {
-    fn default() -> Look { Look { bloom: 0.09, grain: 5, target: 0.17 } }
+    fn default() -> Look { Look { bloom: 0.10, grain: 1.0, target: 0.17, corner: 0.30 } }
 }
 
 // オープニングの絵に最後に掛けるもの
@@ -70,236 +79,419 @@ impl Grade {
 }
 
 pub struct Post {
-    width: usize, // 縮小した絵の大きさ
-    height: usize,
     pub look: Look,
-    pub glow: bool,   // にじみと粒子を足す
+    pub glow: bool,   // にじみを足す
     pub smooth: bool, // 拡大するとき、画素の間をなめらかにつなぐ
     pub grade: Option<Grade>,
     exposure: f32,
-    linear: [u16; 256],   // 8 ビットの色 → 明るさ
-    kept: [u32; 256],     // にじみで薄まった分を引いた明るさ（256 倍）
-    tones: [Vec<u8>; 3],  // 明るさ → 画面の色
-    plain: [[u8; 256]; 3], // 8 ビットの色 → 画面の色。にじみと粒子を足さないときに使う
-    toned: f32,           // tones を作ったときの露出
-    small: Vec<[u32; 3]>, // 縮小した絵。shrink の後は明るさの 4 倍、glow の後は足す明るさの 256 倍
-    wide: Vec<[u32; 3]>,
-    spare: Vec<[u32; 3]>,
+    size: (usize, usize),  // 升の数
+    light: Aligned,        // 升ごとの明るさの平均（f32 で 青、緑、赤、-）
+    halos: Vec<Halo>,      // light を半分ずつ縮めてぼかしたもの
+    keep: Aligned,         // 升ごとの、にじみで残る暗さの割合（16 ビットで 32768 が 1。2 升ずつ並ぶ）
+    across: Aligned,       // 横の 4 画素ごとの、色に掛ける値（16 ビットで 32768 が 1）
+    grain: Aligned,        // 粒子の模様。GRAIN 行。端をつなぐため、横に 2 回並べてある
+    grained: f32,          // grain を作ったときの強さ
     seed: u32,
-    tonal: Vec<u32>, // 拡大する前の、仕上げた色
-    rows: Vec<u32>,  // 横にだけ拡大した行。BAND ごとに 2 行
+    rows: Vec<u32>, // 横にだけ拡大した行。BAND ごとに 2 行
 }
 
-// 映画のフィルムに近い明るさの曲線
-fn film(v: f32) -> f32 {
-    ((v * (2.51 * v + 0.03)) / (v * (2.43 * v + 0.59) + 0.14)).clamp(0.0, 1.0)
+#[derive(Default)]
+struct Halo {
+    size: (usize, usize),
+    cells: Aligned, // f32 で 4 つずつ
 }
 
 impl Post {
     pub fn new() -> Post {
         Post {
-            width: 0,
-            height: 0,
             look: Look::default(),
             glow: true,
             smooth: true,
             grade: None,
             exposure: 0.0,
-            linear: core::array::from_fn(|v| (decode(v as u8) / MAX * (LINEAR - 1) as f32) as u16),
-            kept: [0; 256],
-            tones: [(); 3].map(|_| vec![0; LINEAR]),
-            plain: [[0; 256]; 3],
-            toned: 0.0,
-            small: Vec::new(),
-            wide: Vec::new(),
-            spare: Vec::new(),
+            size: (0, 0),
+            light: Aligned::default(),
+            halos: Vec::new(),
+            keep: Aligned::default(),
+            across: Aligned::default(),
+            grain: Aligned::default(),
+            grained: 0.0,
             seed: 1,
-            tonal: Vec::new(),
             rows: Vec::new(),
         }
     }
 
-    // renderer の絵を仕上げて、out（縦横が renderer の scale 倍、1 行 stride 画素）に書く。縦横は 4 の倍数
+    // renderer の絵を仕上げて、out（縦横が renderer の scale 倍、1 行 stride 画素）に書く
     pub fn finish(&mut self, renderer: &mut Renderer, seconds: f32, out: &mut [u32], stride: usize, scale: usize, workers: &impl Workers) {
-        let (width, height) = (renderer.width, renderer.height);
-        if (width / SMALL, height / SMALL) != (self.width, self.height) {
-            (self.width, self.height) = (width / SMALL, height / SMALL);
-            for image in [&mut self.small, &mut self.wide, &mut self.spare] {
-                image.resize(self.width * self.height, [0; 3]);
-            }
-            self.tonal.resize(width * height, 0);
-        }
-        self.shrink(&renderer.pixels);
+        self.develop(renderer, seconds, workers);
+        self.enlarge(renderer, out, stride, scale, workers);
+    }
+
+    // renderer の画素を、画面の色（0x00RRGGBB）に直す
+    pub fn develop(&mut self, renderer: &mut Renderer, seconds: f32, workers: &impl Workers) {
+        let (width, height, stride, cpu) = (renderer.width, renderer.height, renderer.stride(), renderer.cpu);
+        self.resize(width, height);
+        self.seed = self.seed.wrapping_mul(0x9E37_79B1).wrapping_add(0x85EB_CA6B);
+
+        let (across, _) = self.size;
+        let mut light = core::mem::take(&mut self.light);
+        let pixels = &renderer.pixels[..];
+        workers.each(light.chunks_mut(across * 4).enumerate().collect(), |(row, cells)| {
+            cpu.run(Shrink { pixels: &pixels[row * CELL * stride..], stride, width, height: (height - row * CELL).min(CELL), cells });
+        });
+        self.light = light;
         self.expose(seconds);
+        self.prepare(width);
         if self.glow {
-            self.glow();
+            let scale = self.scale();
+            cpu.run(Bleed { light: &self.light, size: self.size, halos: &mut self.halos, keep: &mut self.keep, bloom: self.look.bloom, scale });
+        } else {
+            self.keep.fill(0x7FFF_7FFF);
         }
-        self.seed = self.seed.wrapping_add(1);
-        let keep = ((1.0 - self.look.bloom) * 256.0) as u32;
-        self.kept = self.linear.map(|v| v as u32 * keep);
-        let mut tonal = core::mem::take(&mut self.tonal);
-        workers.each(tonal.chunks_mut(width * BAND).enumerate().collect(), |(band, lines)| {
-            for (i, line) in lines.chunks_mut(width).enumerate() {
-                let y = band * BAND + i;
-                let from = &renderer.pixels[y * width..][..width];
-                if self.glow { self.tone(y, from, line) } else { self.tone_plain(from, line) }
+
+        let post = &*self;
+        workers.each(renderer.pixels.chunks_mut(stride * BAND).enumerate().collect(), |(band, pixels)| {
+            cpu.run(Tone { post, top: band * BAND, width, height, stride, pixels });
+            if let Some(grade) = post.grade {
+                for (i, line) in pixels.chunks_mut(stride).enumerate() {
+                    grade.paint(&mut line[..width], band * BAND + i, width, height);
+                }
             }
         });
-        renderer.smooth(&mut tonal);
-        if let Some(grade) = self.grade {
-            workers.each(tonal.chunks_mut(width * BAND).enumerate().collect(), |(band, lines)| {
-                for (i, line) in lines.chunks_mut(width).enumerate() {
-                    grade.paint(line, band * BAND + i, width, height);
-                }
-            });
+    }
+
+    // 仕上げた画素を scale 倍にして out に書く
+    pub fn enlarge(&mut self, renderer: &Renderer, out: &mut [u32], stride: usize, scale: usize, workers: &impl Workers) {
+        let (width, height, own, cpu) = (renderer.width, renderer.height, renderer.stride(), renderer.cpu);
+        let line = |y: usize| &renderer.pixels[y * own..][..width];
+        if scale == 1 {
+            workers.each(out.chunks_mut(stride).take(height).enumerate().collect(), |(y, out)| out[..width].copy_from_slice(line(y)));
+            return;
         }
-        let cpu = renderer.cpu;
         let wide = width * scale;
         self.rows.resize(wide * 2 * height.div_ceil(BAND), 0);
         let smooth = self.smooth;
         workers.each(out.chunks_mut(stride * scale * BAND).zip(self.rows.chunks_mut(wide * 2)).enumerate().collect(), |(band, (lines, rows))| {
             let from = band * BAND;
+            let lines = lines.chunks_mut(stride * scale).zip(from..height);
             if !smooth {
                 let here = &mut rows[..wide];
-                for (line, lines) in tonal[from * width..].chunks_exact(width).zip(lines.chunks_mut(stride * scale)) {
-                    cpu.repeat(line, scale, here);
+                for (lines, y) in lines {
+                    cpu.repeat(line(y), scale, here);
                     lines.chunks_mut(stride).for_each(|out| out[..wide].copy_from_slice(here));
                 }
                 return;
             }
             let (mut above, mut here) = rows.split_at_mut(wide);
-            cpu.widen(&tonal[from.saturating_sub(1) * width..][..width], scale, above);
-            for (line, lines) in tonal[from * width..].chunks_exact(width).zip(lines.chunks_mut(stride * scale)) {
-                cpu.widen(line, scale, here);
+            cpu.widen(line(from.saturating_sub(1)), scale, above);
+            for (lines, y) in lines {
+                cpu.widen(line(y), scale, here);
                 for (i, out) in lines.chunks_mut(stride).enumerate() {
                     cpu.blend(above, here, ((i + 1) * 16 + scale / 2) / scale, &mut out[..wide]);
                 }
                 core::mem::swap(&mut above, &mut here);
             }
         });
-        self.tonal = tonal;
     }
 
-    fn shrink(&mut self, pixels: &[u32]) {
-        let (width, linear) = (self.width, &self.linear);
-        for (i, small) in self.small.iter_mut().enumerate() {
-            let (x, y) = (i % width * SMALL, i / width * SMALL);
-            let mut sum = [0u32; 3];
-            for dy in [0, 2] {
-                for p in pixels[(y + dy) * width * SMALL + x..][..SMALL].iter().step_by(2) {
-                    for (sum, shift) in sum.iter_mut().zip([16, 8, 0]) {
-                        *sum += linear[(p >> shift & 255) as usize] as u32;
-                    }
-                }
+    fn resize(&mut self, width: usize, height: usize) {
+        if self.grain.is_empty() || self.grained != self.look.grain {
+            self.grained = self.look.grain;
+            self.grain.resize(GRAIN * GRAIN * 2);
+            let grains = grains();
+            for (i, out) in self.grain.iter_mut().enumerate() {
+                let (x, y) = (i % (GRAIN * 2) % GRAIN, i / (GRAIN * 2));
+                let value = 128.0 + (grains[y * GRAIN + x] as f32 - 127.5) * self.grained;
+                *out = value.clamp(0.0, 255.0) as u32 * 0x0101_0101;
             }
-            *small = sum;
         }
+        let size = (width.div_ceil(CELL), height.div_ceil(CELL));
+        if size == self.size {
+            return;
+        }
+        self.size = size;
+        self.light.resize(size.0 * size.1 * 4);
+        self.keep.resize(size.0 * size.1 * 2);
+        self.halos.clear();
+        let mut size = size;
+        while self.halos.len() < 5 && size.0 > 2 && size.1 > 2 {
+            size = (size.0.div_ceil(2), size.1.div_ceil(2));
+            let mut cells = Aligned::default();
+            cells.resize(size.0 * size.1 * 4);
+            self.halos.push(Halo { size, cells });
+        }
+        self.across.resize(width);
     }
 
     // 画面の明るさに、目のように少しずつ慣れる
     fn expose(&mut self, seconds: f32) {
-        let unit = MAX / (LINEAR - 1) as f32;
         // 明るい窓に引っ張られすぎないよう、上を抑えて平均する
-        let top = (0.7 / unit * 4.0) as u32;
-        let sum: u64 = self.small.iter().map(|c| ((c[0] * 77 + c[1] * 154 + c[2] * 25) >> 8).min(top) as u64).sum();
-        let mean = sum as f32 * unit * 0.25 / (self.width * self.height) as f32;
-        let goal = (self.look.target / mean.max(0.01)).clamp(0.4, 4.0);
+        let sum: f32 = self.light.as_chunks::<4>().0.iter().map(|c| {
+            let [blue, green, red, _] = c.map(f32::from_bits);
+            (blue * 0.1 + green * 0.6 + red * 0.3).min(0.7)
+        }).sum();
+        let mean = sum / (self.size.0 * self.size.1) as f32;
+        let goal = (self.look.target / mean.max(0.01)).clamp(EXPOSURE.0, EXPOSURE.1);
         if self.exposure == 0.0 {
             self.exposure = goal;
         }
         self.exposure += (goal - self.exposure) * (seconds * 1.8).min(1.0);
-        if (self.exposure / self.toned.max(1e-6) - 1.0).abs() < 0.01 {
-            return;
+    }
+
+    // 色の値に掛けて、z / TOP にする割合（青、緑、赤）
+    fn scale(&self) -> [f32; 3] {
+        GAIN.map(|gain| libm::cbrtf(self.exposure * gain) / TOP)
+    }
+
+    // 横の位置ごとの、色に掛ける値を作る
+    fn prepare(&mut self, width: usize) {
+        let scale = self.scale();
+        let groups = self.across.as_chunks_mut::<4>().0;
+        let count = width / 4;
+        for (x, group) in groups.iter_mut().enumerate() {
+            let side = ((x as f32 + 0.5) / count as f32 - 0.5) * 2.0;
+            let gain = 1.0 - self.look.corner * 0.5 * side * side * side * side;
+            let [blue, green, red] = scale.map(|scale| (scale * gain * 32768.0).min(65535.0) as u32);
+            *group = [green << 16 | blue, red, green << 16 | blue, red];
         }
-        self.toned = self.exposure;
-        // 暗い所は青緑、明るい所は橙に寄せる
-        let grade = [(0.000, 1.04), (0.006, 1.0), (0.012, 0.93)];
-        for (tone, (lift, gain)) in self.tones.iter_mut().zip(grade) {
-            for (i, tone) in tone.iter_mut().enumerate() {
-                let v = film(i as f32 * unit * self.exposure * gain);
-                let v = libm::powf(v, 1.0 / 2.2);
-                *tone = ((v + lift * (1.0 - v)) * 255.0 + 0.5) as u8;
+    }
+}
+
+// 升の 1 行分の平均を求める
+struct Shrink<'a> {
+    pixels: &'a [u32],
+    stride: usize,
+    width: usize,
+    height: usize, // この升の行の中にある画素の行の数
+    cells: &'a mut [u32],
+}
+
+impl Job for Shrink<'_> {
+    type Out = ();
+    #[inline(always)]
+    fn run<L: Lanes>(self) {
+        let Shrink { pixels, stride, width, height, cells } = self;
+        assert!(cells.len() >= width.div_ceil(CELL) * 4 && pixels.len() >= (height - 1) * stride + width && width % 4 == 0);
+        cells.fill(0);
+        let cells = cells.as_mut_ptr();
+        // 上下の 2 行を先に平均する。3 乗して明るさに戻し、16 画素分（上下で 32）を足しても 16 ビットに収まるよう小さくする
+        let cube = |v: L::V| L::shr16::<4>(L::high16(L::high16(v, v), v));
+        let pairs = height.div_ceil(2);
+        for pair in 0..pairs {
+            let (a, b) = (pair * 2 * stride, (pair * 2 + 1).min(height - 1) * stride);
+            for x in (0..width).step_by(CELL) {
+                // 幅が升の半分しかなければ、同じ画素を 2 度使う
+                let next = if x + 4 < width { x + 4 } else { x };
+                unsafe {
+                    let four = |x: usize| {
+                        let v = L::mean8(L::load(pixels.as_ptr().add(a + x).cast()), L::load(pixels.as_ptr().add(b + x).cast()));
+                        L::add16(cube(L::low8(v, v)), cube(L::up8(v, v)))
+                    };
+                    let cell = cells.add(x / CELL * 4).cast::<u8>();
+                    L::store(cell, L::add16(L::load(cell), L::add16(four(x), four(next))));
+                }
             }
         }
-        self.plain = core::array::from_fn(|c| self.linear.map(|v| self.tones[c][v as usize]));
-    }
-
-    fn glow(&mut self) {
-        blur(&mut self.small, &mut self.spare, self.width, 2);
-        self.wide.copy_from_slice(&self.small);
-        blur(&mut self.wide, &mut self.spare, self.width, 8);
-        // 2 つの平均に bloom を掛けて、明るさの 256 倍にする（縮小した絵は 4 倍なので、256 / 4 / 2 を掛ける）
-        let part = (self.look.bloom * 32.0 * 256.0) as u32;
-        for (small, wide) in self.small.iter_mut().zip(&self.wide) {
-            for (s, w) in small.iter_mut().zip(wide) {
-                *s = (*s + *w) * part >> 8;
+        // 切り捨てた分の半分を戻す
+        let (zero, half) = (L::zero(), L::allf(pairs as f32 * 4.0));
+        let unit = L::allf(MAX * 16.0 / 65536.0 / (pairs * CELL) as f32);
+        for i in 0..width.div_ceil(CELL) {
+            unsafe {
+                let cell = cells.add(i * 4).cast::<u8>();
+                let sum = L::load(cell);
+                let sum = L::addf(L::small(L::low16(sum, zero)), L::small(L::up16(sum, zero)));
+                L::store(cell, L::mulf(L::addf(sum, half), unit));
             }
         }
     }
+}
 
-    fn tone_plain(&self, from: &[u32], to: &mut [u32]) {
-        let [red, green, blue] = &self.plain;
-        for (p, to) in from.iter().zip(to) {
-            *to = (red[(p >> 16 & 255) as usize] as u32) << 16 | (green[(p >> 8 & 255) as usize] as u32) << 8 | blue[(p & 255) as usize] as u32;
+// にじみ。明るさを半分ずつ縮めてから、広げながら足していく
+struct Bleed<'a> {
+    light: &'a [u32],
+    size: (usize, usize),
+    halos: &'a mut [Halo],
+    keep: &'a mut [u32],
+    bloom: f32,
+    scale: [f32; 3],
+}
+
+impl Job for Bleed<'_> {
+    type Out = ();
+    #[inline(always)]
+    fn run<L: Lanes>(self) {
+        let Bleed { light, size, halos, keep, bloom, scale } = self;
+        // 半径の小さい順の、足す割合。段が足りなければ、一番粗いものに寄せる
+        const SHARE: [f32; 5] = [0.24, 0.26, 0.22, 0.16, 0.12];
+        let read = |cells: &[u32], i: usize| unsafe { L::load(cells[i * 4..][..4].as_ptr().cast()) };
+        for i in 0..halos.len() {
+            let (done, rest) = halos.split_at_mut(i);
+            let (from, (wide, tall)) = done.last().map_or((light, size), |halo| (&halo.cells[..], halo.size));
+            let (to, (width, _)) = (&mut rest[0].cells, rest[0].size);
+            for (k, cell) in to.chunks_exact_mut(4).enumerate() {
+                let (x, y) = (k % width * 2, k / width * 2);
+                let (right, low) = ((x + 1).min(wide - 1), (y + 1).min(tall - 1));
+                let sum = L::addf(L::addf(read(from, y * wide + x), read(from, y * wide + right)), L::addf(read(from, low * wide + x), read(from, low * wide + right)));
+                unsafe { L::store(cell.as_mut_ptr().cast(), L::mulf(sum, L::allf(0.25))) };
+            }
+        }
+        // 縦横 2 倍に広げたときの (x, y) の値
+        let spread = |cells: &[u32], (width, height): (usize, usize), x: usize, y: usize| {
+            let near = |v: usize, size: usize| (v / 2, if v % 2 == 0 { (v / 2).saturating_sub(1) } else { (v / 2 + 1).min(size - 1) });
+            let ((x0, x1), (y0, y1)) = (near(x, width), near(y, height));
+            let row = |y: usize| L::addf(L::mulf(read(cells, y * width + x0), L::allf(0.75)), L::mulf(read(cells, y * width + x1), L::allf(0.25)));
+            L::addf(L::mulf(row(y0), L::allf(0.75)), L::mulf(row(y1), L::allf(0.25)))
+        };
+        let count = halos.len();
+        for i in (0..count).rev() {
+            let (fine, rough) = halos.split_at_mut(i + 1);
+            let Halo { size, cells } = &mut fine[i];
+            let width = size.0;
+            let share = if i + 1 == count { SHARE[i..].iter().sum() } else { SHARE[i] };
+            for (k, cell) in cells.chunks_exact_mut(4).enumerate() {
+                let mut v = L::mulf(read(cell, 0), L::allf(share));
+                if let Some(rough) = rough.first() {
+                    v = L::addf(v, spread(&rough.cells, rough.size, k % width, k / width));
+                }
+                unsafe { L::store(cell.as_mut_ptr().cast(), v) };
+            }
+        }
+        // 足した光で、暗い所がどれだけ残るか。DARK（色の値）を代表にして、その明るくなり方をほかの明るさにも使う
+        const DARK: f32 = 0.2;
+        let own = L::allf(DARK * DARK * DARK);
+        let scale = L::setf([scale[0], scale[1], scale[2], 0.0]);
+        let one = L::allf(1.0);
+        let whole = L::divf(L::allf(32767.0), L::subf(one, L::mulf(scale, L::allf(DARK))));
+        for (k, out) in keep.chunks_exact_mut(2).enumerate().take(size.0 * size.1) {
+            let glow = match halos.first() {
+                Some(halo) => spread(&halo.cells, halo.size, k % size.0, k / size.0),
+                None => L::zero(),
+            };
+            let shown = cbrt::<L>(L::addf(L::mulf(glow, L::allf(bloom / MAX)), own));
+            let left = L::maxf(L::mulf(L::subf(one, L::mulf(shown, scale)), whole), L::zero());
+            let left = L::whole(L::minf(left, L::allf(32767.0)));
+            unsafe { L::store8(out.as_mut_ptr().cast(), L::pack32(left, left)) };
         }
     }
+}
 
-    fn tone(&self, y: usize, from: &[u32], to: &mut [u32]) {
-        // 縮小した絵の上での縦の位置（256 倍）
-        let at = ((y as i32 * 2 - 3) * 32).clamp(0, (self.height as i32 - 1) * 256 - 1) as usize;
-        let (row, part) = (at >> 8, (at & 255) as u32);
-        let (a, b) = (&self.small[row * self.width..][..self.width], &self.small[(row + 1) * self.width..][..self.width]);
-        let glow = |x: usize| core::array::from_fn::<i32, 3, _>(|c| ((a[x][c] * (256 - part) + b[x][c] * part) >> 8) as i32);
-        let (linear, tones, grain) = (LINEAR - 1, [&self.tones[0][..LINEAR], &self.tones[1][..LINEAR], &self.tones[2][..LINEAR]], self.look.grain);
-        // 粒子は行ごとに違う種から始める
-        let mut seed = (self.seed.wrapping_mul(0x85EB_CA6B) ^ (y as u32 + 1).wrapping_mul(0x9E37_79B1)) | 1;
-        let mut here = glow(0);
-        for (x, (from, to)) in from.chunks_exact(SMALL).zip(to.chunks_exact_mut(SMALL)).enumerate() {
-            let next = glow((x + 1).min(self.width - 1));
-            // 4 画素の間は、直線でつなぐ
-            let step: [i32; 3] = core::array::from_fn(|c| (next[c] - here[c]) / SMALL as i32);
-            let mut add = here;
-            for (p, to) in from.iter().zip(to) {
-                seed ^= seed << 13;
-                seed ^= seed >> 17;
-                seed ^= seed << 5;
-                let grain = 2048 - 32 * grain + (seed & 63) * grain; // 0.5 を中心に明るさを揺らす
-                let channel = |c: usize, shift: u32| {
-                    let light = (self.kept[(p >> shift & 255) as usize] + add[c] as u32) >> 8;
-                    (tones[c][((light * grain >> 11) as usize).min(linear)] as u32) << shift
+// 帯の画素を、画面の色に直す
+struct Tone<'a> {
+    post: &'a Post,
+    top: usize,
+    width: usize,
+    height: usize,
+    stride: usize,
+    pixels: &'a mut [u32],
+}
+
+impl Job for Tone<'_> {
+    type Out = ();
+    #[inline(always)]
+    fn run<L: Lanes>(self) {
+        let Tone { post, top, width, height, stride, pixels } = self;
+        let (across, down) = post.size;
+        assert!(width % 4 == 0 && width <= across * CELL && post.across.len() >= width && post.keep.len() >= across * down * 2);
+        // 曲線の係数を、10 ビットの小数で持つ。最後の 2 は、8 ビットに直すときの四捨五入
+        let all = |v: [f32; 3]| {
+            let [blue, green, red] = v.map(|v| (v * 1024.0 + if v < 0.0 { -0.5 } else { 0.5 }) as i16 as u16 as i32);
+            L::set32([green << 16 | blue, red, green << 16 | blue, red])
+        };
+        let curve = CURVE.map(|c| all(LIFT.map(|lift| -c * (1.0 - lift))));
+        let white = all([1.0 + 2.0 / 1024.0; 3]);
+        let one = L::all16(32767);
+        let (grain, seed) = (&post.grain[..], post.seed);
+        for (i, line) in pixels.chunks_mut(stride).enumerate() {
+            let y = top + i;
+            if y >= height {
+                break;
+            }
+            let line = line[..width].as_mut_ptr();
+            let rise = ((y as f32 + 0.5) / height as f32 - 0.5) * 2.0;
+            let dim = L::all16(((1.0 - post.look.corner * 0.5 * rise * rise * rise * rise) * 65535.0) as u16 as i16);
+            // 粒子の模様は、1 枚ごとに違う所から始める
+            let noise = grain[((y + (seed >> 8) as usize) % GRAIN) * GRAIN * 2 + (seed >> 20) as usize % (GRAIN / 4) * 4..][..GRAIN].as_ptr();
+            // 上下の升の間での位置
+            let at = (y * 2 + 1) as i32 * 16 / CELL as i32 - 16; // 32 で 1 升
+            let above = (at.max(0) / 32) as usize;
+            let part = if at < 0 { 0 } else { at % 32 };
+            let part = L::all16((part * 1024) as i16);
+            let (above, below) = (&post.keep[above * across * 2..][..across * 2], &post.keep[(above + 1).min(down - 1) * across * 2..][..across * 2]);
+            unsafe {
+                let cell = |i: usize| {
+                    let (a, b) = (L::load8(above.as_ptr().add(i * 2).cast()), L::load8(below.as_ptr().add(i * 2).cast()));
+                    L::add16(a, L::mulr16(L::sub16(b, a), part))
                 };
-                *to = channel(0, 16) | channel(1, 8) | channel(2, 0);
-                add = [add[0] + step[0], add[1] + step[1], add[2] + step[2]];
+                let group = |x: usize, keep0: L::V, keep1: L::V| {
+                    let p = L::load_a(line.add(x).cast());
+                    let noise = L::load_a(noise.add(x % GRAIN).cast());
+                    let scale = L::high16(L::load_a(post.across.as_ptr().add(x).cast()), dim);
+                    let half = |v: L::V, keep: L::V| {
+                        let t = L::mulr16(L::subs16(one, L::high16(v, scale)), keep);
+                        let sum = L::add16(L::mulr16(curve[4], t), curve[3]);
+                        let sum = L::add16(L::mulr16(sum, t), curve[2]);
+                        let sum = L::add16(L::mulr16(sum, t), curve[1]);
+                        let sum = L::add16(L::mulr16(sum, t), curve[0]);
+                        L::sar16::<2>(L::add16(L::mulr16(sum, t), white))
+                    };
+                    L::store_a(line.add(x).cast(), L::pack16(half(L::low8(noise, p), keep0), half(L::up8(noise, p), keep1)));
+                };
+                // 升の真ん中から次の升の真ん中までの 8 画素を、直線でつなぐ
+                let mut here = cell(0);
+                let first = L::low64(here, here);
+                group(0, first, first);
+                for i in 0..across - 1 {
+                    let next = cell(i + 1);
+                    let step = L::sar16::<3>(L::sub16(next, here));
+                    let start = L::add16(here, L::sar16::<1>(step));
+                    let start = L::low64(start, L::add16(start, step));
+                    let two = L::add16(step, step);
+                    let two = L::low64(two, two);
+                    let (b, c) = (L::add16(start, two), L::add16(two, two));
+                    group(i * CELL + 4, start, b);
+                    group(i * CELL + 8, L::add16(start, c), L::add16(b, c));
+                    here = next;
+                }
+                if width % CELL == 0 {
+                    let last = L::low64(here, here);
+                    group(width - 4, last, last);
+                }
             }
-            here = next;
         }
     }
 }
 
-// 横と縦に、幅 radius * 2 + 1 の平均を 2 回ずつかける
-fn blur(image: &mut [[u32; 3]], spare: &mut [[u32; 3]], width: usize, radius: usize) {
-    for _ in 0..2 {
-        for (from, to) in image.chunks_exact(width).zip(spare.chunks_exact_mut(width)) {
-            average(from, to, 0, 1, width, radius);
+// 粒子の模様。近くに同じ明るさが集まらないように散らした、0〜255 の値。上下左右がつながる
+fn grains() -> Vec<u8> {
+    let mut seed = 0x2545_F491u32;
+    let mut values: Vec<f32> = (0..GRAIN * GRAIN).map(|_| {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed as f32
+    }).collect();
+    let mut order: Vec<u16> = (0..(GRAIN * GRAIN) as u16).collect();
+    for round in 0..4 {
+        // 値を順位に直して、全部の明るさが同じ数だけ出るようにする
+        order.sort_by(|a, b| values[*a as usize].total_cmp(&values[*b as usize]));
+        for (rank, i) in order.iter().enumerate() {
+            values[*i as usize] = rank as f32;
         }
-        for x in 0..width {
-            average(spare, image, x, width, spare.len() / width, radius);
+        if round == 3 {
+            break;
+        }
+        // まわりの平均を引く
+        let old = values.clone();
+        for (i, value) in values.iter_mut().enumerate() {
+            let (x, y) = (i % GRAIN, i / GRAIN);
+            let mut sum = 0.0;
+            for (dy, row) in [[1.0, 2.0, 3.0, 2.0, 1.0], [2.0, 5.0, 8.0, 5.0, 2.0], [3.0, 8.0, 0.0, 8.0, 3.0], [2.0, 5.0, 8.0, 5.0, 2.0], [1.0, 2.0, 3.0, 2.0, 1.0f32]].iter().enumerate() {
+                for (dx, weight) in row.iter().enumerate() {
+                    sum += old[(y + dy + GRAIN - 2) % GRAIN * GRAIN + (x + dx + GRAIN - 2) % GRAIN] * weight;
+                }
+            }
+            *value -= sum / 84.0;
         }
     }
-}
-
-fn average(from: &[[u32; 3]], to: &mut [[u32; 3]], start: usize, step: usize, count: usize, radius: usize) {
-    let at = |i: isize| from[start + i.clamp(0, count as isize - 1) as usize * step];
-    let r = radius as isize;
-    let mut sum = [0u32; 3];
-    for i in -r..=r {
-        let v = at(i);
-        (0..3).for_each(|c| sum[c] += v[c]);
-    }
-    let scale = ((1u64 << 32) / (radius as u64 * 2 + 1)) + 1; // 割り算の代わりに掛ける
-    for i in 0..count as isize {
-        to[start + i as usize * step] = sum.map(|v| (v as u64 * scale >> 32) as u32);
-        let (add, sub) = (at(i + r + 1), at(i - r));
-        (0..3).for_each(|c| sum[c] = sum[c] + add[c] - sub[c]);
-    }
+    values.iter().map(|rank| (*rank / (GRAIN * GRAIN / 256) as f32) as u8).collect()
 }

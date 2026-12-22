@@ -1,4 +1,5 @@
 // 明るさの 8 ビットへの詰め方。暗い所に多く割り当てるため、3 乗根で持つ
+use crate::lanes::Lanes;
 use crate::math::{Vec3, v3};
 
 pub const MAX: f32 = 4.0; // 8 ビットで表せる一番明るい値
@@ -18,6 +19,14 @@ pub fn encode(value: f32) -> u8 {
 pub fn decode(value: u8) -> f32 {
     let v = value as f32 / 255.0;
     v * v * v * MAX
+}
+
+// 4 つまとめて 3 乗根。ビットの並びから見当をつけ、ニュートン法を 1 回（誤差は 0.1% ほど）
+#[inline(always)]
+pub(crate) fn cbrt<L: Lanes>(v: L::V) -> L::V {
+    let third = L::allf(1.0 / 3.0);
+    let guess = L::add32(L::whole(L::mulf(L::small(v), third)), L::all32(709_921_077));
+    L::addf(L::mulf(guess, L::allf(2.0 / 3.0)), L::divf(L::mulf(v, third), L::mulf(guess, guess)))
 }
 
 pub fn pack(color: Vec3) -> u32 {
@@ -59,19 +68,4 @@ fn unit(place: u32) -> f32 {
 pub fn expand(color: u32) -> [f32; 3] {
     let unit = unit(color >> 27);
     [18, 9, 0].map(|shift| (color >> shift & 511) as f32 * unit)
-}
-
-// 明るさ（1/2^24 刻みの整数）から表を引くときの番号。上の 1 のビットの位置と、その下の 8 ビットで決まる
-pub(crate) fn slot(v: i64) -> usize {
-    let v = v.clamp(1 << 4, 1 << 26) as u32;
-    let high = 31 - v.leading_zeros();
-    let low = if high >= 8 { v >> (high - 8) } else { v << (8 - high) } & 255;
-    (high << 8 | low) as usize
-}
-
-pub(crate) const SLOTS: usize = 27 << 8;
-
-// slot の番号に当たる明るさ（区切りの真ん中）
-pub(crate) fn slot_value(slot: usize) -> f32 {
-    ((256 + (slot & 255)) as f32 + 0.5) * libm::powf(2.0, (slot >> 8) as f32 - 32.0)
 }
