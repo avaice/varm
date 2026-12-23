@@ -778,7 +778,9 @@ mod tests {
             assert_eq!(caster.is_some(), i == 0, "{i}"); // 日陰に立つ物の影は、調べる前にやめる
             if let Some(mut caster) = caster {
                 caster.add(&shapes[i], &Bone::new(Vec3::default(), 0.0, 0.0), None);
-                caster.cast(&mut renderer, &camera);
+                let mut shades = Vec::new();
+                caster.cast(&mut shades);
+                shades.iter().for_each(|shade| renderer.shade(&camera, shade));
             }
         }
         // 床の点 p から向き dir に、箱 i を広げたり縮めたりしたものがあるか
