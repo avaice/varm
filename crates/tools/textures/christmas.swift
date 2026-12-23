@@ -479,44 +479,7 @@ tile("xm_counter", 512, 1.0, bump: 0.5) { u, v, _ in
     return c
 }
 
-// 教会の赤い砂岩の切石積み。#81 #82：赤い砂岩（鉄分）、段の高さ 40 cm（資料なし）、目地 約 8 mm。2.4 m に 6 段。雨だれの汚れ
-let sandRows: [[Double]] = (0..<6).map { cuts(2.4, 0.45, 1.1, 800 + $0) }
-tile("xm_sandstone", 1024, 2.4, bump: 1.1) { u, v, _ in
-    let X = u * 2.4
-    let row = min(5, Int(v * 6)), fy = v * 6 - Double(row)
-    let edges = sandRows[row]
-    let k = cutIndex(edges, X)
-    let w = edges[k + 1] - edges[k]
-    let fxm = X - edges[k]
-    let id = hash(k, row, 91), id2 = hash(k, row, 92)
-    var c = Color(142, 88, 74).mix(Color(158, 100, 82), id)
-    if id2 > 0.8 { c = c.mix(Color(124, 78, 68), 0.6) }
-    if id2 < 0.1 { c = c.mix(Color(170, 130, 98), 0.4) }
-    // 層（横の筋）と粒
-    c = c * (0.95 + 0.1 * noise2(u, v, 6, 110, 93))
-    c = c * (0.88 + 0.24 * cloud(u, v, 14, 94, 4))
-    let sp = speck(u, v, 1024, 95)
-    if sp > 0.85 { c = c * 1.14 } else if sp < 0.15 { c = c * 0.8 }
-    // 石の縁の面取り
-    let e = min(min(fxm, w - fxm), min(fy, 1 - fy) * 0.4)
-    c = c * (0.8 + 0.22 * smooth(0.004, 0.03, e))
-    // 雨だれ：縦の筋が、段の下側ほど濃い
-    let streak = noise2(u, v, 220, 3, 96) * (0.6 + 0.4 * cloud(u, v, 8, 90, 2))
-    let drip = smooth(0.5, 0.8, streak) * (0.2 + 0.8 * fy * fy)
-    c = mixc(c, Color(70, 58, 52), 0.3 * drip)
-    // 黒ずみと緑の苔のしみ
-    let dirt = smooth(0.6, 0.8, cloud(u, v, 5, 97, 3))
-    c = mixc(c, Color(72, 64, 58), 0.4 * dirt)
-    let moss = smooth(0.72, 0.86, cloud(u, v, 9, 98, 3)) * fy
-    c = mixc(c, Color(74, 82, 56), 0.35 * moss)
-    // 目地：灰色がかった石灰モルタル。段の下に影
-    let jx = min(fxm, w - fxm) < 0.0042
-    let jy = fy * 0.4 < 0.0042 || (1 - fy) * 0.4 < 0.0042
-    if jx || jy {
-        return Color(168, 148, 130) * (0.8 + 0.3 * cloud(u, v, 40, 99, 2)) * (jy && fy < 0.5 ? 0.8 : 1.0)
-    }
-    return c
-}
+// 教会の砂岩、屋根、扉、教会の窓、屋台の売り場は、altstadt.py と markt.py が描く。家の壁の灯りの窓も、altstadt.py が描き足す
 
 // ---- 家の壁 ----
 // 6.4 m 四方：階高 3.2 m × 2 階、窓 2 列（間隔 3.2 m）。窓 1.2×1.6 m 程度（資料なし）。#84 #85 #87

@@ -26,8 +26,8 @@ fn halve(from: &Grid) -> Grid {
     Grid { width, height, light }
 }
 
-// stained は、light に汚れを掛けたもの。汚れがなければ None
-pub fn pack(face: &Face, light: Grid, stained: Option<Grid>, blocks: &mut Vec<u32>, out: &mut Vec<u32>) {
+// stained は、light に汚れを掛けたもの。汚れがなければ None。shown は、まとまりごとの、見えることがあるか。見えない所は、一番粗くする
+pub fn pack(face: &Face, light: Grid, stained: Option<Grid>, shown: &[bool], blocks: &mut Vec<u32>, out: &mut Vec<u32>) {
     let cover = Cover::new(face);
     let shrink = |grid: Grid| {
         let mut levels = vec![grid];
@@ -40,7 +40,7 @@ pub fn pack(face: &Face, light: Grid, stained: Option<Grid>, blocks: &mut Vec<u3
     for row in 0..tall.div_ceil(BLOCK) {
         for column in 0..wide.div_ceil(BLOCK) {
             let near = |shift: u32| close(&clean, &cover, shift, column, row, ROUGH) && stained.as_ref().is_none_or(|stained| close(stained, &cover, shift, column, row, STAIN));
-            let shift = (0..=SHIFTS).rev().find(|shift| *shift == 0 || near(*shift)).unwrap();
+            let shift = (0..=SHIFTS).rev().find(|shift| *shift == 0 || !shown[row * wide.div_ceil(BLOCK) + column] || near(*shift)).unwrap();
             let level = &levels[shift as usize];
             blocks.push((out.len() / 3) as u32 * 8 | shift);
             let first = |at: usize| at * BLOCK >> shift;

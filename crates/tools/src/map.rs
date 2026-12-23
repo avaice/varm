@@ -637,10 +637,11 @@ mod tests {
             Some(Grid { width, height, light: vec![[v3(1.0, 1.0, 1.0); 3]; width * height] })
         }).collect();
         level.wear = 0.0;
-        assert!(Tracer::new(&level, vec![]).wear(&grids).iter().all(Option::is_none));
+        let shown: Vec<Vec<bool>> = level.parts.iter().map(|part| { let (wide, tall) = varm::baked::blocks(&part.face); vec![true; wide * tall] }).collect();
+        assert!(Tracer::new(&level, vec![]).wear(&grids, &shown).iter().all(Option::is_none));
         level.wear = 1.0;
         let (mut beside, mut open) = ((0.0, 0), (0.0, 0));
-        for (part, grid) in level.parts.iter().zip(Tracer::new(&level, vec![]).wear(&grids)) {
+        for (part, grid) in level.parts.iter().zip(Tracer::new(&level, vec![]).wear(&grids, &shown)) {
             let (face, grid) = (&part.face, grid.unwrap());
             for (i, light) in grid.light.iter().enumerate() {
                 let v = light[0];
@@ -757,17 +758,23 @@ mod tests {
         painted(level, vec![Coat { mean: v3(white, white, white), shine: None }; 2], samples)
     }
 
+    // 人のいる側に出ている面の、光のまとまりを、全部見えることにする
+    fn shown(level: &Level, tracer: &Tracer) -> Vec<Vec<bool>> {
+        level.parts.iter().zip(tracer.open()).map(|(part, open)| { let (wide, tall) = varm::baked::blocks(&part.face); vec![true; if open { wide * tall } else { 0 }] }).collect()
+    }
+
     fn painted(level: Level, coats: Vec<Coat>, samples: usize) -> Scene {
         let (grids, air) = {
             let tracer = Tracer::new(&level, coats);
             let glow = tracer.glow();
-            (tracer.bake(&glow, samples), crate::air::bake(&tracer, &glow, 1))
+            let shown = shown(&level, &tracer);
+            (tracer.bake(&glow, samples, &shown).into_iter().zip(shown).collect::<Vec<_>>(), crate::air::bake(&tracer, &glow, 1))
         };
         let (mut faces, mut blocks, mut points) = (vec![], vec![], vec![]);
-        for (part, grid) in level.parts.into_iter().zip(grids) {
+        for (part, (grid, shown)) in level.parts.into_iter().zip(grids) {
             let Some(grid) = grid else { continue };
             let first = blocks.len();
-            pack(&part.face, grid, None, &mut blocks, &mut points);
+            pack(&part.face, grid, None, &shown, &mut blocks, &mut points);
             faces.push(Face { light: first, ..part.face });
         }
         let texture = || Texture::new((4, 4), 1.0, Skin::default(), (0..16u8).map(|i| [i * 15, i * 9, i * 3]));

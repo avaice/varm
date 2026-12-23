@@ -174,6 +174,7 @@ impl Job for Half<'_> {
 pub const MAX_FACES: usize = 0x7FFE; // 描画で、面の番号を 15 ビットで持つ。上の 2 つは、空と、描かない所に使う
 pub const MAX_LENGTH: f32 = 200.0; // 面の一辺（m）
 
+#[derive(Clone)]
 pub struct Face {
     pub points: Vec<Vec3>,
     pub normal: Vec3,
@@ -190,6 +191,7 @@ pub struct Face {
 }
 
 // 当たり判定に使う凸の立体。点 p が中にあるのは、全部の面で normal · p < distance のとき
+#[derive(Clone)]
 pub struct Solid {
     pub planes: Vec<(Vec3, f32)>,
     pub min: Vec3,

@@ -1,15 +1,17 @@
 // マップの光を焼いて、ゲームが読むファイルにする
 //   bake <マップ.json> <出力.bin> [--samples 数]
 //   bake <マップ.json> <焼いてあるファイル.bin> --air    空気の明るさだけを焼き直す
+use varm::baked::blocks;
 use varm::dome;
 use varm::scene::{Face, MAX_FACES, Scene, Vis};
 use varm_tools::{air, clouds, map, pack::pack, texture, trace::{Tracer, stage}, vis};
+use std::mem::take;
 use std::path::Path;
 
-// 焼く時間のうち、面の粗い明るさ、面の光、空気の明るさが、ここまでに終わる。残りは見える面。空の絵は、その前に作る
-const GLOW_PART: f32 = 0.05;
-const LIGHT_PART: f32 = 0.50;
-const AIR_PART: f32 = 0.60;
+// 焼く時間のうち、見える面、面の粗い明るさ、面の光が、ここまでに終わる。残りは空気の明るさ。空の絵は、その前に作る
+const VIS_PART: f32 = 0.30;
+const GLOW_PART: f32 = 0.35;
+const LIGHT_PART: f32 = 0.90;
 
 fn main() {
     if let Err(error) = bake() {
@@ -42,38 +44,43 @@ fn bake() -> Result<(), String> {
         return std::fs::write(out, data).map_err(|e| e.to_string());
     }
     let sky = clouds::picture(&clouds::weather(&level, Path::new(input)), samples < 24);
+    let (attack, defend, sites, links) = (take(&mut level.attack), take(&mut level.defend), take(&mut level.sites), take(&mut level.links));
     let tracer = Tracer::new(&level, coats);
 
-    stage(0.0, GLOW_PART);
-    let glows = tracer.glow();
-    stage(GLOW_PART, LIGHT_PART);
-    let grids = tracer.bake(&glows, samples);
-    let worn = tracer.wear(&grids);
-    stage(LIGHT_PART, AIR_PART);
-    let air = air::bake(&tracer, &glows, samples);
-
-    let (mut blocks, mut points) = (Vec::new(), Vec::new());
-    let (mut faces, mut solids) = (Vec::new(), Vec::new());
-    for ((part, grid), worn) in level.parts.into_iter().zip(grids).zip(worn) {
-        let Some(grid) = grid else { continue };
-        let first = blocks.len();
-        pack(&part.face, grid, worn, &mut blocks, &mut points);
-        faces.push(Face { light: first, ..part.face });
-        solids.push(part.solid);
-    }
+    // 先に、目の届く所を調べる。届かない所の光は、焼かずに粗く済ませる
+    stage(0.0, VIS_PART);
+    let open = tracer.open();
+    let parts = || level.parts.iter().zip(&open).filter(|(_, open)| **open).map(|(part, _)| part);
+    let faces: Vec<Face> = parts().map(|part| part.face.clone()).collect();
     if faces.len() > MAX_FACES {
         return Err(format!("面が多すぎます（{}。{MAX_FACES} まで）", faces.len()));
     }
-    level.solids.truncate(level.solids.len() - level.loose);
-    let mut scene = Scene { sun: level.sun, sky: level.sky, attack: level.attack, defend: level.defend, sites: level.sites, links: level.links, textures, faces, solids: level.solids, blocks, points, vis: Vis::default(), index: Default::default(), sunlit: Default::default(), minimap: None, dome: vec![], air: air.into() };
-    stage(AIR_PART, 1.0);
-    scene.vis = vis::bake(&scene, &solids);
+    let solids = level.solids[..level.solids.len() - level.loose].to_vec();
+    let mut scene = Scene { sun: level.sun, sky: level.sky, attack, defend, sites, links, textures, faces, solids, blocks: vec![], points: vec![], vis: Vis::default(), index: Default::default(), sunlit: Default::default(), minimap: None, dome: vec![], air: Default::default() };
+    let (vis, near) = vis::bake(&scene, &parts().map(|part| part.solid).collect::<Vec<_>>());
+    scene.vis = vis;
+    let mut near = near.into_iter();
+    let shown: Vec<Vec<bool>> = level.parts.iter().zip(&open).map(|(part, open)| { let (wide, tall) = blocks(&part.face); near.by_ref().take(if *open { wide * tall } else { 0 }).collect() }).collect();
+
+    stage(VIS_PART, GLOW_PART);
+    let glows = tracer.glow();
+    stage(GLOW_PART, LIGHT_PART);
+    let grids = tracer.bake(&glows, samples, &shown);
+    let worn = tracer.wear(&grids, &shown);
+    let lights = grids.into_iter().zip(worn).zip(&shown).filter_map(|((grid, worn), shown)| Some((grid?, worn, shown)));
+    for (face, (grid, worn, shown)) in scene.faces.iter_mut().zip(lights) {
+        face.light = scene.blocks.len();
+        pack(face, grid, worn, shown, &mut scene.blocks, &mut scene.points);
+    }
+    stage(LIGHT_PART, 1.0);
+    scene.air = air::bake(&tracer, &glows, samples).into();
     eprintln!();
     let data = [scene.write(texture::pack), scene.air.tail(), dome::tail(&sky)].concat();
     if let Some(folder) = Path::new(out).parent() {
         std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
     }
     std::fs::write(out, &data).map_err(|e| e.to_string())?;
-    println!("{out}: {} 面, {} KB（光 {} KB、見える面 {} KB）", scene.faces.len(), data.len() / 1024, scene.points.len() * 4 / 1024, scene.vis.bits.len() * 4 / 1024);
+    let (all, seen) = (shown.iter().map(Vec::len).sum::<usize>(), shown.iter().flatten().filter(|shown| **shown).count());
+    println!("{out}: {} 面, {} KB（光 {} KB、見える面 {} KB、目の届く所 {} %）", scene.faces.len(), data.len() / 1024, scene.points.len() * 4 / 1024, scene.vis.bits.len() * 4 / 1024, seen * 100 / all.max(1));
     Ok(())
 }

@@ -15,6 +15,11 @@ pub fn cells(length: f32) -> usize {
     (libm::ceilf(length * CELLS as f32 - 1e-3) as usize).max(1)
 }
 
+// 面のまとまりの、横と縦の数
+pub fn blocks(face: &Face) -> (usize, usize) {
+    (cells(face.width).div_ceil(BLOCK), cells(face.height).div_ceil(BLOCK))
+}
+
 // 点の間隔 1 << shift のまとまりに並ぶ点の数。at はまとまりの番号
 pub fn points(cells: usize, at: usize, shift: u32) -> usize {
     (cells - at * BLOCK).min(BLOCK).div_ceil(1 << shift) + 1

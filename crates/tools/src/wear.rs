@@ -1,6 +1,6 @@
 // 汚れとむら。焼いた光に掛けて、並べて貼る模様の繰り返しを目立たなくする。描くときの手間は増えない
 use crate::level::Round;
-use crate::trace::{Grid, Tracer, normal, spread_work};
+use crate::trace::{Grid, Tracer, normal, spread_work, wanted};
 use varm::baked::CELLS;
 use varm::math::{Vec3, v3};
 use varm::scene::Face;
@@ -44,8 +44,8 @@ struct Crest {
 }
 
 impl Tracer<'_> {
-    // grids（level.parts の順）の光に、汚れとむらを掛けたもの
-    pub fn wear(&self, grids: &[Option<Grid>]) -> Vec<Option<Grid>> {
+    // grids（level.parts の順）の光に、汚れとむらを掛けたもの。shown は bake と同じ
+    pub fn wear(&self, grids: &[Option<Grid>], shown: &[Vec<bool>]) -> Vec<Option<Grid>> {
         let amount = self.level.wear;
         if amount <= 0.0 {
             return grids.iter().map(|_| None).collect();
@@ -61,6 +61,9 @@ impl Tracer<'_> {
             let gloss = self.level.settings(part.face.texture).map_or(0.0, |material| material.gloss);
             let amount = amount * ((0.5 - gloss) / 0.35).clamp(0.0, 1.0);
             (0..width).map(|x| {
+                if !wanted(&part.face, &shown[index], x, y) {
+                    return WHITE;
+                }
                 let p = self.place(&part.face, x as f32, y as f32);
                 WHITE + (self.shade(p, normal(part, p), y as f32 / CELLS as f32, crests[index][x]) - WHITE) * amount
             }).collect::<Vec<Vec3>>()

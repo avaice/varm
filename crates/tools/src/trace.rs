@@ -2,7 +2,7 @@
 use crate::bvh::{Ray, Tree};
 use crate::level::{Level, Part};
 use crate::shine::{Coat, Pieces};
-use varm::baked::{CELLS, cells};
+use varm::baked::{BLOCK, CELLS, blocks, cells};
 use varm::light::{BASIS, SPREAD};
 use varm::math::{Vec3, v3};
 use varm::scene::{Face, Solid};
@@ -276,6 +276,27 @@ impl<'a> Tracer<'a> {
         (n, BASIS.map(|b| frame[0] * b.x + frame[1] * b.y + frame[2] * b.z))
     }
 
+    // 面の点 (x, y) の場所と、そのまわりに立体に埋まった所があるか。人のいる側から見えない点は None
+    fn dot(&self, face: &Face, cover: &Cover, x: usize, y: usize) -> Option<(Vec3, bool)> {
+        let p = self.place(face, x as f32, y as f32);
+        if !self.level.playable(p) || !cover.near(x, y, 2.0) {
+            return None;
+        }
+        let corners = [(-0.5, -0.5), (0.5, -0.5), (-0.5, 0.5), (0.5, 0.5)].map(|(dx, dy)| self.place(face, x as f32 + dx, y as f32 + dy));
+        let (min, max) = corners.iter().fold((p, p), |(a, b), c| (v3(a.x.min(c.x), a.y.min(c.y), a.z.min(c.z)), v3(b.x.max(c.x), b.y.max(c.y), b.z.max(c.z))));
+        let crowded = self.crowded(min, max);
+        (!crowded || !self.inside(p)).then_some((p, crowded))
+    }
+
+    // 面ごとの、人のいる側に出ている点が 1 つでもあるか。なければ、その面は捨てる
+    pub fn open(&self) -> Vec<bool> {
+        spread_work(&(0..self.level.parts.len()).collect::<Vec<_>>(), |index| {
+            let face = &self.level.parts[*index].face;
+            let cover = Cover::new(face);
+            (0..=cells(face.height)).any(|y| (0..=cells(face.width)).any(|x| self.dot(face, &cover, x, y).is_some()))
+        })
+    }
+
     // 面 index（点は size の並び）の、(left, top) から TILE 四方の点に直接届く光を、行の順に返す。見えない点は None
     fn sharp(&self, index: usize, size: (usize, usize), (left, top): (usize, usize), samples: usize) -> Vec<Option<Light>> {
         let part = &self.level.parts[index];
@@ -287,16 +308,7 @@ impl<'a> Tracer<'a> {
         let list = || (from.1..to.1).flat_map(|y| (from.0..to.0).map(move |x| (x, y)));
         let cover = Cover::new(face);
         // 点の場所と、そのまわりに立体に埋まった所があるか
-        let dots: Vec<Option<(Vec3, bool)>> = list().map(|(x, y)| {
-            let p = self.place(face, x as f32, y as f32);
-            if !self.level.playable(p) || !cover.near(x, y, 2.0) {
-                return None;
-            }
-            let corners = [(-0.5, -0.5), (0.5, -0.5), (-0.5, 0.5), (0.5, 0.5)].map(|(dx, dy)| self.place(face, x as f32 + dx, y as f32 + dy));
-            let (min, max) = corners.iter().fold((p, p), |(a, b), c| (v3(a.x.min(c.x), a.y.min(c.y), a.z.min(c.z)), v3(b.x.max(c.x), b.y.max(c.y), b.z.max(c.z))));
-            let crowded = self.crowded(min, max);
-            (!crowded || !self.inside(p)).then_some((p, crowded))
-        }).collect();
+        let dots: Vec<Option<(Vec3, bool)>> = list().map(|(x, y)| self.dot(face, &cover, x, y)).collect();
         // 点のまわりの、隣の点との間の半分までを、まんべんなく count か所調べるときの、i 番目の場所
         let near = |(x, y): (usize, usize), (p, crowded): (Vec3, bool), i: usize, count: usize| {
             let (dx, dy) = ((i as f32 + 0.5) / count as f32 - 0.5, (i as f32 * 0.618_034 + 0.25).fract() - 0.5);
@@ -348,14 +360,15 @@ impl<'a> Tracer<'a> {
         sum.settle()
     }
 
-    // 全部の面を焼く。glows は、glow で求めた粗い明るさ。どの点も見えない面は None
-    pub fn bake(&self, glows: &[Glow], samples: usize) -> Vec<Option<Grid>> {
+    // 全部の面を焼く。glows は、glow で求めた粗い明るさ。
+    // shown は、面ごとの、光のまとまりが見えることがあるか。見えない所は、粗い明るさをそのまま使う。空なら、その面は焼かない
+    pub fn bake(&self, glows: &[Glow], samples: usize, shown: &[Vec<bool>]) -> Vec<Option<Grid>> {
         let span = *SPAN.lock().unwrap();
         let part = |from: f32, to: f32| stage(span.0 + (span.1 - span.0) * from, span.0 + (span.1 - span.0) * to);
         part(0.0, SHARP_PART);
         let mut faces: Vec<Work> = self.level.parts.iter().map(|part| Work::new(cells(part.face.width) + 1, cells(part.face.height) + 1)).collect();
         // 直接の光は、細い影を逃さないよう全部の点で調べる
-        let tiles: Vec<(usize, usize, usize)> = faces.iter().enumerate().flat_map(|(i, work)| (0..work.height).step_by(TILE).flat_map(move |y| (0..work.width).step_by(TILE).map(move |x| (i, x, y)))).collect();
+        let tiles: Vec<(usize, usize, usize)> = faces.iter().enumerate().flat_map(|(i, work)| (0..work.height).step_by(TILE).flat_map(move |y| (0..work.width).step_by(TILE).map(move |x| (i, x, y)))).filter(|(i, x, y)| wanted(&self.level.parts[*i].face, &shown[*i], *x, *y)).collect();
         let done = spread_work(&tiles, |&(index, x, y)| self.sharp(index, (faces[index].width, faces[index].height), (x, y), samples));
         for ((index, x, y), lights) in tiles.iter().zip(done) {
             let work = &mut faces[*index];
@@ -382,12 +395,27 @@ impl<'a> Tracer<'a> {
             spots = faces.iter_mut().enumerate().flat_map(|(i, work)| work.refine(loose).into_iter().map(move |at| (i, at))).collect();
         }
         part(SOFT_PART, 1.0);
-        let faces: Vec<Mutex<Option<Work>>> = faces.into_iter().map(|work| Mutex::new(Some(work))).collect();
-        spread_work(&faces, |work| work.lock().unwrap().take().unwrap().finish())
+        let faces: Vec<(usize, Mutex<Option<Work>>)> = faces.into_iter().map(|work| Mutex::new(Some(work))).enumerate().collect();
+        spread_work(&faces, |(index, work)| {
+            let (work, face, shown) = (work.lock().unwrap().take().unwrap(), &self.level.parts[*index].face, &shown[*index]);
+            (!shown.is_empty()).then(|| work.finish(&glows[*index], |x, y| wanted(face, shown, x, y)))
+        })
     }
 }
 
 type Light = [Vec3; 3];
+
+// (x, y) の点を含む TILE 四方のどこかが、見えるまとまりに入るか
+pub(crate) fn wanted(face: &Face, shown: &[bool], x: usize, y: usize) -> bool {
+    const { assert!(TILE == BLOCK) };
+    if shown.is_empty() {
+        return false;
+    }
+    // まとまりの境目の点は、両側のまとまりが使う
+    let (wide, tall) = blocks(face);
+    let near = |at: usize, count: usize| [(at / BLOCK).min(count - 1), (at / BLOCK).saturating_sub(1).min(count - 1)];
+    near(y, tall).into_iter().any(|y| near(x, wide).into_iter().any(|x| shown[y * wide + x]))
+}
 
 fn seed(index: usize, x: usize, y: usize) -> Random {
     Random::new((index as u64) << 32 ^ (y as u64) << 16 ^ x as u64)
@@ -574,16 +602,26 @@ impl Work {
         wanted
     }
 
-    fn finish(self) -> Option<Grid> {
+    // wanted でない点は焼いていないので、粗い明るさを使う
+    fn finish(self, glow: &Glow, wanted: impl Fn(usize, usize) -> bool) -> Grid {
         let Work { width, height, sharp, soft, .. } = self;
         let mut valid: Vec<bool> = sharp.iter().map(Option::is_some).collect();
-        if !valid.contains(&true) {
-            return None;
-        }
         let soft = blur(&soft.into_iter().map(Option::unwrap_or_default).collect::<Vec<_>>(), &valid, width, height);
         let mut light: Vec<Light> = soft.iter().zip(&sharp).map(|(a, b)| std::array::from_fn(|i| a[i] + b.unwrap_or_default()[i])).collect();
-        spread(&mut light, &mut valid, width, height);
-        Some(Grid { width, height, light })
+        for y in (0..height).step_by(TILE) {
+            for x in (0..width).step_by(TILE).filter(|x| !wanted(*x, y)) {
+                for y in y..(y + TILE).min(height) {
+                    for x in x..(x + TILE).min(width) {
+                        light[y * width + x] = [glow.at(x as f32 / (width - 1) as f32, y as f32 / (height - 1) as f32); 3];
+                        valid[y * width + x] = true;
+                    }
+                }
+            }
+        }
+        if valid.contains(&true) {
+            spread(&mut light, &mut valid, width, height);
+        }
+        Grid { width, height, light }
     }
 }
 

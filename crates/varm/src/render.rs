@@ -287,11 +287,39 @@ impl Renderer {
         self.rush > 0
     }
 
-    // camera から見えている面の印を、bits（面 1 つが 1 ビット）に足す。絵は描かない
-    pub fn seen(&mut self, scene: &Scene, camera: &Camera, bits: &mut [u32]) {
-        self.sight.hurry = false;
-        self.look(scene, camera);
+}
+
+// 絵は描かずに、どこが見えるかだけを調べる。光を焼く前のマップで使う
+pub struct Scout {
+    sight: Sight,
+    shapes: Shapes,
+}
+
+impl Scout {
+    // half は、縦の視野の半分の tan
+    pub fn new(scene: &Scene, width: usize, height: usize, half: f32) -> Scout {
+        let mut sight = Sight::new(scene.faces.len());
+        sight.resize(width, height);
+        sight.half = half;
+        Scout { sight, shapes: Shapes::new(scene) }
+    }
+
+    // camera から見えている面の印を、bits（面 1 つが 1 ビット）に足す。
+    // 見えている所は、面の番号と、面の上の位置（m）にして、間引いて spot に渡す
+    pub fn seen(&mut self, scene: &Scene, camera: &Camera, bits: &mut [u32], mut spot: impl FnMut(usize, f32, f32)) {
+        const GAP: usize = 6; // 調べる画素と行の間隔
+        self.sight.look(scene, &self.shapes, camera, None);
         self.sight.spot(bits);
+        for y in (0..self.sight.height).step_by(GAP) {
+            for (from, to, face) in stretches(&self.sight.rows[y]).filter(|(from, to, face)| from < to && *face < WALL as usize) {
+                let setup = &self.sight.setups[face];
+                let [w, s, t] = [setup.w, setup.s, setup.t].map(|line| line.row(y));
+                for x in (from..to).step_by(GAP).chain([to - 1]) {
+                    let at = |(first, step): (f32, f32)| first + step * x as f32;
+                    spot(face, at(s) / at(w), at(t) / at(w));
+                }
+            }
+        }
     }
 }
 
