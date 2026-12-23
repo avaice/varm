@@ -18,16 +18,15 @@ const OPEN: usize = 48; // 影のない所で、照明 1 つを調べる点の�
 const PROBES: usize = 4; // 影の光線の結果がここまで揃っていれば、それ以上調べない
 const NEAR: f32 = 0.002;
 const DIM: f32 = 0.003; // これより暗い照明は数えない
-// 進み具合を出すための、焼く時間の割合。粗い明るさ、直接の光、照り返しが、ここまでに終わる
-const GLOW_PART: f32 = 0.1;
-const SHARP_PART: f32 = 0.35;
+// 進み具合を出すための、焼く時間の割合。直接の光と照り返しが、ここまでに終わる
+const SHARP_PART: f32 = 0.28;
 const SOFT_PART: f32 = 0.9;
 
 pub struct Random(u64);
 
 impl Random {
     pub fn new(seed: u64) -> Random { Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1) }
-    fn next(&mut self) -> f32 {
+    pub(crate) fn next(&mut self) -> f32 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
@@ -80,7 +79,7 @@ impl<'a> Tracer<'a> {
     }
 
     // 一番近い面までの距離と、その番号
-    fn hit(&self, from: Vec3, dir: Vec3) -> Option<(f32, usize)> {
+    pub(crate) fn hit(&self, from: Vec3, dir: Vec3) -> Option<(f32, usize)> {
         let mut best = None;
         self.tree.each(&Ray::new(from, dir), 1000.0, |index, limit| {
             let Some((t, side)) = enter(&self.level.solids[index], from, dir, limit) else { return limit };
@@ -113,7 +112,7 @@ impl<'a> Tracer<'a> {
     }
 
     // light 番目の光（0 は太陽、あとは照明）の (u, v) の所から点 p に届く方向、強さ、光までの距離。影は見ない
-    fn shine(&self, light: usize, p: Vec3, n: Vec3, u: f32, v: f32) -> Option<(Vec3, Vec3, f32)> {
+    pub(crate) fn shine(&self, light: usize, p: Vec3, n: Vec3, u: f32, v: f32) -> Option<(Vec3, Vec3, f32)> {
         if light == 0 {
             let (a, b) = tangents(self.level.sun);
             let dir = (self.level.sun + a * ((u - 0.5) * 2.0 * SUN_SPREAD) + b * ((v - 0.5) * 2.0 * SUN_SPREAD)).unit();
@@ -130,7 +129,7 @@ impl<'a> Tracer<'a> {
     }
 
     // center から radius までの点に届きそうな光の番号。normal は平らな面の向き
-    fn lights(&self, center: Vec3, radius: f32, normal: Option<Vec3>) -> Vec<usize> {
+    pub(crate) fn lights(&self, center: Vec3, radius: f32, normal: Option<Vec3>) -> Vec<usize> {
         let sun = self.level.sunlight != Vec3::default() && normal.is_none_or(|n| n.dot(self.level.sun) > -SUN_SPREAD * 2.0);
         let lamps = self.level.lamps.iter().enumerate().filter(|(_, lamp)| {
             let (way, size) = (lamp.center - center, lamp.a.length() + lamp.b.length());
@@ -173,7 +172,7 @@ impl<'a> Tracer<'a> {
     }
 
     // 全部の面の明るさを粗く求める。照り返しを 1 回ずつ足していく
-    fn glow(&self) -> Vec<Glow> {
+    pub fn glow(&self) -> Vec<Glow> {
         let mut glows: Vec<Glow> = self.level.parts.iter().map(|part| {
             let count = |length: f32| ((length / ROUGH).ceil() as usize).clamp(1, 96) + 1;
             let (width, height) = (count(part.face.width), count(part.face.height));
@@ -236,7 +235,7 @@ impl<'a> Tracer<'a> {
     }
 
     // p から dir の方の、hit の所の明るさ
-    fn light(&self, glows: &[Glow], p: Vec3, dir: Vec3, hit: Option<(f32, usize)>) -> Vec3 {
+    pub(crate) fn light(&self, glows: &[Glow], p: Vec3, dir: Vec3, hit: Option<(f32, usize)>) -> Vec3 {
         let Some((t, index)) = hit else { return self.level.sky.color(dir, v3(0.0, -1.0, 0.0)) };
         let face = &self.level.parts[index].face;
         let at = p + dir * t - face.origin;
@@ -300,13 +299,11 @@ impl<'a> Tracer<'a> {
         sum.settle()
     }
 
-    // 全部の面を焼く。どの点も見えない面は None
-    pub fn bake(&self, samples: usize) -> Vec<Option<Grid>> {
+    // 全部の面を焼く。glows は、glow で求めた粗い明るさ。どの点も見えない面は None
+    pub fn bake(&self, glows: &[Glow], samples: usize) -> Vec<Option<Grid>> {
         let span = *SPAN.lock().unwrap();
         let part = |from: f32, to: f32| stage(span.0 + (span.1 - span.0) * from, span.0 + (span.1 - span.0) * to);
-        part(0.0, GLOW_PART);
-        let glows = self.glow();
-        part(GLOW_PART, SHARP_PART);
+        part(0.0, SHARP_PART);
         let mut faces: Vec<Work> = self.level.parts.iter().map(|part| Work::new(cells(part.face.width) + 1, cells(part.face.height) + 1)).collect();
         // 直接の光は、細い影を逃さないよう全部の点で調べる
         let rows: Vec<(usize, usize, usize)> = faces.iter().enumerate().flat_map(|(i, work)| (0..work.height).flat_map(move |y| (0..work.width).step_by(STRIP).map(move |x| (i, x, y)))).collect();
@@ -328,7 +325,7 @@ impl<'a> Tracer<'a> {
             let to = from + (SOFT_PART - from) * 0.5;
             part(from, to);
             from = to;
-            let done = spread_work(&spots, |(index, at)| self.soft(&glows, *index, at % faces[*index].width, at / faces[*index].width, count));
+            let done = spread_work(&spots, |(index, at)| self.soft(glows, *index, at % faces[*index].width, at / faces[*index].width, count));
             for ((index, at), light) in spots.iter().zip(done) {
                 faces[*index].soft[*at] = Some(light);
             }
@@ -405,7 +402,7 @@ pub(crate) fn spread_work<T: Sync, R: Send>(list: &[T], work: impl Fn(&T) -> R +
 }
 
 // 面 1 つの、粗い明るさ
-struct Glow {
+pub struct Glow {
     width: usize,
     height: usize,
     light: Vec<Vec3>,

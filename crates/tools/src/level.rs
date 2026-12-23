@@ -27,6 +27,8 @@ pub struct Level {
     pub sunlight: Vec3,
     pub sky: Sky,
     pub cloud: f32, // 雲が空を覆う割合
+    pub haze: f32,  // 1 m 進む間に、屋外の霞に当たって散る光の割合
+    pub dust: f32,  // 屋内の埃の分
     pub attack: Vec<Spawn>,
     pub defend: Vec<Spawn>,
     pub sites: Vec<(Vec3, Vec3)>,
@@ -54,6 +56,8 @@ impl Level {
             sunlight: Vec3::default(),
             sky,
             cloud: 0.36,
+            haze: 0.003,
+            dust: 0.006,
             attack: Vec::new(),
             defend: Vec::new(),
             sites: Vec::new(),

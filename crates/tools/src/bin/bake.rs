@@ -1,11 +1,15 @@
 // マップの光を焼いて、ゲームが読むファイルにする
 //   bake <マップ.json> <出力.bin> [--samples 数]
+//   bake <マップ.json> <焼いてあるファイル.bin> --air    空気の明るさだけを焼き直す
 use varm::dome;
 use varm::scene::{Face, MAX_FACES, Scene, Vis};
-use varm_tools::{clouds, map, pack::pack, texture, trace::{Tracer, stage}, vis};
+use varm_tools::{air, clouds, map, pack::pack, texture, trace::{Tracer, stage}, vis};
 use std::path::Path;
 
-const LIGHT_PART: f32 = 0.55; // 焼く時間のうち、光の分。残りは見える面。空の絵は、その前に作る
+// 焼く時間のうち、面の粗い明るさ、面の光、空気の明るさが、ここまでに終わる。残りは見える面。空の絵は、その前に作る
+const GLOW_PART: f32 = 0.05;
+const LIGHT_PART: f32 = 0.50;
+const AIR_PART: f32 = 0.60;
 
 fn main() {
     if let Err(error) = bake() {
@@ -16,9 +20,10 @@ fn main() {
 
 fn bake() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let (input, out, samples) = match &args[..] {
-        [input, out] => (input, out, 48),
-        [input, out, option, samples] if option == "--samples" => (input, out, samples.parse().map_err(|_| "--samples は数で書きます")?),
+    let (input, out, samples, only) = match &args[..] {
+        [input, out] => (input, out, 48, false),
+        [input, out, option] if option == "--air" => (input, out, 48, true),
+        [input, out, option, samples] if option == "--samples" => (input, out, samples.parse().map_err(|_| "--samples は数で書きます")?, false),
         _ => return Err("bake <マップ.json> <出力.bin> [--samples 数]".into()),
     };
     let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("textures");
@@ -27,11 +32,24 @@ fn bake() -> Result<(), String> {
         Some(material) => texture::load(&folder, &level.used[i], material),
         None => Ok(texture::white()),
     }).collect::<Result<Vec<_>, _>>()?.into_iter().unzip();
+    if only {
+        let old = std::fs::read(out).map_err(|e| format!("{out}: {e}"))?;
+        let scene = Scene::read(&old).ok_or(format!("{out}: 読めません"))?;
+        let tracer = Tracer::new(&level, albedo);
+        let air = air::bake(&tracer, &tracer.glow(), samples);
+        let data = [varm::air::cut(&old), &air.tail(), &dome::tail(&scene.dome)].concat();
+        println!("{out}: 空気 {:?} 升（{:.2} m）、{} KB", air.levels[0].0, air.cell, air.tail().len() / 1024);
+        return std::fs::write(out, data).map_err(|e| e.to_string());
+    }
     let sky = clouds::picture(&clouds::weather(&level, Path::new(input)), samples < 24);
     let tracer = Tracer::new(&level, albedo);
 
-    stage(0.0, LIGHT_PART);
-    let grids = tracer.bake(samples);
+    stage(0.0, GLOW_PART);
+    let glows = tracer.glow();
+    stage(GLOW_PART, LIGHT_PART);
+    let grids = tracer.bake(&glows, samples);
+    stage(LIGHT_PART, AIR_PART);
+    let air = air::bake(&tracer, &glows, samples);
 
     let (mut blocks, mut points) = (Vec::new(), Vec::new());
     let (mut faces, mut solids) = (Vec::new(), Vec::new());
@@ -44,11 +62,11 @@ fn bake() -> Result<(), String> {
     if faces.len() > MAX_FACES {
         return Err(format!("面が多すぎます（{}。{MAX_FACES} まで）", faces.len()));
     }
-    let mut scene = Scene { sun: level.sun, sky: level.sky, attack: level.attack, defend: level.defend, sites: level.sites, links: level.links, textures, faces, solids: level.solids, blocks, points, vis: Vis::default(), index: Default::default(), minimap: None, dome: vec![] };
-    stage(LIGHT_PART, 1.0);
+    let mut scene = Scene { sun: level.sun, sky: level.sky, attack: level.attack, defend: level.defend, sites: level.sites, links: level.links, textures, faces, solids: level.solids, blocks, points, vis: Vis::default(), index: Default::default(), minimap: None, dome: vec![], air };
+    stage(AIR_PART, 1.0);
     scene.vis = vis::bake(&scene, &solids);
     eprintln!();
-    let data = [scene.write(texture::pack), dome::tail(&sky)].concat();
+    let data = [scene.write(texture::pack), scene.air.tail(), dome::tail(&sky)].concat();
     if let Some(folder) = Path::new(out).parent() {
         std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
     }

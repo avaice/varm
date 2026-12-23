@@ -1,4 +1,5 @@
 // マップを描く。行ごとに「どの面が見えるか」の区間（sight）を求めてから塗るので、隠れる画素は塗らない
+use crate::air::Mist;
 use crate::lanes::{Aligned, Job, Lanes};
 use crate::closeup::Closeups;
 use crate::dome;
@@ -11,6 +12,7 @@ use crate::held::{Held, Mixed, Shine};
 use crate::objects::Props;
 use crate::scene::Scene;
 use crate::shade::Shade;
+use crate::post::CELL;
 use crate::sight::{KEEP, Linear, SKY, Setup, Shapes, Sight, WALL, stretches};
 use crate::simd::{Cpu, mix};
 use crate::store::{SUB, Store};
@@ -129,6 +131,7 @@ pub struct Renderer {
     pub(crate) shapes: Shapes,
     pub(crate) store: Store,
     pub(crate) mirror: Mirror, // 床に映る側
+    mist: Mist, // 空気に散る光
     pub(crate) props: Option<Box<Props>>, // 使っている間だけ None
     pub(crate) batch: Batch,
     pub(crate) held: Vec<Mixed>, // 手に持った物の、今の明るさで混ぜた絵。新しい順
@@ -154,6 +157,7 @@ impl Renderer {
             shapes: Shapes::new(scene),
             store: Store::new(scene, limit, cpu),
             mirror: Mirror::new(scene),
+            mist: Mist::default(),
             props: Some(Box::new(Props::new())),
             batch: Batch::default(),
             held: Vec::new(),
@@ -232,6 +236,12 @@ impl Renderer {
         self.sight.hurry = hurry;
         self.look(scene, camera);
         self.sight.shut.clear();
+        self.mist.on = !scene.air.clear();
+        if self.mist.on {
+            self.mist.size = (self.width.div_ceil(CELL), self.height.div_ceil(CELL));
+            self.sight.farthest(CELL, &mut self.mist.depth, false);
+            self.mist.gather(&scene.air, camera, (self.half * self.width as f32 / self.height as f32, self.half), scene.sun, self.cpu);
+        }
         self.pixels.fit(self.width * self.height);
         let stride = self.stride();
         let mut pixels = core::mem::take(&mut self.pixels);
@@ -246,6 +256,16 @@ impl Renderer {
         self.pixels = pixels;
         self.reflect(scene, camera, hurry, workers);
         self.store.fill(scene, self.texels, self.cpu, workers);
+    }
+
+    // CELL 画素四方の升ごとの、空気に散って足される光（青、緑、赤）と、奥の光が残る割合を cells に入れる。霞がなければ false。
+    // 奥行きを使うので、人物などを描き終えてから呼ぶ
+    pub(crate) fn haze(&mut self, cells: &mut Aligned) -> bool {
+        if self.mist.on {
+            self.sight.farthest(CELL, &mut self.mist.depth, true);
+            self.mist.spread(cells, self.cpu);
+        }
+        self.mist.on
     }
 
     // camera から見えている面の印を、bits（面 1 つが 1 ビット）に足す。絵は描かない

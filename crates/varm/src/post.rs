@@ -5,7 +5,7 @@ use crate::render::Renderer;
 use crate::work::{BAND, Workers};
 use alloc::vec::Vec;
 
-const CELL: usize = 16; // にじみと露出は、この大きさの升の平均から求める
+pub(crate) const CELL: usize = 16; // にじみと露出と、空気に散る光は、この大きさの升ごとに求める
 const GRAIN: usize = 64; // 粒子の模様の 1 辺
 
 // 明るさの曲線。色の値（明るさの 3 乗根）に露出の 3 乗根を掛けたものを z として、t = 1 - z / TOP から 1 - (CURVE[0] t + CURVE[1] t^2 + …)。
@@ -87,6 +87,7 @@ pub struct Post {
     exposure: f32,
     size: (usize, usize),  // 升の数
     light: Aligned,        // 升ごとの明るさの平均（f32 で 青、緑、赤、-）
+    haze: Aligned,         // 升ごとの、空気に散って足される光（青、緑、赤）と、奥の光が残る割合（f32）
     halos: Vec<Halo>,      // light を半分ずつ縮めてぼかしたもの
     keep: Aligned,         // 升ごとの、にじみで残る暗さの割合（16 ビットで 32768 が 1。青、緑、赤、-）
     veil: Aligned,         // 升ごとの、にじみで黒が浮く量。曲線の 3 乗の係数に足す（16 ビットで VEIL が 1）
@@ -114,6 +115,7 @@ impl Post {
             exposure: 0.0,
             size: (0, 0),
             light: Aligned::default(),
+            haze: Aligned::default(),
             halos: Vec::new(),
             keep: Aligned::default(),
             veil: Aligned::default(),
@@ -146,12 +148,17 @@ impl Post {
             cpu.run(Shrink { pixels: &pixels[row * CELL * stride..], stride, width, height: (height - row * CELL).min(CELL), cells });
         });
         self.light = light;
+        let hazy = renderer.haze(&mut self.haze);
+        if hazy {
+            cpu.run(Veil { light: &mut self.light, haze: &self.haze });
+        }
         self.expose(seconds);
         self.prepare(width);
-        if self.glow {
+        if self.glow || hazy {
             let scale = self.scale();
-            let bloom = self.look.bloom / (1.0 - self.look.bloom);
-            cpu.run(Bleed { light: &self.light, size: self.size, halos: &mut self.halos, keep: &mut self.keep, veil: &mut self.veil, bloom, scale });
+            let bloom = if self.glow { self.look.bloom / (1.0 - self.look.bloom) } else { 0.0 };
+            let haze = hazy.then_some(&self.haze[..]);
+            cpu.run(Bleed { light: &self.light, haze, size: self.size, halos: &mut self.halos, keep: &mut self.keep, veil: &mut self.veil, bloom, scale });
         } else {
             self.keep.fill(0x7FFF_7FFF);
             self.veil.fill(0);
@@ -303,9 +310,30 @@ impl Job for Shrink<'_> {
     }
 }
 
+// 升の明るさに、空気に散る光を足す
+struct Veil<'a> {
+    light: &'a mut [u32],
+    haze: &'a [u32],
+}
+
+impl Job for Veil<'_> {
+    type Out = ();
+    #[inline(always)]
+    fn run<L: Lanes>(self) {
+        for (light, haze) in self.light.as_chunks_mut::<4>().0.iter_mut().zip(self.haze.as_chunks::<4>().0) {
+            unsafe {
+                let air = L::load(haze.as_ptr().cast());
+                let v = L::addf(L::mulf(L::load(light.as_ptr().cast()), L::allf(f32::from_bits(haze[3]))), air);
+                L::store(light.as_mut_ptr().cast(), v);
+            }
+        }
+    }
+}
+
 // にじみ。明るさを半分ずつ縮めてから、広げながら足していく
 struct Bleed<'a> {
     light: &'a [u32],
+    haze: Option<&'a [u32]>,
     size: (usize, usize),
     halos: &'a mut [Halo],
     keep: &'a mut [u32],
@@ -318,7 +346,7 @@ impl Job for Bleed<'_> {
     type Out = ();
     #[inline(always)]
     fn run<L: Lanes>(self) {
-        let Bleed { light, size, halos, keep, veil, bloom, scale } = self;
+        let Bleed { light, haze, size, halos, keep, veil, bloom, scale } = self;
         let read = |cells: &[u32], i: usize| unsafe { L::load(cells[i * 4..][..4].as_ptr().cast()) };
         for i in 0..halos.len() {
             let (done, rest) = halos.split_at_mut(i);
@@ -376,7 +404,8 @@ impl Job for Bleed<'_> {
             let (ends, here) = (L::addf(row(y.saturating_sub(1)), row((y + 1).min(size.1 - 1))), row(y));
             let own = L::mulf(L::addf(ends, L::addf(here, here)), L::allf(SHARE[0] / 16.0));
             let glow = L::mulf(halos.first().map_or(own, |halo| L::addf(own, spread(&halo.cells, halo.size, x, y))), L::allf(bloom / MAX));
-            let left = |own: L::V| L::maxf(L::subf(one, L::mulf(cbrt::<L>(L::addf(glow, own)), scale)), zero);
+            let (glow, stay) = haze.map_or((glow, one), |haze| (L::addf(glow, L::mulf(read(haze, k), L::allf(1.0 / MAX))), L::allf(f32::from_bits(haze[k * 4 + 3]))));
+            let left = |own: L::V| L::maxf(L::subf(one, L::mulf(cbrt::<L>(L::addf(glow, L::mulf(own, stay))), scale)), zero);
             let kept = L::mulf(left(middle), L::allf(1.0 / (1.0 - MIDDLE)));
             let t = L::mulf(kept, L::allf(1.0 - DARK));
             let lift = L::divf(L::subf(shade(t), shade(left(dark))), L::maxf(L::mulf(L::mulf(t, t), t), L::allf(1e-3)));

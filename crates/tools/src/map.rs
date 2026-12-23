@@ -42,6 +42,8 @@ struct SkyColors {
     #[serde(default)]
     glow: Point,
     cloud: Option<f32>, // 雲が空を覆う割合
+    haze: Option<f32>,  // 1 m 進む間に、屋外の霞に当たって散る光の割合
+    dust: Option<f32>,  // 屋内の埃の分
 }
 
 #[derive(Deserialize)]
@@ -192,6 +194,8 @@ fn build(file: File, materials: &Materials) -> Result<Level, String> {
     let sky = Sky { horizon: vec(file.sky.horizon), zenith: vec(file.sky.zenith), glow: vec(file.sky.glow) };
     let mut level = Level::new(materials.clone(), sky);
     level.cloud = file.sky.cloud.unwrap_or(level.cloud);
+    level.haze = file.sky.haze.unwrap_or(level.haze);
+    level.dust = file.sky.dust.unwrap_or(level.dust);
     if let Some(sun) = file.sun {
         if vec(sun.direction).length() < 1e-3 || sun.direction[1] <= 0.0 {
             return Err("sun.direction は、上（y が正）にある太陽への向きで書きます".into());
@@ -377,7 +381,7 @@ mod tests {
     fn walk(solids: &str) -> Vec3 {
         let floor = r#"{"type": "box", "material": "wall", "min": [0, -1, 0], "max": [9, 0, 9]}"#;
         let level = level(&format!("{floor}, {solids}")).unwrap();
-        let scene = Scene { sun: level.sun, sky: level.sky, attack: level.attack, defend: vec![], sites: vec![], links: vec![], textures: vec![], faces: vec![], solids: level.solids, blocks: vec![], points: vec![], vis: Default::default(), index: Default::default(), minimap: None, dome: vec![] };
+        let scene = Scene { sun: level.sun, sky: level.sky, attack: level.attack, defend: vec![], sites: vec![], links: vec![], textures: vec![], faces: vec![], solids: level.solids, blocks: vec![], points: vec![], vis: Default::default(), index: Default::default(), minimap: None, dome: vec![], air: Default::default() };
         let mut player = Player::new(scene.attack[0].at, scene.attack[0].yaw);
         for _ in 0..90 {
             player.step(&scene, Input { forward: 1.0, ..Input::default() }, 1.0, 1.0 / 60.0);
@@ -400,7 +404,7 @@ mod tests {
     #[test]
     fn shots_hit_the_part_they_point_at() {
         let level = level(r#"{"type": "box", "material": "wall", "min": [0, -1, 0], "max": [9, 0, 9]}"#).unwrap();
-        let scene = Scene { sun: level.sun, sky: level.sky, attack: level.attack, defend: vec![], sites: vec![], links: vec![], textures: vec![], faces: vec![], solids: level.solids, blocks: vec![], points: vec![], vis: Default::default(), index: Default::default(), minimap: None, dome: vec![] };
+        let scene = Scene { sun: level.sun, sky: level.sky, attack: level.attack, defend: vec![], sites: vec![], links: vec![], textures: vec![], faces: vec![], solids: level.solids, blocks: vec![], points: vec![], vis: Default::default(), index: Default::default(), minimap: None, dome: vec![], air: Default::default() };
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../build/fps/models.bin");
         let models = Models::read(&std::fs::read(path).expect("./dev.sh で build/fps/models.bin を作る")).unwrap();
         let mut body = Body::new(&scene, &Player::new(v3(4.0, 0.0, 6.0), std::f32::consts::PI));
@@ -418,11 +422,34 @@ mod tests {
         assert_eq!(hit(&body, CAST[0], 4.0, 1.25), None);
     }
 
+    // 天井の穴から差す日の筋の中だけ、空気が日なたになる
+    #[test]
+    fn sunlight_falls_through_a_hole_in_the_roof() {
+        let mut level = level(r#"{"type": "box", "material": "wall", "min": [0, -1, 0], "max": [9, 0, 9]}, {"type": "box", "material": "wall", "min": [0, 3, 0], "max": [3, 4, 9]},
+            {"type": "box", "material": "wall", "min": [5, 3, 0], "max": [9, 4, 9]}, {"type": "box", "material": "wall", "min": [3, 3, 0], "max": [5, 4, 3]}, {"type": "box", "material": "wall", "min": [3, 3, 5], "max": [5, 4, 9]},
+            {"type": "box", "material": "wall", "min": [-1, 0, 0], "max": [0, 3, 9]}, {"type": "box", "material": "wall", "min": [9, 0, 0], "max": [10, 3, 9]},
+            {"type": "box", "material": "wall", "min": [0, 0, -1], "max": [9, 3, 0]}, {"type": "box", "material": "wall", "min": [0, 0, 9], "max": [9, 3, 10]}"#).unwrap();
+        (level.sun, level.sunlight) = (v3(0.0, 1.0, 0.0), v3(4.0, 4.0, 4.0));
+        level.areas = vec![(v3(0.0, 0.0, 0.0), v3(9.0, 3.0, 9.0))];
+        let tracer = Tracer::new(&level, vec![v3(0.5, 0.5, 0.5); 2]);
+        let air = crate::air::bake(&tracer, &tracer.glow(), 8);
+        let (size, texels) = &air.levels[0];
+        let at = |p: Vec3| {
+            let [x, y, z] = [p.x - air.corner.x, p.y - air.corner.y, p.z - air.corner.z].map(|v| (v / air.cell).round() as usize);
+            texels[(z * size[1] + y) * size[0] + x]
+        };
+        let sunny = |p: Vec3| at(p) >> 24;
+        assert!(sunny(v3(4.0, 1.5, 4.0)) > 100 && sunny(v3(1.5, 1.5, 4.0)) == 0 && sunny(v3(4.0, 1.5, 7.0)) == 0, "{} {}", sunny(v3(4.0, 1.5, 4.0)), sunny(v3(1.5, 1.5, 4.0)));
+        assert!(at(v3(1.5, 1.5, 4.0)) & 0xFF > 0); // 日陰にも、照り返しは届く
+        assert!(air.levels.len() > 1 && air.levels[1].1.iter().any(|texel| texel >> 24 > 50));
+    }
+
     // メモリが足りずにページを手放しながら描いても、できあがる絵は同じ
     #[test]
     fn little_memory_draws_the_same_picture() {
         let level = level(r#"{"type": "box", "material": "wall", "min": [0, -1, 0], "max": [9, 0, 9]}, {"type": "box", "material": "wall", "min": [2, 0, 3], "max": [5, 1.3, 4.1], "rotate": [0, 30, 0]}"#).unwrap();
-        let grids = Tracer::new(&level, vec![v3(1.0, 1.0, 1.0); 2]).bake(1);
+        let tracer = Tracer::new(&level, vec![v3(1.0, 1.0, 1.0); 2]);
+        let grids = tracer.bake(&tracer.glow(), 1);
         let (mut faces, mut blocks, mut points) = (vec![], vec![], vec![]);
         for (part, grid) in level.parts.into_iter().zip(grids) {
             let Some(grid) = grid else { continue };
@@ -430,7 +457,7 @@ mod tests {
             pack(grid, &mut blocks, &mut points);
         }
         let texture = || Texture::new(4, 1.0, Skin::default(), (0..16u8).map(|i| [i * 15, i * 9, i * 3]));
-        let scene = Scene { sun: level.sun, sky: level.sky, attack: level.attack, defend: vec![], sites: vec![], links: vec![], textures: vec![texture(), texture()], faces, solids: level.solids, blocks, points, vis: Default::default(), index: Default::default(), minimap: None, dome: vec![] };
+        let scene = Scene { sun: level.sun, sky: level.sky, attack: level.attack, defend: vec![], sites: vec![], links: vec![], textures: vec![texture(), texture()], faces, solids: level.solids, blocks, points, vis: Default::default(), index: Default::default(), minimap: None, dome: vec![], air: Default::default() };
         let scene = Scene::read(&scene.write(crate::texture::pack)).unwrap();
         let mut renderers = [0, 64 << 20].map(|limit| Renderer::new(&scene, 160, 120, limit));
         for i in 0..24 {

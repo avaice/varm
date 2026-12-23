@@ -3,6 +3,7 @@
 extern crate alloc;
 
 pub mod actor;
+pub mod air;
 pub mod app;
 pub mod around;
 pub mod baked;

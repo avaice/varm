@@ -223,6 +223,41 @@ impl Sight {
         }
     }
 
+    // cell 画素四方の升ごとに、中の 4 点で一番奥の 1/z を near に入れる（空なら 0）。
+    // 手前の細い物に合わせると、その後ろの霞が升の形に抜けて見える。drawn なら、奥行きの表のある行（人物などを描いた行）だけを求め直す
+    pub fn farthest(&self, cell: usize, near: &mut Vec<f32>, drawn: bool) {
+        let across = self.width.div_ceil(cell);
+        near.resize(across * self.height.div_ceil(cell), 0.0);
+        for (row, line) in near.chunks_exact_mut(across).enumerate() {
+            let two = [cell / 8, cell * 5 / 8].map(|at| (row * cell + at).min(self.height - 1));
+            if drawn && !two.iter().any(|y| self.deep[*y]) {
+                continue;
+            }
+            line.fill(f32::MAX);
+            for y in two {
+                let (mut x, step) = (cell / 8, cell / 2);
+                if self.deep[y] {
+                    let depth = &self.depth[y * self.width..][..self.width];
+                    while x < self.width {
+                        line[x / cell] = line[x / cell].min(depth[x] as f32 * (1.0 / DEPTH));
+                        x += step;
+                    }
+                    continue;
+                }
+                for (_, to, face) in stretches(&self.rows[y]) {
+                    if x < to {
+                        let (at, by) = self.setups[face].w.row(y);
+                        let mut w = at + by * small(x);
+                        while x < to {
+                            line[x / cell] = line[x / cell].min(w);
+                            (x, w) = (x + step, w + by * small(step));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // 行ごとの、見えている面の区間を求める。listed があれば、その中の面だけ調べる。
     // 前の絵で見えていた面を、近い順に先に足し、その奥に隠れる面は、形を調べずに捨てる
     pub fn look(&mut self, scene: &Scene, shapes: &Shapes, camera: &Camera, listed: Option<&[u32]>) {

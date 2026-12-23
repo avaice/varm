@@ -1,4 +1,5 @@
 // 焼いたマップのデータ。bake が書き、ゲームが読む
+use crate::air::Air;
 use crate::baked::{self, BLOCK, CELLS, SHIFTS, cells, points};
 use crate::lanes::{Job, Lanes};
 use crate::light::{Sky, cbrt};
@@ -394,6 +395,7 @@ pub struct Scene {
     pub index: Index,
     pub minimap: Option<Minimap>, // 手書きのミニマップ。なければ None
     pub dome: Vec<u8>, // 空の絵の JPEG（dome）。なければ空
+    pub air: Air,      // 空気の明るさ
 }
 
 struct Reader<'a> {
@@ -437,7 +439,7 @@ impl Writer {
 }
 
 // 元の長さが size の、圧縮したデータ
-fn unpack(data: &[u8], size: usize) -> Option<Vec<u8>> {
+pub(crate) fn unpack(data: &[u8], size: usize) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     out.try_reserve_exact(size).ok()?;
     let (mut inflate, mut over) = (Inflate::new(Format::Zlib), false);
@@ -455,6 +457,7 @@ impl Scene {
     pub fn read(data: &[u8]) -> Option<Scene> {
         let (data, minimap) = Minimap::split(data);
         let (data, dome) = crate::dome::split(data);
+        let (data, air) = crate::air::split(data);
         let mut r = Reader { data };
         if r.u32()? != MAGIC {
             return None;
@@ -514,6 +517,7 @@ impl Scene {
             index: Index::default(),
             minimap,
             dome: dome.to_vec(),
+            air,
         };
         let shifts = r.u32()? as usize;
         let shifts = r.bytes(shifts)?.to_vec();
