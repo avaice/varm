@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# HILLS（汐見台ヒルズ）のガラスの壁、窓、となりのビル、店先、葉の絵。リポジトリ直下で実行する
+# HILLS（汐見台ヒルズ）のガラスの壁、窓、となりのビル、葉の絵。リポジトリ直下で実行する
 #   python3 crates/tools/textures/midtown.py [名前…]
 #   hl_leaf.jpg            木と生け垣の葉。1 枚が 2 m
 #   hl_tower.jpg           高層棟のガラスの壁。1 枚が 33.6 m（8 階分）
@@ -7,19 +7,17 @@
 #   hl_window.jpg          事務室の中から見た窓。1 枚が 14.4×3.6 m。hl_window.glow.png は、空の明るい所
 #   hl_window_lobby.jpg    ロビーの中から見た、高いガラスの壁。1 枚が 14.4×7.2 m。.glow.png も同じ
 #   hl_neighbor_a〜c.jpg   となりと向かいのビル。1 枚が 16×8 m
-#   hl_neighbor_base.jpg   その 1 階の店。1 枚が 14.4×3.6 m。.glow.png は、店の灯り
 #   hl_glass.jpg           手すりのすりガラス。1 枚が 2 m
 #   hl_sign_name.jpg       石の壁に付いた、建物の名前の切り文字。7.2×0.8 m
 import math
 import os
-import random
 import sys
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from brush import HERE, Sheet, lit, mix, noise, save, save_glow, soft, step
+from brush import HERE, mix, noise, save, save_glow, soft, step
 
 
 # 点の場所（m）の表。x は右、y は上が正で、絵の下の端が base（m）。マップでは、高さを絵の高さで割った余りの所に貼られる
@@ -471,205 +469,11 @@ def balustrade():
 
 
 # ---- 1 階の店 ----
-WARM = np.array((255, 226, 178), float)
-
-
-# 奥の壁、床、天井のある、店の中。x0〜x1 の幅で、奥の壁は depth だけ縮んで見える
-def interior(s, x0, x1, top, foot, wall, floor, ceiling, depth=0.17):
-    w, h = x1 - x0, foot - top
-    bx0, bx1, by0, by1 = x0 + w * depth, x1 - w * depth, top + h * depth * 0.9, foot - h * depth * 0.9
-    s.shape([(x0, top), (x1, top), (bx1, by0), (bx0, by0)], ceiling, shadow=0, glow=0.55)
-    s.shape([(x0, foot), (x1, foot), (bx1, by1), (bx0, by1)], floor, shadow=0, glow=0.35)
-    side = [c * 0.80 for c in wall]
-    s.shape([(x0, top), (bx0, by0), (bx0, by1), (x0, foot)], side, shadow=0, glow=0.38)
-    s.shape([(x1, top), (bx1, by0), (bx1, by1), (x1, foot)], side, shadow=0, glow=0.38)
-    s.rect(bx0, by0, bx1, by1, wall, shadow=0, glow=0.55)
-    return bx0, by0, bx1, by1
-
-
-def downlights(s, x0, x1, y, count, r=0.022):
-    for i in range(count):
-        cx = x0 + (x1 - x0) * (i + 0.5) / count
-        s.disc(cx, y, r, (255, 250, 236), shadow=0, glow=1.0, edge=0.006)
-
-
-def cafe(s, x0):
-    b = interior(s, x0 + 0.05, x0 + 3.55, 0.75, 3.35, (150, 112, 78), (112, 82, 58), (92, 74, 60))
-    rng = s.rng
-    # 奥の、びんとカップの棚と、黒板
-    for y in (1.42, 1.72, 2.02):
-        s.rect(b[0] + 0.12, y, b[2] - 1.15, y + 0.03, (92, 62, 40), drop=0.03)
-        x = b[0] + 0.16
-        while x < b[2] - 1.22:
-            tall, wide = rng.uniform(0.09, 0.20), rng.uniform(0.045, 0.075)
-            tone = rng.choice([(228, 220, 204), (176, 92, 52), (72, 92, 76), (236, 236, 228), (120, 70, 44), (206, 168, 96)])
-            s.rect(x, y - tall, x + wide, y, tone, bulge=0.5, shadow=0.4, drop=0.008, glow=0.55)
-            x += wide + rng.uniform(0.012, 0.05)
-    s.rect(b[2] - 1.05, 1.22, b[2] - 0.14, 2.10, (40, 42, 40), drop=0.03, glow=0.2)
-    for i in range(7):
-        s.rect(b[2] - 0.98, 1.36 + i * 0.095, b[2] - rng.uniform(0.30, 0.62), 1.372 + i * 0.095, (220, 216, 204), shadow=0, glow=0.5)
-    # カウンターと、菓子の並ぶガラスの箱
-    s.rect(x0 + 0.62, 2.30, x0 + 2.98, 3.12, lambda x, y: np.array((104, 68, 44), float) * (0.9 + 0.14 * np.sin(x * 52))[..., None], drop=0.05, glow=0.42)
-    s.rect(x0 + 0.56, 2.25, x0 + 3.04, 2.31, (222, 214, 200), drop=0.03, glow=0.7)
-    s.rect(x0 + 0.78, 2.40, x0 + 1.95, 2.86, (255, 238, 204), shadow=0.3, glow=0.95)
-    for row in (2.60, 2.82):
-        s.rect(x0 + 0.78, row, x0 + 1.95, row + 0.02, (200, 190, 170), shadow=0, glow=0.7)
-        for i in range(9):
-            cx = x0 + 0.85 + i * 0.125
-            s.disc(cx, row - 0.035, 0.042, rng.choice([(196, 132, 66), (120, 64, 40), (232, 190, 130), (180, 60, 56), (244, 226, 196)]), shadow=0.35, drop=0.006, glow=0.7)
-    s.rect(x0 + 2.18, 1.92, x0 + 2.72, 2.25, (150, 152, 152), round_=0.02, drop=0.02, glow=0.5)      # エスプレッソの機械
-    for i in range(3):
-        s.rect(x0 + 2.25 + i * 0.16, 2.06, x0 + 2.33 + i * 0.16, 2.12, (40, 40, 42), shadow=0, glow=0.2)
-    # つり下げた灯り
-    for i in range(4):
-        cx = x0 + 0.72 + i * 0.73
-        s.line([(cx, 0.75), (cx, 1.28)], 0.012, (30, 28, 26), shadow=0, glow=0.1)
-        s.shape([(cx - 0.05, 1.26), (cx + 0.05, 1.26), (cx + 0.15, 1.42), (cx - 0.15, 1.42)], (56, 78, 70), shadow=0, glow=0.35)
-        s.disc(cx, 1.43, 0.055, (255, 248, 224), shadow=0, glow=1.0, edge=0.02)
-    # 窓ぎわの、高い机と丸い椅子
-    for cx in (0.42, 1.05, 2.45, 3.05):
-        s.rect(x0 + cx - 0.02, 2.80, x0 + cx + 0.02, 3.33, (44, 40, 38), shadow=0.3, glow=0.12)
-        s.dab((x0 + cx - 0.18, 2.74, x0 + cx + 0.18, 2.82), lambda x, y, cx=x0 + cx: 1 - np.hypot((x - cx) / 0.18, (y - 2.78) / 0.04), (128, 88, 56), shadow=0.3, glow=0.25, edge=0.05)
-
-
-def boutique(s, x0):
-    b = interior(s, x0 + 0.05, x0 + 3.55, 0.75, 3.35, (216, 208, 196), (188, 176, 160), (196, 190, 182))
-    rng = s.rng
-    downlights(s, x0 + 0.35, x0 + 3.25, 0.90, 7)
-    # 奥の壁の、服の掛かる棒
-    for y, a, z in ((1.52, b[0] + 0.10, b[0] + 0.98), (1.52, b[2] - 0.98, b[2] - 0.10)):
-        s.line([(a, y), (z, y)], 0.02, (70, 66, 62), glow=0.2)
-        x = a + 0.05
-        while x < z - 0.05:
-            wide = rng.uniform(0.055, 0.10)
-            tone = rng.choice([(52, 62, 84), (196, 180, 156), (142, 66, 60), (236, 230, 220), (90, 104, 92), (40, 40, 44), (182, 144, 98)])
-            long = rng.uniform(0.62, 0.95)
-            s.rect(x, y + 0.03, x + wide, y + long, lambda px, py, t=tone, c=x: np.asarray(t, float) * (0.80 + 0.24 * np.sin((px - c) * 90))[..., None], shadow=0.35, drop=0.012, glow=0.42)
-            x += wide * 0.86
-    s.rect(b[0] + 1.12, 1.12, b[2] - 1.12, 1.98, (92, 78, 70), drop=0.02, glow=0.3)                 # 鏡
-    s.rect(b[0] + 1.15, 1.15, b[2] - 1.15, 1.95, (222, 224, 222), shadow=0, glow=0.6)
-    # 台の上のかばんと、手前の人形
-    s.rect(x0 + 1.32, 2.62, x0 + 2.28, 3.02, (232, 226, 216), drop=0.04, glow=0.6)
-    for cx, tone in ((1.50, (146, 88, 52)), (1.80, (44, 48, 60)), (2.10, (176, 48, 48))):
-        s.line([(x0 + cx - 0.05, 2.44), (x0 + cx - 0.03, 2.35), (x0 + cx + 0.03, 2.35), (x0 + cx + 0.05, 2.44)], 0.012, tone, shadow=0, glow=0.4)
-        s.rect(x0 + cx - 0.09, 2.43, x0 + cx + 0.09, 2.62, tone, round_=0.02, drop=0.012, glow=0.4)
-    for cx, coat, skirt in ((0.62, (182, 152, 112), (56, 58, 66)), (2.98, (58, 74, 104), (206, 196, 180))):
-        cx += x0
-        s.rect(cx - 0.20, 3.20, cx + 0.20, 3.26, (180, 176, 170), drop=0.02, glow=0.4)
-        s.rect(cx - 0.012, 2.55, cx + 0.012, 3.22, (150, 148, 144), shadow=0, glow=0.3)
-        s.shape([(cx - 0.13, 2.18), (cx + 0.13, 2.18), (cx + 0.21, 2.86), (cx - 0.21, 2.86)], skirt, drop=0.02, glow=0.4)
-        s.shape([(cx - 0.20, 1.58), (cx - 0.07, 1.50), (cx + 0.07, 1.50), (cx + 0.20, 1.58), (cx + 0.17, 2.34), (cx - 0.17, 2.34)], coat, drop=0.02, glow=0.45)
-        for k in (-1, 1):                                                  # 袖
-            s.shape([(cx + k * 0.20, 1.58), (cx + k * 0.25, 1.72), (cx + k * 0.23, 2.22), (cx + k * 0.16, 2.22)], [c * 0.86 for c in coat], shadow=0.2, glow=0.4)
-        s.shape([(cx - 0.05, 1.51), (cx + 0.05, 1.51), (cx, 1.86)], (236, 232, 226), shadow=0, glow=0.5)
-        s.rect(cx - 0.03, 1.40, cx + 0.03, 1.54, (222, 214, 204), shadow=0, glow=0.5)
-        s.dab((cx - 0.085, 1.20, cx + 0.085, 1.44), lambda x, y, c=cx: (1 - np.hypot((x - c) / 0.082, (y - 1.32) / 0.115)) * 0.08, (226, 218, 208), shadow=0, glow=0.55)
-
-
-def entrance(s, x0):
-    b = interior(s, x0 + 0.05, x0 + 3.55, 0.55, 3.45, (172, 160, 144), (146, 138, 128), (206, 198, 184), 0.20)
-    downlights(s, x0 + 0.45, x0 + 3.15, 0.74, 5, 0.03)
-    # 奥の、木の羽目板と受付、観葉植物
-    s.rect(b[0] + 0.02, b[1], b[2] - 0.02, b[3], lambda x, y: np.array((140, 98, 64), float) * (0.82 + 0.26 * np.sin(x * 70) ** 2)[..., None], shadow=0, glow=0.5)
-    s.rect(b[0] + 0.62, 1.42, b[2] - 0.62, 1.62, (232, 226, 210), drop=0.02, glow=0.9)
-    s.text((b[0] + b[2]) / 2, 1.52, "NAGISA BLDG.", 0.12, (70, 60, 50), SANS)
-    s.rect(b[0] + 0.48, 2.36, b[2] - 0.48, 2.86, (214, 206, 194), drop=0.03, glow=0.6)
-    s.rect(b[0] + 0.44, 2.32, b[2] - 0.44, 2.38, (90, 72, 58), drop=0.02, glow=0.4)
-    for cx in (b[0] + 0.22, b[2] - 0.22):
-        s.rect(cx - 0.10, 2.62, cx + 0.10, 2.92, (232, 230, 224), drop=0.02, glow=0.5)
-        for i in range(15):
-            a = -math.pi / 2 + s.rng.uniform(-1.1, 1.1)
-            long = s.rng.uniform(0.25, 0.55)
-            tip = (cx + math.cos(a) * long * 0.6, 2.62 + math.sin(a) * long)
-            s.line([(cx, 2.62), tip], 0.035, s.rng.choice([(66, 104, 58), (90, 128, 70), (50, 84, 52)]), shadow=0.25, drop=0.008, glow=0.35)
-    # 両開きの自動扉
-    for k in (0, 1):
-        a = x0 + 0.62 + k * 1.18
-        for r in ((a, 0.98, a + 0.05, 3.45), (a + 1.13, 0.98, a + 1.18, 3.45), (a, 0.98, a + 1.18, 1.04), (a, 3.36, a + 1.18, 3.45)):
-            s.rect(*r, (150, 152, 152), shadow=0.4, drop=0.012, glow=0.05)
-        s.rect(a + 0.10, 2.05, a + 1.08, 2.075, (236, 238, 238), shadow=0, glow=0.5)
-    for a in (x0 + 1.74, x0 + 1.86):
-        s.rect(a - 0.012, 1.95, a + 0.012, 2.65, (206, 208, 208), shadow=0.4, drop=0.01, glow=0.2)
-
-
-def books(s, x0):
-    b = interior(s, x0 + 0.05, x0 + 3.55, 0.75, 3.35, (196, 172, 138), (150, 122, 92), (178, 164, 142))
-    rng = s.rng
-    downlights(s, x0 + 0.4, x0 + 3.2, 0.89, 6)
-
-    def shelf(x, y0, y1, wide, rows, glow):
-        s.rect(x, y0, x + wide, y1, (112, 78, 50), drop=0.03, glow=glow * 0.5)
-        tall = (y1 - y0 - 0.04) / rows
-        for i in range(rows):
-            top, foot = y0 + 0.03 + i * tall, y0 + (i + 1) * tall
-            s.rect(x + 0.03, top, x + wide - 0.03, foot, (66, 46, 32), shadow=0, glow=glow * 0.3)
-            at = x + 0.035
-            while at < x + wide - 0.06:
-                w, h = rng.uniform(0.018, 0.042), tall * rng.uniform(0.66, 0.90)
-                tone = rng.choice([(196, 60, 48), (232, 224, 206), (60, 92, 132), (224, 178, 76), (84, 122, 92), (64, 60, 70), (204, 128, 82), (150, 170, 182), (238, 238, 234)])
-                s.rect(at, foot - h, at + w, foot, tone, shadow=0.3, drop=0.004, glow=glow)
-                at += w + rng.uniform(0.0, 0.006)
-    shelf(b[0] + 0.05, 1.18, 2.72, 0.72, 5, 0.5)
-    shelf(b[0] + 0.84, 1.18, 2.72, 0.72, 5, 0.5)
-    shelf(b[0] + 1.63, 1.18, 2.72, 0.68, 5, 0.5)
-    # 手前の平積みの台と、花
-    s.rect(x0 + 0.55, 2.72, x0 + 2.10, 3.18, (138, 98, 64), drop=0.05, glow=0.35)
-    for i in range(7):
-        a = x0 + 0.61 + i * 0.21
-        tone = rng.choice([(236, 232, 220), (208, 74, 58), (70, 110, 150), (236, 196, 90), (110, 146, 110)])
-        for k in range(4):
-            s.rect(a, 2.66 - k * 0.028, a + 0.175, 2.69 - k * 0.028, [c * (0.8 + 0.06 * k) for c in tone], shadow=0.25, drop=0.004, glow=0.5)
-        s.rect(a + 0.02, 2.36, a + 0.155, 2.56, tone, shadow=0.35, drop=0.01, glow=0.6)
-    for cx in (2.48, 2.78, 3.08):
-        cx += x0
-        s.shape([(cx - 0.10, 2.86), (cx + 0.10, 2.86), (cx + 0.075, 3.22), (cx - 0.075, 3.22)], (150, 156, 156), drop=0.02, glow=0.3)
-        for i in range(46):
-            a, r = rng.uniform(0, math.tau), rng.uniform(0, 0.17)
-            tone = rng.choice([(232, 96, 116), (246, 206, 92), (250, 236, 236), (208, 88, 168), (92, 132, 74), (78, 116, 66), (92, 132, 74)])
-            s.disc(cx + math.cos(a) * r, 2.70 + math.sin(a) * r * 0.9, rng.uniform(0.022, 0.040), tone, shadow=0.3, drop=0.006, glow=0.5)
-
-
-SANS = "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc"
-
-
-def base():
-    s = Sheet(14.4, 3.6, (2048, 512), (64, 64, 66), 5)
-    for draw, x0 in ((cafe, 0.0), (boutique, 3.6), (entrance, 7.2), (books, 10.8)):
-        draw(s, x0)
-    x, y = s.view(0, 0, 14.4, 3.6)[1:]
-    shape = x.shape
-    s.picture *= (WARM / 255) ** 0.55
-    # ガラスに映る空と、向かいの明るい広場
-    dense, light = clouds(shape, 900, 77, 0.0)
-    shine = 0.10 + 0.13 * dense + 0.10 * step(2.3, 1.0, y)
-    s.picture = mix(s.picture, np.array((176, 196, 210), float) * light[..., None], shine)
-    s.glow *= 1 - shine
-    # 上の看板の帯と、柱、足元の石
-    signs = (("COFFEE STAND  みなと珈琲", (34, 58, 50), (240, 230, 206)), ("atelier sion", (232, 228, 220), (52, 48, 46)), (None, (92, 90, 86), None), ("渚ブックス & flowers", (122, 48, 40), (246, 236, 214)))
-    for i, (text, back, ink) in enumerate(signs):
-        x0 = i * 3.6
-        if text:
-            s.rect(x0 + 0.05, 0.12, x0 + 3.55, 0.72, lambda px, py, c=back: np.asarray(c, float) * (1.05 - 0.10 * py / 0.7)[..., None], drop=0.05, glow=0.05)
-            s.text(x0 + 1.8, 0.42, text, 0.26 if len(text) < 14 else 0.22, ink, SANS)
-        else:
-            s.rect(x0 + 0.05, 0.12, x0 + 3.55, 0.50, back, drop=0.05, glow=0.05)
-    s.rect(0, 0, 14.4, 0.11, (150, 150, 146), drop=0.03, glow=0.0)
-    for i in range(5):                                                      # 店の間の、石の柱
-        cx = i * 3.6
-        for c in (cx,) if 0 < i < 4 else ((0.0,) if i == 0 else (14.4,)):
-            s.rect(c - 0.09, 0, c + 0.09, 3.6, lambda px, py: np.array((148, 144, 136), float) * (1 + 0.05 * np.sin(py * 7))[..., None], drop=0.03, glow=0.0)
-    for i in (0, 1, 3):                                                    # ガラスの桟
-        x0 = i * 3.6
-        for cx in (1.2, 2.4):
-            s.rect(x0 + cx - 0.022, 0.74, x0 + cx + 0.022, 3.34, (74, 74, 74), shadow=0.35, drop=0.012, glow=0.0)
-        s.rect(x0 + 0.09, 3.32, x0 + 3.51, 3.37, (74, 74, 74), shadow=0.3, drop=0.012, glow=0.0)
-    s.rect(0, 3.44, 14.4, 3.6, (96, 94, 92), drop=0.02, glow=0.0)
-    s.finish("hl_neighbor_base", (512, 128), "jpg")
 
 
 DRAW = {
     "leaf": leaf, "tower": tower, "curtain": curtain, "window": window, "window_lobby": window_lobby,
-    "a": neighbor_a, "b": neighbor_b, "c": neighbor_c, "base": base, "glass": balustrade, "sign": nameplate,
+    "a": neighbor_a, "b": neighbor_b, "c": neighbor_c, "glass": balustrade, "sign": nameplate,
 }
 
 for name in sys.argv[1:] or DRAW:

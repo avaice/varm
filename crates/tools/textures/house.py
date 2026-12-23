@@ -885,47 +885,6 @@ def cctv():
     save_sign("hs_cctv", im, 361, 256)
 
 
-POSTERS = [
-    # 色紙、インク、見出し、出演者、日付（#118〜#122。コピー機の 1〜2 色刷り）
-    ("#e9d63a", "#151515", "HOUSE", ["KAZUMA", "LENA ORTIZ", "MOTOI B2B HARU", "RESIDENTS ALL NIGHT"], "SAT 14.12"),
-    ("#e7e2d6", "#c4252b", "DEEP\nNIGHT", ["SOPHIE KANE", "T.OKADA", "RYO (LIVE)"], "FRI 20.12"),
-    ("#2a6fb8", "#f2efe6", "WAREHOUSE\nSESSIONS", ["NOA", "DJ MIKAMI", "OSCAR VELL"], "SAT 21.12"),
-    ("#f08a3a", "#1c1c1c", "ALL NIGHT\nLONG", ["HIRO TANAKA", "MAYA", "ASTRID"], "TUE 31.12"),
-    ("#d8d4c6", "#1a1a1a", "NEW YEAR\n'25", ["SPECIAL GUEST", "KAZUMA", "LENA ORTIZ"], "WED 01.01"),
-    ("#e95f94", "#141414", "BASEMENT\nTAPES", ["JUN", "RIKO", "THE NORTHERN SIDE"], "FRI 10.01"),
-]
-
-
-def poster(i):
-    paper, ink, head, names, date = POSTERS[i]
-    w, h = 512, 768
-    im, d = canvas(w, h, paper)
-    lines = head.split("\n")
-    y = 40
-    for ln in lines:
-        size = 180 if len(lines) == 1 else 128
-        text(im, ln, w // 2, y + size // 2, size, ink, "Black", squeeze=0.62 if len(ln) > 5 else 0.8)
-        y += int(size * 0.95)
-    d.rectangle((36, y + 6, w - 36, y + 14), fill=ink)
-    y += 50
-    for nm in names:
-        text(im, nm, w // 2, y, 44, ink, "Black", squeeze=0.8)
-        y += 58
-    text(im, date, w // 2, h - 160, 90, ink, "Black", squeeze=0.75)
-    text(im, "OPEN 23:00 — ADV ¥2,500 / DOOR ¥3,000", w // 2, h - 92, 24, ink, "Bold")
-    text(im, "HOUSE  1-8-3 KAIGAN  20 歳未満入場不可・要身分証", w // 2, h - 56, 20, ink, "Medium")
-    a = np.asarray(im, dtype=float)
-    # コピーのかすれ（インクの抜け）と、貼ったときのしわ、端のめくれ
-    g = np.random.default_rng(400 + i)
-    speck = g.random(a.shape[:2]) < 0.015
-    a[speck] = rgb(paper)
-    wrinkle = 1 - 0.08 * np.abs(np.sin(np.linspace(0, 9, h)[:, None] + 3 * noise(max(w, h), 6, 401 + i)[:h, :w]))
-    a = a * wrinkle[..., None]
-    a[:18, w - 60:] = a[:18, w - 60:] * 0.6
-    im = Image.fromarray(np.clip(a, 0, 255).astype(np.uint8))
-    save_sign(f"hs_poster_{i}", im, 410 + i, 512, amount=0.12, dirt=0.18)
-
-
 def neon():
     # 「CLUB HOUSE」のネオン（参考画像）。黒い背板に径 12 mm の管、消えている所は白っぽい（#123〜#125）
     # 横 4 枚に分ける（wide_sign）
@@ -997,8 +956,6 @@ def main():
         f()
     exit_sign("hs_exit_l", False)
     exit_sign("hs_exit_r", True)
-    for i in range(len(POSTERS)):
-        poster(i)
     stencil("hs_dock", "2", "LOADING BAY  搬入口", 511, "#f0c419")
     stencil("hs_site_a", "A", "", 512)
     stencil("hs_site_b", "B", "", 513)

@@ -738,12 +738,12 @@
   "hs_exit_l_1": {"size":256,"bump":0.05,"light":2.5},
   "hs_exit_r_0": {"size":256,"bump":0.05,"light":2.5},
   "hs_exit_r_1": {"size":256,"bump":0.05,"light":2.5},
-  "hs_poster_0": {"size":512,"bump":0.05},
-  "hs_poster_1": {"size":512,"bump":0.05},
-  "hs_poster_2": {"size":512,"bump":0.05},
-  "hs_poster_3": {"size":512,"bump":0.05},
-  "hs_poster_4": {"size":512,"bump":0.05},
-  "hs_poster_5": {"size":512,"bump":0.05},
+  "hs_poster_0": {"size":1024,"bump":0.05},
+  "hs_poster_1": {"size":1024,"bump":0.05},
+  "hs_poster_2": {"size":1024,"bump":0.05},
+  "hs_poster_3": {"size":1024,"bump":0.05},
+  "hs_poster_4": {"size":1024,"bump":0.05},
+  "hs_poster_5": {"size":1024,"bump":0.05},
   "hs_dock": {"size":256,"bump":0.05},
   "hs_site_a": {"size":256,"bump":0.05},
   "hs_site_b": {"size":256,"bump":0.05},
@@ -802,6 +802,6 @@
   "glow_red": {"size":16,"meters":1,"bump":0,"light":10},
   "glow_gold": {"size":16,"meters":1,"bump":0,"light":5},
   "glow_white": {"size":16,"meters":1,"bump":0,"light":8},
-  "hs_ad_0": {"size":512,"bump":0,"gloss":0.2,"light":1.8,"picture":"hs_poster_2"},
-  "hs_ad_1": {"size":512,"bump":0,"gloss":0.2,"light":1.8,"picture":"hs_poster_5"}
+  "hs_ad_0": {"size":1024,"bump":0,"gloss":0.2,"light":1.8,"picture":"hs_poster_2"},
+  "hs_ad_1": {"size":1024,"bump":0,"gloss":0.2,"light":1.8,"picture":"hs_poster_5"}
 }
