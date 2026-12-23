@@ -38,10 +38,12 @@ pub(super) struct Context {
     pub effect: w::BindGroupLayout,
     pub grip: w::BindGroupLayout,
     pub heap: w::BindGroupLayout, // 重ね終わった煙
+    pub leaves: w::BindGroupLayout, // 枝先と、その絵
     pub depths: w::RenderPipeline, // マップの奥行きだけを先に描く。隠れる所を塗らずに済む
     pub maps: [w::RenderPipeline; 2], // 画面と、床に映る側。下の 2 つも同じ
     pub skies: [w::RenderPipeline; 2],
     pub people: [[w::RenderPipeline; 2]; 2], // 中の 2 つは、右回りの面が表のものと、左回りの面が表のもの
+    pub leafy: w::RenderPipeline, // 枝先
     pub strokes: [w::RenderPipeline; 4], // effects::Kind の順
     pub daub: w::RenderPipeline, // 煙の塊を重ねておくもの
     pub billow: w::RenderPipeline, // それを画面に重ねるもの
@@ -110,7 +112,7 @@ fn constants() -> String {
 pub fn sources() -> [String; 4] {
     let head = constants() + include_str!("common.wgsl");
     let lamp = include_str!("lamp.wgsl");
-    [[lamp, include_str!("map.wgsl")], [lamp, include_str!("figure.wgsl")], ["", include_str!("effects.wgsl")], ["", include_str!("finish.wgsl")]].map(|own| head.clone() + &own.concat())
+    [[lamp, include_str!("map.wgsl")], [lamp, concat!(include_str!("figure.wgsl"), include_str!("twig.wgsl"))], ["", include_str!("effects.wgsl")], ["", include_str!("finish.wgsl")]].map(|own| head.clone() + &own.concat())
 }
 
 // 塗るパイプラインの、それぞれで違う所
@@ -189,7 +191,7 @@ impl Context {
         let (coat, skin) = (group(&[flat, flat]), group(&[flat]));
         let many = w::BindingType::Texture { sample_type: w::TextureSampleType::Float { filterable: false }, view_dimension: w::TextureViewDimension::D2, multisampled: true };
         let effect = group(&[uniform, filter, table, flat, flat, stack, table, table, many, many]);
-        let (grip, heap) = (group(&[table, stack, flat]), group(&[flat, flat]));
+        let (grip, heap, leaves) = (group(&[table, stack, flat]), group(&[flat, flat]), group(&[table, stack]));
 
         let [map, body, effects, finish] = sources().map(|code| device.create_shader_module(w::ShaderModuleDescriptor { label: None, source: w::ShaderSource::Wgsl(code.into()) }));
         let (both, one) = ([(COLOR, None), (CLOSE, None)], [(COLOR, None)]);
@@ -222,6 +224,7 @@ impl Context {
             maps: [ground_plan("paved", &both, (true, SAMPLES)), ground_plan("mirrored", &one, (true, 1))],
             skies: [sky_plan("sky", &both, SAMPLES), sky_plan("mirrored_sky", &one, 1)],
             people: [body_plan("painted", &both, SAMPLES), body_plan("mirrored", &one, 1)],
+            leafy: pipeline(&device, Plan { module: &body, enter: ["sprig", "leafy"], groups: &[&frame, &leaves], buffers: &[], targets: &[(COLOR, blend(over, over)), (CLOSE, blend(over, over))], depth: Some((false, SAMPLES)), front: None }),
             strokes: [("stroke", "blot"), ("mote", "blot"), ("stroke", "trail"), ("stroke", "flash")].map(|(vertex, fragment)| stroke(vertex, fragment, &shared, keep)),
             daub: {
                 // 今まで重ねたものの後ろに足す
@@ -278,6 +281,7 @@ impl Context {
             effect,
             grip,
             heap,
+            leaves,
             device,
             queue,
         }

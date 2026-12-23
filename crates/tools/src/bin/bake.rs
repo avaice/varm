@@ -4,7 +4,7 @@
 use varm::baked::blocks;
 use varm::dome;
 use varm::scene::{Face, MAX_FACES, Scene, Vis};
-use varm_tools::{air, clouds, map, pack::pack, texture, trace::{Tracer, stage}, vis};
+use varm_tools::{air, clouds, map, pack::pack, texture, trace::{Tracer, stage}, twigs, vis};
 use std::mem::take;
 use std::path::Path;
 
@@ -38,9 +38,11 @@ fn bake() -> Result<(), String> {
         let old = std::fs::read(out).map_err(|e| format!("{out}: {e}"))?;
         let scene = Scene::read(&old).ok_or(format!("{out}: 読めません"))?;
         let tracer = Tracer::new(&level, coats);
-        let air = air::bake(&tracer, &tracer.glow(), samples);
+        let glows = tracer.glow();
+        let mut air = air::bake(&tracer, &glows, samples);
+        air.twigs = twigs::bake(&tracer, &glows, samples, &folder)?;
         let data = [varm::air::cut(&old), &air.tail(), &dome::tail(&scene.dome)].concat();
-        println!("{out}: 空気 {:?} 升（{:.2} m）、{} KB", air.levels[0].0, air.cell, air.tail().len() / 1024);
+        println!("{out}: 空気 {:?} 升（{:.2} m）、枝先 {}、{} KB", air.levels[0].0, air.cell, air.twigs.list.len(), air.tail().len() / 1024);
         return std::fs::write(out, data).map_err(|e| e.to_string());
     }
     let sky = clouds::picture(&clouds::weather(&level, Path::new(input)), samples < 24);
@@ -73,7 +75,10 @@ fn bake() -> Result<(), String> {
         pack(face, grid, worn, shown, &mut scene.blocks, &mut scene.points);
     }
     stage(LIGHT_PART, 1.0);
-    scene.air = air::bake(&tracer, &glows, samples).into();
+    let mut air = air::bake(&tracer, &glows, samples);
+    air.twigs = twigs::bake(&tracer, &glows, samples, &folder)?;
+    let twigs = air.twigs.list.len();
+    scene.air = air.into();
     eprintln!();
     let data = [scene.write(texture::pack), scene.air.tail(), dome::tail(&sky)].concat();
     if let Some(folder) = Path::new(out).parent() {
@@ -81,6 +86,6 @@ fn bake() -> Result<(), String> {
     }
     std::fs::write(out, &data).map_err(|e| e.to_string())?;
     let (all, seen) = (shown.iter().map(Vec::len).sum::<usize>(), shown.iter().flatten().filter(|shown| **shown).count());
-    println!("{out}: {} 面, {} KB（光 {} KB、見える面 {} KB、目の届く所 {} %）", scene.faces.len(), data.len() / 1024, scene.points.len() * 4 / 1024, scene.vis.bits.len() * 4 / 1024, seen * 100 / all.max(1));
+    println!("{out}: {} 面, {} KB（光 {} KB、見える面 {} KB、枝先 {twigs}、目の届く所 {} %）", scene.faces.len(), data.len() / 1024, scene.points.len() * 4 / 1024, scene.vis.bits.len() * 4 / 1024, seen * 100 / all.max(1));
     Ok(())
 }

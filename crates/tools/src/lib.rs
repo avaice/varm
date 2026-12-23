@@ -16,6 +16,7 @@ pub mod shine;
 pub mod texture;
 pub mod threads;
 pub mod trace;
+pub mod twigs;
 pub mod vis;
 pub mod wear;
 pub mod wire;

@@ -1557,6 +1557,7 @@ impl Game {
         }
         let glows: Vec<(Vec3, Vec3)> = lamps.iter().map(|lamp| (lamp.at, lamp.power)).collect();
         renderer.lamps(lamps);
+        renderer.clock(self.elapsed);
         renderer.begin(scene, &camera, self.zoom(), workers);
         if self.mode == Mode::Walk {
             let others = (1..self.actors.len()).filter(|i| self.actors[*i].alive());

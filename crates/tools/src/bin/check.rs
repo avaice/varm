@@ -603,6 +603,10 @@ fn report_materials(level: &Level, scene: &Scene) {
         }
         let entry = uses.entry(name).or_insert_with(|| Use { thin: Vec::new(), stretched: Vec::new(), widest: 0.0, per_solid: HashMap::new() });
         let (short, long) = (face.width.min(face.height), face.width.max(face.height));
+        // 絵の形に比べて、面がどれだけ細長いか
+        let shape = scene.textures.get(face.texture).map_or(1.0, |own| own.wide as f32 / own.tall as f32);
+        let ratio = face.width.max(1e-3) / face.height.max(1e-3) / shape;
+        let stretch = ratio.max(1.0 / ratio);
         entry.widest = entry.widest.max(short);
         *entry.per_solid.entry(part.solid).or_default() += 1;
         if short < 0.25 && long / short.max(1e-3) > 3.0 {
@@ -610,8 +614,8 @@ fn report_materials(level: &Level, scene: &Scene) {
             if short >= 0.03 && long >= 0.5 {
                 entry.thin.push((part.solid, middle, face.width, face.height));
             }
-        } else if long / short.max(1e-3) > 1.6 && face.points.len() == 4 {
-            entry.stretched.push((part.solid, middle, long / short));
+        } else if stretch > 1.6 && face.points.len() == 4 {
+            entry.stretched.push((part.solid, middle, stretch));
         }
     }
     // 模様の濃淡（明るさの標準偏差）。ほぼ 1 色なら、伸びても縁に出ても目立たない

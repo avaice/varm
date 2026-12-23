@@ -301,6 +301,7 @@ impl Renderer {
             self.polish(camera, workers);
         }
         self.fill(workers, self.airy);
+        self.foliage();
     }
 
     // 人物の後に、煙や火を重ねたことを覚えておく。near は一番手前の 1/z

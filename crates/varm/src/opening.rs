@@ -312,6 +312,7 @@ impl Show {
             fogs.iter().for_each(|fog| r.shroud(&fog.core()));
             r.haze(HAZE);
             r.lamps(lamps.clone());
+            r.clock(t);
             r.begin(scene, &c, a[6], workers);
         }
         if let Some(blast) = blast {

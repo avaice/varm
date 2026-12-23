@@ -19,8 +19,10 @@ use crate::sight::{FOG, FOGS, KEEP, Linear, SKY, Setup, Shapes, Sight, WALL, str
 use crate::simd::Cpu;
 use crate::store::{SUB, Store};
 use crate::surface::{DENSITY, LEVELS, Mark, PAGE_BITS};
+use crate::twigs::Canopy;
 use crate::work::{BAND, Workers};
 use alloc::boxed::Box;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 pub const HALF_WIDTH: f32 = 1.2572; // 横の視野の半分の tan。横は画面の比に関係なく 103 度
@@ -75,6 +77,7 @@ pub trait Draw {
     fn covered(&mut self, _gun: &Held, _shift: (f32, f32), _zoom: f32) {}
     fn haze(&mut self, share: f32); // 次の begin で、霞の濃さに掛ける割合
     fn lamps(&mut self, lamps: Vec<Lamp>); // 次の begin から始まる絵の間だけ点く明かり
+    fn clock(&mut self, seconds: f32); // 次の begin から始まる絵の時刻。風の揺れに使う
     fn begin(&mut self, scene: &Scene, camera: &Camera, zoom: f32, workers: &impl Workers);
     fn settled(&self) -> bool { true }
     fn quality(&mut self, _filter: bool, _fine: bool, _glow: bool) {}
@@ -105,6 +108,7 @@ impl Draw for Renderer {
     fn covered(&mut self, gun: &Held, shift: (f32, f32), zoom: f32) { Renderer::covered(self, gun, shift, zoom) }
     fn haze(&mut self, share: f32) { self.mist.share = Some(share) }
     fn lamps(&mut self, lamps: Vec<Lamp>) { Renderer::lamps(self, lamps) }
+    fn clock(&mut self, seconds: f32) { self.clock = seconds }
     fn begin(&mut self, scene: &Scene, camera: &Camera, zoom: f32, workers: &impl Workers) {
         self.half = half_height(self.width, self.height) / zoom;
         self.draw(scene, camera, workers);
@@ -151,6 +155,9 @@ pub struct Renderer {
     pub(crate) airy: bool, // 人物の後に、煙や火を重ねる
     pub(crate) props: Option<Box<Props>>, // 使っている間だけ None
     pub(crate) fogs: Vec<Core>, // 次の絵に出る、向こうの見えない煙
+    pub clock: f32, // 絵の時刻（秒）
+    pub(crate) canopy: Canopy, // 今の絵で見える枝先
+    pub(crate) leaves: Option<Arc<air::Air>>, // それがまだ描かれていなければ、枝先の絵の持ち主
     pub(crate) batch: Batch,
     pub(crate) held: Vec<Mixed>, // 手に持った物の、今の明るさで混ぜた絵。新しい順
     pub(crate) closeups: Closeups, // 目の前の人物に使う、細かい模様
@@ -187,6 +194,9 @@ impl Renderer {
             airy: false,
             props: Some(Box::new(Props::new())),
             fogs: Vec::new(),
+            clock: 0.0,
+            canopy: Canopy::default(),
+            leaves: None,
             batch: Batch::default(),
             held: Vec::new(),
             closeups: Closeups::default(),
@@ -280,6 +290,7 @@ impl Renderer {
         self.sight.screens.extend(self.fogs.drain(..).filter_map(|core| core.screen(camera, width, height, pitch)).take(FOGS));
         self.look(scene, camera);
         self.sight.shut.clear();
+        self.sprout(scene, camera);
         let half = (self.half * width as f32 / height as f32, self.half);
         self.mist.begin(scene, camera, half);
         let bulbs = bulbs(&self.lamps, camera, half, (width, height));
@@ -305,8 +316,9 @@ impl Renderer {
         }
         self.pixels = pixels;
         self.mirror.late = late;
-        if let Some(floor) = floor {
-            self.reflect(scene, camera, floor, hurry, workers);
+        match floor {
+            Some(floor) => self.reflect(scene, camera, floor, hurry, workers),
+            None => self.mirror.sight.skipped = false,
         }
         let texels = if self.rushing() { self.texels.max(RUSH.1) } else { self.texels };
         self.store.fill(scene, texels, self.cpu, workers);

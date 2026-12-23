@@ -20,11 +20,13 @@ mod effects;
 mod map;
 mod people;
 mod pipes;
+mod twigs;
 
 use effects::Effects;
 use map::Map;
 use people::People;
 use pipes::*;
+use twigs::Sprigs;
 pub use pipes::sources;
 pub use wgpu::SurfaceTargetUnsafe;
 
@@ -202,6 +204,7 @@ pub struct Gpu {
     targets: Targets,
     map: Option<Map>,
     people: People,
+    sprigs: Sprigs,
     effects: Effects,
     active: bool, // この絵で、マップを描くか
     view: View,
@@ -213,6 +216,7 @@ pub struct Gpu {
     glow: bool,
     haze: f32, // 霞の濃さに掛ける割合
     lamps: Vec<Lamp>, // 次の begin から始まる絵で点く明かり
+    clock: f32, // その絵の時刻（秒）
     shades: Vec<Shadow>,
     sheets: usize, // 使った影の絵の数
     seed: u32, // 粒子の模様を、1 枚ごとにずらす
@@ -268,6 +272,7 @@ impl Gpu {
             targets: Targets::new(&ctx, width, height, true),
             map: None,
             people: People::new(&ctx),
+            sprigs: Sprigs::new(&ctx),
             effects: Effects::new(&ctx),
             ctx,
             active: false,
@@ -280,6 +285,7 @@ impl Gpu {
             glow: true,
             haze: 1.0,
             lamps: Vec::new(),
+            clock: 0.0,
             shades: Vec::new(),
             sheets: 0,
             seed: 1,
@@ -291,7 +297,7 @@ impl Gpu {
     fn reset(&mut self, width: usize, height: usize) {
         (self.active, self.haze) = (false, 1.0);
         self.view = View::zeroed();
-        (self.people.clear(), self.effects.clear(), self.lamps.clear(), self.shades.clear());
+        (self.people.clear(), self.sprigs.clear(), self.effects.clear(), self.lamps.clear(), self.shades.clear());
         self.sheets = 0;
         if self.targets.size != (width, height, self.fine) {
             self.targets = Targets::new(&self.ctx, width, height, self.fine);
@@ -304,7 +310,7 @@ impl Gpu {
     }
 
     fn submit(&mut self, output: &w::TextureView, hud: &[u32], seconds: f32) {
-        let Gpu { ctx, targets, map, people, effects, .. } = self;
+        let Gpu { ctx, targets, map, people, sprigs, effects, .. } = self;
         ctx.queue.write_texture(
             targets.hud.as_image_copy(),
             cast_slice(hud),
@@ -335,6 +341,9 @@ impl Gpu {
                 pass.set_pipeline(&ctx.skies[side]);
                 pass.draw(0..3, 0..1);
                 people.draw(ctx, pass, &bodies, side);
+                if side == 0 {
+                    sprigs.draw(ctx, pass, map.leaves.as_ref());
+                }
             };
             if self.mirror.is_some() {
                 ctx.queue.write_buffer(&ctx.views[1], 0, cast_slice(&[self.low]));

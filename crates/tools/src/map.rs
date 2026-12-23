@@ -204,6 +204,33 @@ pub struct Material {
     #[serde(default)]
     pub light: f32, // 自分で光る強さ。模様の白い所の明るさ
     pub picture: Option<String>, // ほかの材質の絵を使うときの、その名前。同じ絵を、光らせたり光らせなかったりできる
+    pub twig: Option<Twig>, // 表面に散らす枝先
+}
+
+// 表面に散らす、枝先や草。葉が一枚ずつ見える小さな絵で、風で揺れる。当たり判定はない
+#[derive(Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct Twig {
+    pub picture: String, // textures/<名前>.png。128 四方の絵を横に並べたもの
+    pub many: f32,       // 1 m² あたりの数
+    pub long: f32,       // 根元から先まで（m）
+    pub wide: f32,       // 幅（m）
+    #[serde(default)]
+    pub rise: f32, // 伸びる向き。0 なら面にまっすぐ、正なら上へ、負なら下へ傾く
+    #[serde(default = "half")]
+    pub stray: f32, // 向きのばらつき
+    #[serde(default = "breeze")]
+    pub sway: f32, // 先の揺れる幅。長さに対する割合
+    #[serde(default)]
+    pub beside: f32, // 0 より大きければ、壁や箱がこの距離（m）より近くにある所だけに生やす
+}
+
+fn half() -> f32 {
+    0.5
+}
+
+fn breeze() -> f32 {
+    0.08
 }
 
 #[derive(Deserialize, Clone, Copy, Default)]
@@ -243,6 +270,9 @@ pub fn materials(path: &Path) -> Result<Materials, String> {
         }
         if m.tall.is_some_and(|v| v <= 0.0 || m.meters.is_none() || m.edge_tile.is_some()) {
             return Err(format!("{}: {name}: tall は、meters のある材質に、正の数で書きます。edge_tile とは一緒に使えません", path.display()));
+        }
+        if m.twig.as_ref().is_some_and(|twig| twig.many <= 0.0 || twig.long <= 0.0 || twig.wide <= 0.0 || !(0.0..=1.0).contains(&twig.sway)) {
+            return Err(format!("{}: {name}: twig の many、long、wide は正の数、sway は 0〜1 で書きます", path.display()));
         }
         if let Some(tile) = &m.edge_tile {
             let base = list.get(tile).ok_or_else(|| format!("{name}: 下地 {tile} がありません"))?;
@@ -481,9 +511,9 @@ mod tests {
                 "spawns": {{"attack": [{{"at": [1, 0, 1], "yaw": 0}}], "defend": []}}, "solids": [{solids}]}}"#
         );
         let materials = [
-            ("wall".to_string(), Material { size: 256, meters: Some(2.0), tall: None, bump: 1.0, edge_tile: None, grain: Grain::None, gloss: 0.0, light: 0.0, picture: None }),
-            ("panel".to_string(), Material { size: 256, meters: None, tall: None, bump: 0.0, edge_tile: None, grain: Grain::None, gloss: 0.0, light: 0.0, picture: None }),
-            ("poster".to_string(), Material { size: 1024, meters: Some(8.0), tall: Some(2.0), bump: 0.0, edge_tile: None, grain: Grain::None, gloss: 0.0, light: 0.0, picture: None }),
+            ("wall".to_string(), Material { size: 256, meters: Some(2.0), tall: None, bump: 1.0, edge_tile: None, grain: Grain::None, gloss: 0.0, light: 0.0, picture: None, twig: None }),
+            ("panel".to_string(), Material { size: 256, meters: None, tall: None, bump: 0.0, edge_tile: None, grain: Grain::None, gloss: 0.0, light: 0.0, picture: None, twig: None }),
+            ("poster".to_string(), Material { size: 1024, meters: Some(8.0), tall: Some(2.0), bump: 0.0, edge_tile: None, grain: Grain::None, gloss: 0.0, light: 0.0, picture: None, twig: None }),
         ].into();
         build(serde_json::from_str(&text).map_err(|e| e.to_string())?, &materials)
     }
@@ -697,6 +727,25 @@ mod tests {
             assert!(renderers[0].pixels[..] == renderers[1].pixels[..], "{i}");
         }
         assert!(renderers[0].memory() < renderers[1].memory());
+    }
+
+    // 動きながら床から目を離し、映り込みが消えたところで止まっても、描き終わりになる
+    #[test]
+    fn looking_away_from_a_mirror_settles() {
+        let far: String = (1..9).map(|i| format!(r#", {{"type": "box", "material": "wall", "min": [{0}, 0.1, 8.3], "max": [{0}.1, 0.2, 8.4]}}"#, i)).collect();
+        let near = r#"{"type": "box", "material": "wall", "min": [0, -1, 0], "max": [9, 0, 9]}, {"type": "box", "material": "wall", "min": [2, 0, 1.4], "max": [7, 4, 1.6]}"#;
+        let mut scene = baked(level(&(near.to_string() + &far)).unwrap(), 0.5, 1);
+        scene.textures.iter_mut().for_each(|texture| texture.skin.gloss = 0.5);
+        let mut renderer = Renderer::new(&scene, 160, 120, 64 << 20);
+        for turn in 0..6 {
+            let mut look = |yaw: f32| {
+                renderer.draw(&scene, &Camera::new(v3(4.5, 1.6, 1.0), yaw, 0.0), &Alone);
+                renderer.settled()
+            };
+            (0..20 + turn).for_each(|i| { look(1.6 + i as f32 * 0.01); }); // 床が見える
+            (0..20).for_each(|i| { look(i as f32 * 0.001); });             // 目の前の壁だけが見える
+            assert!((0..100).any(|_| look(0.0)), "{turn}");
+        }
     }
 
     // 日なたに落ちる影は、同じ形の箱を置いて焼いた影と同じ所に、同じ濃さで落ちる。建物の影の中では、二重に暗くならない

@@ -403,6 +403,13 @@ impl Sight {
         (top..=bottom).all(|row| self.tiles[row * across + left..=row * across + right].iter().all(|tile| depth < *tile))
     }
 
+    // 画面の上の範囲（左、右、上、下の画素。空ではない）にある、一番手前が 1/z の near の物が、全部隠れているか。look の後に呼ぶ
+    #[inline]
+    pub fn masked(&self, [left, right, top, bottom]: [usize; 4], near: f32) -> bool {
+        let (across, depth) = (self.width.div_ceil(TILE), (near * 1.001).to_bits());
+        (top / TILE..=(bottom - 1) / TILE).all(|row| self.tiles[row * across + left / TILE..=row * across + (right - 1) / TILE].iter().all(|tile| depth < *tile))
+    }
+
     // 面の見える範囲を、行ごとの区間に足す
     fn add(&mut self, index: usize, scene: &Scene, face: &Slab, camera: &Camera, covered: bool) {
         let (middle, reach) = (face.middle, face.reach);

@@ -143,7 +143,7 @@ pub fn bake(tracer: &Tracer, glows: &[Glow], samples: usize) -> Air {
         });
         (high.into_iter().fold(0.0, f32::max) / ROOF).ceil().min(255.0) as u8
     });
-    Air { corner, cell, haze: thick, fade: level.haze, sun: level.sunlight * (0.25 * SHAFT), snow: level.snow, roof, steam: level.steam.iter().filter(|steam| steam.puffs).map(|steam| (steam.min, steam.max)).collect(), bulbs: level.bulbs.clone(), levels }
+    Air { corner, cell, haze: thick, fade: level.haze, sun: level.sunlight * (0.25 * SHAFT), snow: level.snow, roof, steam: level.steam.iter().filter(|steam| steam.puffs).map(|steam| (steam.min, steam.max)).collect(), bulbs: level.bulbs.clone(), twigs: Default::default(), levels }
 }
 
 // 分かっている升だけを、軸の向きに前後 reach 個まで平均する

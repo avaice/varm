@@ -18,6 +18,7 @@ const OPEN: usize = 48; // 影のない所で、照明 1 つを調べる点の�
 // 影のふちを探すために、点ごとに調べる、光の上の場所。四隅まで調べないと、広い光の端だけが見える所を、全部の影と間違える
 const PROBES: [(f32, f32); 5] = [(0.01, 0.01), (0.99, 0.99), (0.5, 0.5), (0.99, 0.01), (0.01, 0.99)];
 const NEAR: f32 = 0.002;
+const LEAFY: f32 = 0.45; // 枝先に覆われた面に、葉の間を抜けて直接届く光の割合
 const DIM: f32 = 0.003; // これより暗い照明は数えない
 // 進み具合を出すための、焼く時間の割合。直接の光と照り返しが、ここまでに終わる
 const SHARP_PART: f32 = 0.28;
@@ -249,7 +250,7 @@ impl<'a> Tracer<'a> {
     }
 
     // p から dir の方に見える明るさ
-    fn seen(&self, glows: &[Glow], p: Vec3, dir: Vec3) -> Vec3 {
+    pub(crate) fn seen(&self, glows: &[Glow], p: Vec3, dir: Vec3) -> Vec3 {
         self.light(glows, p, dir, self.hit(p, dir))
     }
 
@@ -322,6 +323,8 @@ impl<'a> Tracer<'a> {
             lights.iter().map(move |light| probe.map_or(GONE, |(n, places)| places.iter().zip(PROBES).filter(|(place, spot)| self.lit(*light, **place, n, *spot).is_some()).count() as u8))
         }).collect();
         let (wide, count) = (to.0 - from.0, (samples * 3 / 4).max(16));
+        let leafy = self.level.settings(face.texture).and_then(|own| own.twig.as_ref()).is_some_and(|twig| twig.beside == 0.0);
+        let share = if leafy { LEAFY } else { 1.0 };
         list().zip(&dots).enumerate().filter(|(_, ((x, y), _))| (left..left + TILE).contains(x) && (top..top + TILE).contains(y)).map(|(spot, (at, dot))| {
             let dot = (*dot)?;
             let (n, axes) = self.frame(index, dot.0);
@@ -334,10 +337,10 @@ impl<'a> Tracer<'a> {
                     other != own && other != GONE
                 }));
                 if edge {
-                    (0..count).filter_map(|i| self.lit(*light, near(at, dot, i, count), n, over(i))).for_each(|(dir, color)| sum.add(n, &axes, dir, color * (1.0 / count as f32)));
+                    (0..count).filter_map(|i| self.lit(*light, near(at, dot, i, count), n, over(i))).for_each(|(dir, color)| sum.add(n, &axes, dir, color * (share / count as f32)));
                 } else if own > 0 {
                     // 影がなければ、光線を飛ばさずに多く調べて、ざらつきをなくす
-                    (0..OPEN).filter_map(|i| { let (u, v) = over(i); self.shine(*light, dot.0, n, u, v) }).for_each(|(dir, color, _)| sum.add(n, &axes, dir, color * (1.0 / OPEN as f32)));
+                    (0..OPEN).filter_map(|i| { let (u, v) = over(i); self.shine(*light, dot.0, n, u, v) }).for_each(|(dir, color, _)| sum.add(n, &axes, dir, color * (share / OPEN as f32)));
                 }
             }
             Some(sum.settle())

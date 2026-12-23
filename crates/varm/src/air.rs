@@ -5,12 +5,13 @@ use crate::light::MAX;
 use crate::math::{Camera, Vec3, small, v3};
 use crate::scene::Scene;
 use crate::simd::Cpu;
+use crate::twigs::Twigs;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use compression::deflate::Deflate;
 use compression::inflate::Format;
 
-const MAGIC: u32 = 0x3452_4941; // "AIR4"
+const MAGIC: u32 = 0x3552_4941; // "AIR5"
 pub const ROOF: f32 = 0.1;
 
 pub const COLUMNS: (usize, usize) = (33, 25); // 視線の格子の、横と縦の点の数。端の点は画面の端に当たる
@@ -34,6 +35,7 @@ pub struct Air {
     pub roof: Vec<u8>, // 横と奥行きの升ごとの、空から見て一番高い所の、corner からの高さ（ROOF m を 1 とする）。雪は、これより下には降らない
     pub steam: Vec<(Vec3, Vec3)>, // 湯気の立つ箱
     pub bulbs: Vec<Bulb>,
+    pub twigs: Twigs, // 木や生け垣の枝先
     // 横、縦、奥行きの升の数と、升ごとの 日の当たる割合 << 24 | 赤 << 16 | 緑 << 8 | 青。色は、まわりから届く光の平均（light::encode した値）。
     // 2 つ目からは、升の一辺を倍にしたもの
     pub levels: Vec<([usize; 3], Vec<u32>)>,
@@ -79,6 +81,7 @@ impl Air {
             let color = crate::light::pack(bulb.color).to_le_bytes();
             data.extend([(bulb.radius * 1000.0 + 0.5) as u8, color[0], color[1], color[2], (bulb.wink * 255.0 + 0.5) as u8]);
         }
+        self.twigs.write(&mut data);
         let mut deflate = Deflate::new(Format::Zlib);
         deflate.feed(&data);
         let mut tail = deflate.finish();
@@ -123,6 +126,7 @@ impl Air {
             color: crate::light::unpack(u32::from_le_bytes([data[13], data[14], data[15], 0])),
             wink: data[16] as f32 * (1.0 / 255.0),
         }).collect();
+        air.twigs = Twigs::read(take)?;
         (air.cell > 0.0).then_some(air)
     }
 
@@ -473,18 +477,24 @@ mod tests {
     fn air() -> Air {
         let level = |size: [usize; 3]| (size, (0..size[0] * size[1] * size[2]).map(|i| if i % size[0] >= size[0] / 2 { 0xFF40_4040 } else { 0x0040_4040 }).collect());
         let roof = (0..16 * 12).map(|i| if i % 16 < 8 { 30 } else { 0 }).collect();
-        Air { corner: v3(-2.0, 0.0, -2.0), cell: 0.5, haze: 0.05, fade: 0.02, sun: v3(1.0, 0.8, 0.6), snow: 1.0, roof, steam: vec![(v3(1.0, 2.0, 3.0), v3(4.0, 5.0, 6.0))], bulbs: vec![Bulb { at: v3(0.5, 2.0, 1.0), radius: 0.02, color: v3(4.0, 1.0, 0.0), wink: 1.0 }; 300], levels: vec![level([16, 8, 12]), level([8, 4, 6])] }
+        Air { corner: v3(-2.0, 0.0, -2.0), cell: 0.5, haze: 0.05, fade: 0.02, sun: v3(1.0, 0.8, 0.6), snow: 1.0, roof, steam: vec![(v3(1.0, 2.0, 3.0), v3(4.0, 5.0, 6.0))], bulbs: vec![Bulb { at: v3(0.5, 2.0, 1.0), radius: 0.02, color: v3(4.0, 1.0, 0.0), wink: 1.0 }; 300], levels: vec![level([16, 8, 12]), level([8, 4, 6])], ..Air::default() }
     }
 
     #[test]
     fn tail_keeps_everything() {
-        let air = air();
+        use crate::twigs::{SIDE, Twig, Twigs};
+        let twig = Twig { root: v3(1.0, 2.5, -30.0), way: v3(0.1, -0.35, 0.02), wide: -0.3, kind: 1, sway: 0.2, soft: v3(0.5, 0.25, 1.0), sunny: 0.6 };
+        let picture = (0..SIDE * SIDE * 2).map(|i| (i as u32 & 255) << 24 | (i as u32 & 127) << 8).collect();
+        let air = Air { twigs: Twigs::new(vec![twig; 3], picture), ..air() };
         let data = [vec![1, 2, 3], air.tail()].concat();
         let (rest, read) = split(&data);
         assert_eq!(rest, [1, 2, 3]);
         assert!(read.levels == air.levels && read.roof == air.roof && read.steam == air.steam && read.snow == air.snow && read.haze == air.haze && read.fade == air.fade && read.cell == air.cell);
         let (bulb, last) = (air.bulbs[0], read.bulbs[299]);
         assert!(read.bulbs.len() == 300 && last.at == bulb.at && last.wink == bulb.wink && (last.radius - bulb.radius).abs() < 1e-4 && (last.color - bulb.color).length() < 0.02);
+        let own = read.twigs.list[2];
+        assert!(read.twigs.list.len() == 3 && own.root == twig.root && (own.way - twig.way).length() < 1e-3 && (own.wide - twig.wide).abs() < 1e-3 && own.kind == 1);
+        assert!((own.soft - twig.soft).length() < 0.02 && (own.sway - twig.sway).abs() < 5e-3 && (own.sunny - twig.sunny).abs() < 5e-3 && read.twigs.pictures == air.twigs.pictures);
         assert_eq!(split(&[5; 40]).0, [5; 40]);
     }
 

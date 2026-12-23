@@ -1,5 +1,5 @@
 // マップ。面の形、焼いた光、模様、空は 1 度だけ GPU に送り、弾痕と霞だけを後から書き換える
-use super::{pipes::*, *};
+use super::{pipes::*, twigs::Leaves, *};
 use varm::{
     air::{Mist, SLICES, COLUMNS},
     baked::{self, BLOCK},
@@ -38,6 +38,7 @@ struct Slab {
 pub(super) struct Map {
     pub key: usize, // どのマップか
     pub scout: Scout,
+    pub leaves: Option<Leaves>,
     corners: w::Buffer,
     indices: w::Buffer,
     draws: Vec<Range<u32>>, // 模様ごとの、indices の範囲
@@ -120,6 +121,7 @@ impl Map {
         Map {
             key: scene.faces.as_ptr() as usize,
             scout,
+            leaves: Leaves::new(ctx, &scene.air.twigs),
             corners: ctx.buffer(w::BufferUsages::VERTEX, cast_slice(&corners)),
             indices: ctx.buffer(w::BufferUsages::INDEX, cast_slice(&indices)),
             draws,

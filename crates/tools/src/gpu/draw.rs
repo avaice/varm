@@ -18,6 +18,7 @@ use varm::{
     render::{Draw, HALF_WIDTH},
     held::Shine,
     shade::Shade,
+    twigs::Stand,
     work::Workers,
 };
 
@@ -112,6 +113,10 @@ impl Draw for Gpu {
         self.lamps = lamps;
     }
 
+    fn clock(&mut self, seconds: f32) {
+        self.clock = seconds;
+    }
+
     fn begin(&mut self, scene: &Scene, camera: &Camera, zoom: f32, _: &impl Workers) {
         if self.map.as_ref().is_none_or(|map| map.key != scene.faces.as_ptr() as usize) {
             self.map = Some(Map::new(&self.ctx, scene));
@@ -152,6 +157,10 @@ impl Draw for Gpu {
             };
             below
         });
+        if !scene.air.twigs.list.is_empty() {
+            let pitch = 2.0 / (self.view.right[3] * wide as f32);
+            self.sprigs.gather(ctx, &scene.air.twigs, &Stand::new(scene, camera, (wide, tall), pitch, &self.lamps, self.clock));
+        }
         self.kindle();
         self.look(Look::default());
     }

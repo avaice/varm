@@ -1,4 +1,5 @@
 // HILLS の模様（hl_*.png）を作る。手本は harbor.swift
+// 葉、ガラスの壁、窓、となりのビル、店先、建物の名前は midtown.py、木と生け垣の枝先は twigs.py が描く
 //   swiftc -O crates/tools/textures/hills.swift -o build/fps/hills-textures && build/fps/hills-textures crates/tools/textures
 import AppKit
 
@@ -468,163 +469,6 @@ tile("hl_stainless", 256, 1, bump: 0.2) { u, v, _ in
     return c
 }
 
-// カーテンウォール。方立 1.4 m おき、階高 4.2 m。1 枚は 4.2 m
-tile("hl_curtain", 512, 4.2, bump: 0.3) { u, v, _ in
-    let um = frac(u * 3)
-    let dm = min(um, 1 - um) * 1.4
-    let alu = Color(176, 180, 182)
-    // 横の枠: 床の線（v = 0 のまたぎ）とスパンドレルの上端
-    let dTop = min(v, 1 - v) * 4.2
-    let dSpan = abs(v - 0.785) * 4.2
-    if dTop < 0.03 || dSpan < 0.03 {
-        return alu * (dTop < 0.03 ? 0.9 : 1.0) * (0.95 + hash(Int(u * 512), 0, 141) * 0.06)
-    }
-    if dm < 0.03 {
-        return alu * (0.98 - dm * 2)
-    }
-    if dm < 0.045 { return Color(60, 70, 78) }
-    if v > 0.785 {
-        // スパンドレル。不透明な暗い青灰色
-        var s = Color(66, 82, 92) * (0.9 + cloud(u, v, 4, 143, 3) * 0.25)
-        s = s.mix(skyColor(u, 0.4, 145, Color(100, 130, 150), Color(120, 140, 154)), 0.2)
-        return s
-    }
-    let pane = hash(Int(floor(u * 3)) % 3, 0, 147)
-    var g = skyColor(u * 1.0, v * 1.0, 149, Color(86, 124, 156), Color(138, 164, 182))
-    g = g * (0.92 + pane * 0.14)
-    // 斜めの映り込み帯
-    g = g * (1 + 0.1 * pow(max(0, sin((u * 3 * 2 + v * 1.5) * 3.14159 * 2)), 6))
-    return g
-}
-
-// 内側から見た窓。方立 1.8 m おき（1 枚に 2 本）、ブラインド。1 枚は 3.6 m
-tile("hl_window", 512, 3.6, bump: 0.3) { u, v, _ in
-    let um = frac(u * 2)
-    let dm = min(um, 1 - um) * 1.8
-    let dv = min(v, 1 - v) * 3.6
-    if dm < 0.04 || dv < 0.04 {
-        let frame = Color(218, 220, 220)
-        let inner = (dm < 0.04 ? dm : dv)
-        return frame * (0.9 + inner * 2.5) * (0.97 + cloud(u, v, 4, 151, 2) * 0.06)
-    }
-    // ブラインド（上 27%）
-    if v < 0.27 {
-        let y = (v - 0.012) / 0.258
-        let slat = frac(y * 17)
-        var b = Color(226, 222, 212) * (0.88 + cloud(u, v, 5, 153, 2) * 0.1)
-        b = b * (slat < 0.14 ? 0.62 : (slat < 0.3 ? 1.0 : 0.96 + (1 - slat) * 0.06))
-        if v > 0.255 { b = b * 0.8 }
-        return b
-    }
-    // 外。空と、向かいのビルのぼやけた形
-    var sky = Color(196, 220, 240).mix(Color(236, 240, 242), smooth(0.27, 0.8, v))
-    sky = sky.mix(Color(250, 250, 250), smooth(0.5, 0.78, cloud(u, v * 0.7, 3, 155, 3)) * 0.3)
-    let n = 16.0
-    let x = u * n
-    let i = Int(floor(x)) % 16
-    let f = x - floor(x)
-    let h0 = 0.18 + 0.36 * hash(i, 0, 157)
-    let h1 = 0.18 + 0.36 * hash((i + 1) % 16, 0, 157)
-    let hh = lerp(h0, h1, smooth(0.8, 1.0, f))
-    let top = 0.95 - hh
-    let bld = smooth(top, top + 0.012, v)
-    let tone = 150 + 28 * hash(i, 1, 159)
-    var b = Color(tone, tone + 12, tone + 24)
-    // ぼやけた窓の列
-    b = b * (0.94 + 0.08 * sin(v * 3.6 / 4.2 * 6.2832 * 6))
-    var c = sky.mix(b, bld * 0.85)
-    // 地上のもや
-    c = c.mix(Color(214, 218, 220), smooth(0.86, 1.0, v) * 0.6)
-    return c
-}
-
-// となりのビル（灰色の石に縦長の窓）。1 枚は 8 m
-tile("hl_neighbor_a", 512, 8, bump: 0.5) { u, v, _ in
-    let s = cell(u, v, 5, 4)
-    var wall = Color(146, 146, 144) * (0.88 + cloud(u, v, 6, 161, 4) * 0.2) * (0.95 + hash(s.ix, s.iy, 163) * 0.08)
-    wall = wall.mix(Color(96, 96, 94), jmask(s, 1.6, 2.0, 0.012) * 0.8)
-    wall = wall * (1 - 0.12 * smooth(0.55, 0.9, noise2(u, v, 40, 3, 165)))
-    let c = cell(u, v, 5, 2)
-    let wx = c.fx, wy = c.fy
-    if wx > 0.219 && wx < 0.781 && wy > 0.2 && wy < 0.85 {
-        let inX = min(wx - 0.219, 0.781 - wx) * 1.6
-        let inY = min(wy - 0.2, 0.85 - wy) * 4
-        if inX < 0.04 || inY < 0.04 { return Color(70, 72, 74) }
-        if abs(wx - 0.5) * 1.6 < 0.02 { return Color(110, 114, 116) }
-        let g = skyColor(u * 5, (wy - 0.2) / 0.65, 167, Color(66, 88, 108), Color(40, 54, 68), 0.12)
-        return g * (0.85 + hash(c.ix, c.iy, 169) * 0.3)
-    }
-    if wx > 0.19 && wx < 0.81 && wy > 0.85 && wy < 0.88 { return Color(176, 174, 168) }
-    // 窓の下の汚れ
-    if wx > 0.22 && wx < 0.78 && wy > 0.88 { wall = wall * 0.9 }
-    return wall
-}
-
-// となりのビル（茶色のタイルに横長の窓）。1 枚は 8 m
-tile("hl_neighbor_b", 512, 8, bump: 0.6) { u, v, _ in
-    let t = cell(u, v, 20, 40)
-    var wall = Color(118, 72, 52).mix(Color(96, 58, 42), hash(t.ix, t.iy, 171)) * (0.88 + cloud(u, v, 5, 173, 3) * 0.2)
-    wall = wall.mix(Color(70, 56, 48), jmask(t, 0.4, 0.2, 0.012) * 0.7)
-    let f = cell(u, v, 1, 2)
-    let wy = f.fy
-    if wy > 0.24 && wy < 0.76 {
-        if wy < 0.28 || wy > 0.72 { return Color(66, 56, 50) }
-        let um = frac(u * 4)
-        let dm = min(um, 1 - um) * 2.0
-        if dm < 0.04 { return Color(78, 66, 58) }
-        let g = skyColor(u * 4, (wy - 0.28) / 0.44, 175, Color(70, 94, 114), Color(42, 56, 70), 0.12)
-        return g * (0.85 + hash(Int(floor(u * 4)), f.iy, 177) * 0.3)
-    }
-    if wy >= 0.76 && wy < 0.8 { return Color(176, 160, 142) }
-    return wall
-}
-
-// 向かいのビル（白いパネルに横連窓）。1 枚は 8 m
-tile("hl_neighbor_c", 512, 8, bump: 0.4) { u, v, _ in
-    let p = cell(u, v, 4, 8)
-    var wall = Color(228, 230, 230) * (0.94 + cloud(u, v, 5, 181, 3) * 0.08) * (0.97 + hash(p.ix, p.iy, 183) * 0.04)
-    wall = wall.mix(Color(150, 152, 154), jmask(p, 2, 1, 0.014) * 0.8)
-    let f = cell(u, v, 1, 2)
-    let wy = f.fy
-    if wy > 0.3 && wy < 0.7 {
-        if wy < 0.32 || wy > 0.68 { return Color(212, 214, 214) }
-        let um = frac(u * 8)
-        let dm = min(um, 1 - um)
-        if dm < 0.03 { return Color(204, 206, 206) }
-        let g = skyColor(u * 4, (wy - 0.32) / 0.36, 185, Color(76, 110, 142), Color(46, 68, 90), 0.12)
-        return g * (0.88 + hash(Int(floor(u * 8)), f.iy, 187) * 0.24)
-    }
-    return wall * (1 - 0.08 * smooth(0.7, 0.9, wy))
-}
-
-// ビルの 1 階の店のガラス面。方立 1.5 m おき。1 枚は 6 m
-tile("hl_neighbor_base", 512, 6, bump: 0.4) { u, v, _ in
-    let um = frac(u * 4)
-    let dm = min(um, 1 - um) * 1.5
-    if v < 0.07 { return Color(58, 60, 64) * (0.92 + cloud(u, v, 6, 191, 2) * 0.16) }
-    if v > 0.9 { return Color(84, 84, 86) * (0.85 + hash(Int(u * 512), Int(v * 512), 193) * 0.2) }
-    if dm < 0.04 { return Color(74, 78, 82) * (0.9 + 0.2 * dm * 10) }
-    let pane = Int(floor(u * 4)) % 4
-    let y = (v - 0.07) / 0.83
-    var c = Color(224, 184, 128).mix(Color(150, 108, 74), y)
-    // 棚と並んだ物
-    let rows = cell(u, v, 16, 6)
-    let item = hash(rows.ix, rows.iy, 195 + pane)
-    if rows.fy > 0.3 && rows.fy < 0.9 && item > 0.55 {
-        let tint = [Color(170, 60, 50), Color(70, 110, 150), Color(220, 200, 150), Color(90, 120, 80)][Int(item * 40) % 4]
-        c = c.mix(tint * 0.9, 0.2)
-    }
-    c = c * (0.9 + cloud(u, v, 5, 197, 3) * 0.2)
-    // 天井の明かり
-    let lx = frac(u * 4 * 2) - 0.5
-    let light = max(0, 1 - ((lx * lx) * 20 + pow((v - 0.1) * 6, 2)))
-    c = c.mix(Color(255, 240, 200), light * 0.8)
-    // 通りの映り込み（上ほど強い）
-    c = c.mix(Color(150, 174, 196), (1 - y) * 0.35)
-    c = c * (1 + 0.08 * pow(max(0, sin((u * 4 * 2 + v) * 3.14159 * 2)), 8))
-    return c
-}
-
 // 事務室のシステム天井。640 角、T バー。1 枚は 3.2 m
 tile("hl_ceiling", 256, 3.2, bump: 0.5) { u, v, _ in
     let c = cell(u, v, 5, 5)
@@ -671,16 +515,6 @@ tile("hl_esc_step", 256, 1, bump: 1.0) { u, v, _ in
     return c
 }
 
-// ガラスの手すり。青緑がかったガラス、縁に少し緑。1 枚は 2 m
-tile("hl_glass", 256, 2, bump: 0.1) { u, v, _ in
-    var c = Color(176, 214, 208).mix(Color(150, 196, 196), v)
-    c = c.mix(Color(232, 244, 244), smooth(0.55, 0.8, cloud(u, v, 2, 241, 3)) * 0.35)
-    c = c * (1 + 0.1 * pow(max(0, sin((u + v) * 6.2832)), 6))
-    let d = min(min(u, 1 - u), min(v, 1 - v))
-    let g = smooth(0.05, 0.0, d)
-    return c.mix(Color(70, 140, 116), g * 0.8)
-}
-
 // 黒いゴム・樹脂
 tile("hl_rubber", 128, 1, bump: 0.5) { u, v, _ in
     gray(24) * (0.85 + hash(Int(u * 128), Int(v * 128), 251) * 0.3) * (0.9 + cloud(u, v, 4, 253, 3) * 0.2)
@@ -715,19 +549,6 @@ tile("hl_fabric", 256, 1, bump: 0.7) { u, v, _ in
     let weave = ((a / 1 + b / 1) % 4 < 2) ? 1.0 : 0.82
     let t = hash(a, b, 291)
     return Color(54, 58, 72) * weave * (0.88 + t * 0.2) * (0.9 + cloud(u, v, 4, 293, 3) * 0.2)
-}
-
-// 植木と生垣の葉。1 枚は 2 m
-tile("hl_leaf", 256, 2, bump: 0.8) { u, v, _ in
-    let p = voronoi(u, v, 22, 301)
-    var c = Color(34, 76, 36).mix(Color(64, 108, 46), p.id)
-    c = c.mix(Color(26, 64, 34), cloud(u, v, 5, 303, 3) * 0.5)
-    // 葉の縁と中脈
-    let shade = 1.15 - p.d * 0.9 - p.dx * 0.12
-    c = c * shade
-    if abs(p.dx * 0.7 + p.dy * 0.7) < 0.04 && p.d < 0.6 { c = c * 1.18 }
-    if p.d > 0.62 { c = c * 0.55 }
-    return c
 }
 
 // 木の幹
@@ -912,11 +733,6 @@ let dustWhite = Color(236, 236, 230)
 func stoneAt(_ u: Double, _ v: Double, _ w: Double, _ h: Double) -> Color {
     stoneTex(frac(u * w / 3.6), frac(v * h / 3.6 + 0.05), 512)
 }
-
-sheet("hl_sign_name", 7.2, 0.8, 256, tiles: 9, back: Color(0, 0, 0), draw: { k in
-    cut("汐見台ヒルズ", 0.44, 2.1, 0.42, k, font: gothic6, kern: 0.14)
-    cut("SHIOMIDAI HILLS", 0.22, 5.5, 0.4, k, font: hnMedium, kern: 0.06, fit: 3.0)
-}) { u, v, m in inlay(grime(stoneAt(u, v, 7.2, 0.8), u, v, 501, 0.1), m, u, v, 256, 503) }
 
 sheet("hl_sign_lobby", 6.0, 1.0, 256, tiles: 6, back: Color(0, 0, 0), draw: { k in
     cut("SHIOMIDAI HILLS", 0.44, 3.0, 0.62, k, font: hnMedium, kern: 0.07, fit: 5.4)

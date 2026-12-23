@@ -9,15 +9,17 @@
 #   hl_neighbor_a〜c.jpg   となりと向かいのビル。1 枚が 16×8 m
 #   hl_neighbor_base.jpg   その 1 階の店。1 枚が 14.4×3.6 m。.glow.png は、店の灯り
 #   hl_glass.jpg           手すりのすりガラス。1 枚が 2 m
+#   hl_sign_name.jpg       石の壁に付いた、建物の名前の切り文字。7.2×0.8 m
 import math
 import os
 import random
 import sys
 
 import numpy as np
+from PIL import Image, ImageDraw, ImageFont
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from brush import Sheet, lit, mix, noise, save, save_glow, soft, step
+from brush import HERE, Sheet, lit, mix, noise, save, save_glow, soft, step
 
 
 # 点の場所（m）の表。x は右、y は上が正で、絵の下の端が base（m）。マップでは、高さを絵の高さで割った余りの所に貼られる
@@ -84,6 +86,8 @@ def leaf():
     deep = np.clip((soft(height, 26) - height) / 40, 0, 1)
     picture *= (1 - 0.45 * deep)[..., None]
     picture *= (1 + 0.10 * noise((side, side), 420, 8))[..., None]
+    # この上に枝先（twigs.py）が並ぶので、その奥に見える分だけ暗く、くすませる
+    picture = mix(picture, picture.mean(2, keepdims=True) * np.array((1.0, 1.08, 0.86)), 0.18) * 0.66
     save(picture, "hl_leaf", (1024, 1024))
 
 
@@ -174,8 +178,11 @@ def curtain():
     up = np.clip((y - 4.5) / 4.1, 0, 1)
     sky = mix(np.array((160, 184, 202), float), np.array((74, 112, 156), float), up ** 0.8)
     sky = mix(sky, np.array((222, 228, 232), float) * light[..., None], dense * 0.85)
-    town, there = city(x, y, width, 4.5, 0.7, 2.3, 7, (150, 168, 182))
-    view = mix(sky, town, there)
+    # 向かいの町は、ゆがんだガラスに映るので、ぼやけた形だけにする
+    town, there = city(x, y, width, 4.5, 0.6, 1.9, 7, (150, 168, 182), (2.6, 5.6), (1.3, 0.62))
+    blur = soft(there, 11)
+    town = np.stack([soft(town[..., k] * there, 11) for k in range(3)], -1) / np.maximum(blur, 0.02)[..., None]
+    view = mix(sky, town, np.clip(blur, 0, 1) * 0.62)
     view = broken(view, cell, 14, 9)
     # 中は、少し暗い部屋が透けて見える。天井の灯りの列と、机の並び
     rng = np.random.default_rng(12)
@@ -254,18 +261,80 @@ def window():
     save_glow(glow, "hl_window", (512, 128))
 
 
+# 横に並ぶ、丸い木の葉の塊。上からの光で、塊ごとに上が明るく、下と塊の間が暗い。色と、塊のある所を返す
+def crowns(x, y, width, low, high, seed):
+    rng = np.random.default_rng(seed)
+    leaves = 0.45 * noise(x.shape, 11, seed + 1) + 0.55 * noise(x.shape, 5, seed + 2)
+    high_at, light = np.full(x.shape, -9.0), np.zeros(x.shape)
+    at = 0.0
+    while at < width:
+        r = rng.uniform(0.30, 0.52)
+        middle = rng.uniform(low, high) - r * 0.4
+        # 1 本の木は、小さな塊のかたまり
+        for k in range(26):
+            a, far = rng.uniform(0, math.tau), r * math.sqrt(rng.uniform(0, 1)) * 0.9
+            cx, cy, own = at + math.cos(a) * far, middle + math.sin(a) * far * 0.8, r * rng.uniform(0.17, 0.36)
+            dx, dy = (x - cx + width / 2) % width - width / 2, y - cy
+            part = 1 - (dx * dx + dy * dy * 1.5) / own ** 2 + 0.42 * leaves
+            front = part + 0.9 * rng.uniform(0, 1)
+            # 塊の上と、木全体の上の方が明るい
+            shine = 0.52 + 0.24 * np.clip(dy / own, -1, 1) + 0.10 * np.clip(dx / own, -1, 1) + 0.26 * (cy - middle) / r
+            over = (part > 0) & (front > high_at)
+            high_at, light = np.where(over, front, high_at), np.where(over, shine * (0.66 + 0.34 * np.clip(part * 1.6, 0, 1)), light)
+        at += r * rng.uniform(1.1, 1.7)
+    there = np.clip(soft((high_at > -9).astype(float), 0.8) + (y < low - 0.25), 0, 1)
+    light = np.where(high_at > -9, light, 0.22) * (1 + 0.30 * leaves)
+    return mix(np.array((38, 56, 34), float), np.array((132, 160, 84), float), np.clip(soft(light, 0.6), 0, 1.1)), there
+
+
 def window_lobby():
     size, width, height = (2048, 1024), 14.4, 7.2
     x, y = world(size, width, height, 2.0)                                # 使うのは 2.8〜9.0 m の所
     picture, glow = panorama(x.shape, x, y, 2.6, 81, [(2.2, 4.6, (1.2, 2.8), 0.50, 0.9), (1.4, 3.2, (1.6, 3.8), 0.22, 1.2), (0.6, 1.7, (2.0, 4.6), 0.0, 1.5)])
-    # 手前の並木
-    tops = 3.35 + 0.22 * noise(x.shape, (260, 9000), 91) + 0.10 * noise(x.shape, 40, 92) + 0.05 * noise(x.shape, 12, 93)
-    trees = step(0.02, -0.02, y - tops)
-    green = np.array((70, 98, 56), float) * (0.95 + 0.20 * noise(x.shape, 14, 94) + 0.12 * noise(x.shape, 5, 95))[..., None]
-    picture, glow = mix(picture, green, trees), glow * (1 - trees) + 0.28 * trees
+    # 手前の並木。奥の列ほど、かすんで高い
+    for row, (low, high, haze) in enumerate(((3.05, 3.40, 0.42), (2.80, 3.20, 0.20), (2.45, 2.95, 0.0))):
+        green, trees = crowns(x, y, width, low, high, 91 + row * 10)
+        picture = mix(picture, mix(green, (188, 206, 212), haze), trees)
+        glow = glow * (1 - trees) + trees * (0.24 + 0.4 * haze)
     picture, glow = frames(picture, glow, x, y, 0.0, (2.84, 4.7, 6.75, 8.94), 0.05, 72, (176, 180, 182))
     save(picture, "hl_window_lobby")
     save_glow(glow, "hl_window_lobby", (512, 256))
+
+
+# ---- 建物の名前 ----
+def letters(shape, scale, lines):
+    image = Image.new("L", (shape[1] * 3, shape[0] * 3))
+    draw = ImageDraw.Draw(image)
+    for text, tall, cx, cy, kern, weight in lines:
+        face = ImageFont.truetype(f"/usr/share/fonts/opentype/noto/NotoSansCJK-{weight}.ttc", int(tall * 1.14 * scale[1] * 3))
+        widths = [face.getlength(c) + kern * scale[0] * 3 for c in text]
+        at, base = cx * scale[0] * 3 - (sum(widths) - kern * scale[0] * 3) / 2, cy * scale[1] * 3
+        for c, wide in zip(text, widths):
+            draw.text((at, base), c, fill=255, font=face, anchor="lm")
+            at += wide
+    return np.asarray(image.resize((shape[1], shape[0]), Image.BOX), float) / 255
+
+
+def nameplate():
+    size, width, height, left, top = (2048, 256), 7.2, 0.8, -18.6, 4.15      # 左と上の端の、マップでの場所
+    scale = (size[0] / width, size[1] / height)
+    ys, xs = np.mgrid[0:size[1], 0:size[0]]
+    # まわりの壁と同じ石（1 枚が 3.6 m）を、つながる位置で敷く
+    stone = Image.open(os.path.join(HERE, "hl_stone.jpg")).convert("RGB")
+    side = stone.width
+    u = ((left + (xs + 0.5) / scale[0]) / 3.6 % 1 * side).astype(int) % side
+    v = (-(top - (ys + 0.5) / scale[1]) / 3.6 % 1 * side).astype(int) % side
+    picture = np.asarray(stone, float)[v, u]
+    form = letters((size[1], size[0]), scale, [("汐見台ヒルズ", 0.40, 2.05, 0.385, 0.10, "Bold"), ("SHIOMIDAI HILLS", 0.20, 5.5, 0.40, 0.05, "Bold")])
+    # 壁から浮いた、濃い青銅の文字。日は右上から当たる
+    for down, across, blur, dark in ((13, -7, 3.0, 0.42), (7, -4, 1.4, 0.40)):
+        shadow = np.roll(np.roll(soft(form, blur), down, 0), across, 1)
+        picture *= (1 - dark * np.clip(shadow, 0, 1))[..., None]
+    metal = np.array((70, 60, 50), float) * (1 + 0.05 * noise(form.shape, (90, 2), 5) + 0.10 * (0.5 - ys / size[1]))[..., None]
+    thick = soft(form, 1.0)
+    edge = np.clip((thick - np.roll(np.roll(thick, 2, 0), -2, 1)), -1, 1)      # 右上のふちは光り、左下のふちは暗い
+    metal = metal * (1 + np.clip(edge, -1, 0) * 0.5)[..., None] + np.clip(edge, 0, 1)[..., None] * np.array((120, 108, 92), float)
+    save(mix(picture, metal, form), "hl_sign_name")
 
 
 # ---- となりのビル ----
@@ -600,7 +669,7 @@ def base():
 
 DRAW = {
     "leaf": leaf, "tower": tower, "curtain": curtain, "window": window, "window_lobby": window_lobby,
-    "a": neighbor_a, "b": neighbor_b, "c": neighbor_c, "base": base, "glass": balustrade,
+    "a": neighbor_a, "b": neighbor_b, "c": neighbor_c, "base": base, "glass": balustrade, "sign": nameplate,
 }
 
 for name in sys.argv[1:] or DRAW:
