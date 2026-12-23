@@ -7,9 +7,9 @@ mod cast;
 #[path = "models/parallel.rs"]
 mod parallel;
 #[path = "models/props.rs"]
+#[allow(dead_code)] // 狙撃銃は opening が使う
 mod props;
 #[path = "models/shape.rs"]
-#[allow(dead_code)] // 残りは opening が使う
 mod shape;
 #[path = "models/sheet.rs"]
 mod sheet;
@@ -22,7 +22,7 @@ mod tree;
 #[path = "models/unwrap.rs"]
 mod unwrap;
 
-use shape::Shape;
+use shape::loft;
 use varm::body::{HIP, KNEE};
 use varm::cast::*;
 use varm::math::v3;
@@ -40,11 +40,8 @@ const CASTS: [(Character, &str); 5] = [
 const BEND: f32 = 0.28; // 立っているときに膝が曲がる角度の、半分の tan
 
 fn thigh(sides: usize) -> Mesh {
-    let mut thigh = Shape::new(0);
-    thigh.n = sides;
-    thigh.loft(TIGHTS, &[[98.,976.,0.,50.,52.],[98.,905.,0.,91.,94.],[98.,777.,0.,86.,90.],
-        [98.,535.,0.,60.,61.],[98.,491.,0.,58.,58.],[98.,450.,0.,40.,39.]]);
-    thigh.finish(HIP)
+    loft(TIGHTS, &[[98.,976.,0.,50.,52.],[98.,905.,0.,91.,94.],[98.,777.,0.,86.,90.],
+        [98.,535.,0.,60.,61.],[98.,491.,0.,58.,58.],[98.,450.,0.,40.,39.]], sides, HIP)
 }
 
 // 腿とすねは、丸い端どうしが膝の中で重なる。境目で面の向きが急に変わると、陰の濃さが違って線に見えるので、

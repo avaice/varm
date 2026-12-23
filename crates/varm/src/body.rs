@@ -698,16 +698,16 @@ impl Body {
         self.draw_posed(renderer, camera, models, appearance, None);
     }
 
-    // staged は、オープニングの姿勢と、上半身の形（手を伸ばしたもの）、小銃の代わりに持つ銃
-    pub fn draw_posed(&self, renderer: &mut impl Draw, camera: &Camera, models: &Models, appearance: Appearance, staged: Option<(Pose, Option<&Part>, Option<&Part>)>) {
-        let pose = staged.map(|(pose, _, _)| pose);
+    // staged は、オープニングの姿勢と、小銃の代わりに持つ銃
+    pub fn draw_posed(&self, renderer: &mut impl Draw, camera: &Camera, models: &Models, appearance: Appearance, staged: Option<(Pose, Option<&Part>)>) {
+        let pose = staged.map(|(pose, _)| pose);
         let middle = self.at + v3(0.0, 0.9, 0.0);
         let Some(size) = renderer.size_at(camera, middle, 1.1) else { return };
         // 倒れた体は、横に長い
         let reach = if self.fall > 0.0 { 2.2 } else { 1.0 };
         let loose = self.fall > 0.0;
-        // 爆弾へ手を伸ばす度合い。手を伸ばした形があるキャラは、その形を使う
-        let reaching = staged.map_or(ease(self.work), |(pose, upper, _)| if upper.is_none() { pose.reach } else { 0.0 });
+        // 爆弾へ手を伸ばす度合い
+        let reaching = pose.map_or(ease(self.work), |pose| pose.reach);
         if renderer.hidden(camera, self.at - v3(reach, 0.0, reach), self.at + v3(reach, 1.95, reach)) {
             return;
         }
@@ -747,12 +747,8 @@ impl Body {
         };
         head.roll(roll);
         if !empty {
-            match staged.and_then(|(_, _, gun)| gun) {
-                Some(gun) => {
-                    let mut sand = colors;
-                    sand[cast::TAN as usize] = v3(0.36, 0.238, 0.117);
-                    renderer.mesh(camera, &gun[level], &held, &sand, &self.glow);
-                }
+            match staged.and_then(|(_, gun)| gun) {
+                Some(gun) => renderer.mesh(camera, &gun[level], &held, &colors, &self.glow),
                 None => {
                     let table = models.0.get(cast::TABLE).filter(|_| self.table).map(|part| &part[level]);
                     renderer.mesh(camera, table.unwrap_or(model(cast::HELD)), &held, &colors, &self.glow);
@@ -762,9 +758,7 @@ impl Body {
         // シオリの後ろ髪は頭・上着・スカートにも分割されている。
         // オープニングの深い前傾でも、境界の両側を同じ位置で曲げる。
         let joined = pose.is_some() && who == Character::Shiori && !loose;
-        let staged_upper = staged.and_then(|(_, upper, _)| upper);
         if joined {
-            let upper = staged_upper.map_or_else(|| model(start + cast::UPPER), |part| &part[level]);
             let arms = (reaching > 0.0).then(|| Reach::new(reaching));
             let hair = self.locks(head, pose);
             let mut piece = |mesh: &Mesh, bone: &Bone, pivot: Vec3, light: &Glow, reach: Option<&Reach>| {
@@ -790,15 +784,13 @@ impl Body {
                 };
                 renderer.bent(camera, mesh, bone, &colors, light, Some((&shape, 1.0)));
             };
-            piece(upper, &bones.upper, WAIST, &self.glow, arms.as_ref());
+            piece(model(start + cast::UPPER), &bones.upper, WAIST, &self.glow, arms.as_ref());
             piece(model(start + cast::HEAD), &head, NECK, &portrait, None);
             piece(model(start + cast::LOCKS), &hair, cast::KNOT, &portrait, None);
             piece(model(start + cast::SKIRT), &skirt(&bones), v3(0.0, HIP.y, 0.0), &self.glow, None);
         } else {
-            match staged_upper {
-                Some(upper) => renderer.mesh(camera, &upper[level], &bones.upper, &colors, &self.glow),
-                None if loose || reaching > 0.0 => {}
-                None => renderer.mesh(camera, model(start + cast::UPPER), &bones.upper, &colors, &self.glow),
+            if !loose && reaching <= 0.0 {
+                renderer.mesh(camera, model(start + cast::UPPER), &bones.upper, &colors, &self.glow);
             }
             renderer.mesh(camera, model(start + cast::HEAD), &head, &colors, &portrait);
         }

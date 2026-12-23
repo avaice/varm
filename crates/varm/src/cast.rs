@@ -20,6 +20,7 @@ pub enum Expression {
     Down,
 }
 
+#[derive(Clone, Copy)]
 pub struct Appearance {
     pub who: Character,
     pub side: usize,

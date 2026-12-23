@@ -1,9 +1,9 @@
-// 手に持つ銃とターンテーブル、置いた爆弾の形。一人称の絵と同じ距離の場から作る。座標は x が右、y が上、z が前で、足元が 0
+// 手に持つ銃とターンテーブル、置いた爆弾の形。狙撃銃は、オープニングだけに出る。一人称の絵と同じ距離の場から作る。座標は x が右、y が上、z が前で、足元が 0
 use super::carve::{Mold, Steps, carve};
 use varm::body::WAIST;
 use varm::math::{Vec3, v3};
 use varm::model::Part;
-use varm_tools::arms::{Pile, Stuff, bomb, rifle, table};
+use varm_tools::arms::{Pile, Stuff, bomb, rifle, sniper, table};
 
 const GUN: Steps = [(0.0005, 512), (0.0014, 512), (0.0040, 256), (0.0100, 128)];
 const GRIP: Vec3 = v3(0.10, 1.484, 0.275); // 人物の手に合わせた、銃の原点
@@ -29,6 +29,19 @@ fn held(p: Vec3) -> (f32, Stuff) {
 
 pub fn rifle() -> Part {
     carve(&Mold { scene: held, low: v3(0.045, 1.250, -0.080), high: v3(0.155, 1.545, 0.820), step: 0.0016, label: None }, &GUN, WAIST)
+}
+
+// 狙撃銃は、寸法を変えない。銃床の後ろは体に隠れる
+const LONG_GRIP: Vec3 = v3(0.10, 1.490, 0.310);
+
+fn long(p: Vec3) -> (f32, Stuff) {
+    let mut pile = Pile::default();
+    sniper::body(p - LONG_GRIP, &mut pile);
+    pile.0
+}
+
+pub fn sniper() -> Part {
+    carve(&Mold { scene: long, low: LONG_GRIP + v3(-0.050, -0.170, -0.416), high: LONG_GRIP + v3(0.090, 0.116, 0.852), step: 0.0016, label: None }, &GUN, WAIST)
 }
 
 // ターンテーブルは、胸の前で、天板を上にして両手で持つ。ラベルは人物の色

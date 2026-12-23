@@ -52,7 +52,7 @@ build_bin() {
 
 # $1 のマップを焼く元のうち、$2 より新しいもの。模様は、マップが使うものだけを見る
 changed() {
-    find "$1" crates/tools/textures/materials.json crates/tools/src crates/varm/src/{scene,light,baked,squash,dome,render,nav,player}.rs -type f -newer "$2" ! -name run.rs ! -name check.rs ! -name gun.rs ! -name models.rs ! -name minimap.rs ! -path '*/bin/models/*' ! -name threads.rs ! -name opening.rs ! -name font.rs ! -name song.rs ! -name 'speaker*.rs' ! -path '*/src/gpu/*' ! -path '*/src/arms/*' ! -name lods.rs ! -name wire.rs
+    find "$1" crates/tools/textures/materials.json crates/tools/src crates/varm/src/{scene,light,baked,squash,dome,air,sight,nav,player}.rs -type f -newer "$2" ! -name run.rs ! -name check.rs ! -name gun.rs ! -name models.rs ! -name minimap.rs ! -path '*/bin/models/*' ! -name threads.rs ! -name opening.rs ! -name font.rs ! -name song.rs ! -name 'speaker*.rs' ! -path '*/src/gpu/*' ! -path '*/src/arms/*' ! -name lods.rs ! -name sky.rs ! -name wire.rs
     find crates/tools/textures -maxdepth 1 \( -name '*.png' -o -name '*.jpg' \) -newer "$2" | while read -r image; do
         local name="$(basename "$image")"
         ! grep -q "\"${name%.*}\"" "$1" || echo "$image"
@@ -85,15 +85,16 @@ bake() {
     fi
 }
 
-# 手に持つ武器の絵、兵士の形、字（platforms/kingy に入れる）
+# 手に持つ武器の絵、兵士の形、字（platforms/kingy に入れる）。武器の <名前>-fine.bin は縦横 2 倍の細かさで、GPU で描く版が使う
 mkdir -p build/fps
 stale() { [ ! -f "$1" ] || [ -n "$(find "${@:2}" -newer "$1")" ]; }
 for weapon in rifle sniper pistol turntable scratch; do
-    held="build/fps/$weapon.bin"
-    [ "$weapon" = rifle ] && held=build/fps/gun.bin
-    if stale "$held" crates/tools/src/{bin/gun.rs,arms,trace.rs} crates/varm/src/sprite.rs; then
+    held="build/fps/$weapon"
+    [ "$weapon" = rifle ] && held=build/fps/gun
+    made=(crates/tools/src/{bin/gun.rs,arms} crates/varm/src/sprite.rs)
+    if stale "$held.bin" "${made[@]}" || stale "$held-fine.bin" "${made[@]}"; then
         build_bin gun
-        crates/tools/target/release/gun "$held" --weapon "$weapon" --samples 200 >&2
+        crates/tools/target/release/gun "$held.bin" --weapon "$weapon" --samples 200 --fine "$held-fine.bin" >&2
     fi
 done
 if stale build/fps/models.bin crates/tools/src/{bin/models.rs,bin/models,arms} crates/tools/cast/*.kpc crates/varm/src/{body,cast,model}.rs; then
@@ -151,7 +152,7 @@ END
 # タイトルで流すオープニング。台本と曲は crates/tools/opening にある
 opening() {
     local file=build/fps/opening.bin
-    if stale "$file" crates/tools/opening crates/tools/src/bin/opening.rs crates/tools/src/bin/models; then
+    if stale "$file" crates/tools/opening crates/tools/src/{bin/opening.rs,bin/models,arms} crates/varm/src/{opening,model}.rs; then
         python3 -B crates/tools/opening/timeline.py > build/fps/opening.txt
         build_bin opening
         crates/tools/target/release/opening "$file" build/fps/opening.txt crates/tools/opening/music.m4a >&2

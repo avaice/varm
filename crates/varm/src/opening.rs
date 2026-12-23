@@ -1,5 +1,5 @@
 // タイトルで流すオープニング。Ruins での 60 秒の場面を、曲に合わせてその場で描き、繰り返す
-// データは varm-tools の opening が作る: 台本（24 コマ/秒）、足す形、曲
+// データは varm-tools の opening が作る: 台本（24 コマ/秒）、小銃の代わりに持つ狙撃銃の形、曲
 //   台本の 1 コマ: カメラ 7（x y z yaw pitch roll zoom）、時刻、色へ寄せる割合、色 3、爆弾の高さ（-1 以下で出さない）、
 //   火花 3（経過、x z）、スコープ、煙の数と煙ごとに 10（x y z 半径 濃さ 経過 色 3 周りの光の割合）、
 //   投げ物の数と投げ物ごとに 3（x y z。y が 50 を超えるものは弾で、高さは y - 100）、人物ごとに 18
@@ -8,7 +8,7 @@ use crate::cast::{self, Appearance, CAST, FACES};
 use crate::effects::Effects;
 use crate::game::Art;
 use crate::math::{Camera, Vec3, v3};
-use crate::model::{Bone, Corner, Glow, LEVELS, Mesh, Models, Part};
+use crate::model::{Bone, Glow, Models};
 use crate::player::Player;
 use crate::post::{Grade, Look, Post};
 use crate::render::{Draw, Renderer};
@@ -18,11 +18,8 @@ use crate::work::Workers;
 use alloc::rc::Rc;
 use alloc::vec::Vec;
 
-pub const MAGIC: u32 = u32::from_le_bytes(*b"KOP1");
+pub const MAGIC: u32 = u32::from_le_bytes(*b"KOP2");
 pub const MAP: &str = "ruins";
-// 足す形の並び。小銃の代わりに持つスナイパー、続いて CAST の順に、両手を床へ下ろした上半身
-pub const SNIPER: usize = 0;
-pub const PARTS: usize = 1 + CAST.len();
 
 const FPS: f32 = 24.0;
 const HEAD: usize = 17; // 煙の数の位置
@@ -30,7 +27,7 @@ const ACTOR: usize = 18;
 const PLANTED: f32 = 18.73; // 設置が終わる
 const BLAST: f32 = 58.73;
 const SPOT: Vec3 = v3(90., 4.827, -33.);
-const SCOPED: usize = 7; // スナイパーを持つ人物の番号
+const SCOPED: usize = 7; // 狙撃銃を持つ人物の番号
 // 人物の番号（0〜4 が攻め、5〜9 が守り）ごとの、CAST の見た目。攻めの主役は Shiori、守りの主役は Nana
 const LOOKS: [usize; 10] = [3, 1, 2, 0, 4, 2, 1, 0, 3, 4];
 pub const LOOK: Look = Look { bloom: 0.125, grain: 0.7, target: 0.172, corner: 0.0 };
@@ -53,7 +50,7 @@ impl<'a> Cursor<'a> {
 pub struct Opening {
     frames: Vec<Vec<f32>>,
     cuts: Vec<bool>, // i 番目のコマと次のコマの間で、場面が切り替わる
-    parts: Models,
+    sniper: Models, // 1 つだけ
     pub music: Rc<[i16]>,
 }
 
@@ -74,14 +71,14 @@ impl Opening {
             frames.push(frame);
         }
         let len = data.word()?;
-        let parts = Models::parts(data.bytes(len)?, PARTS)?;
+        let sniper = Models::parts(data.bytes(len)?, 1)?;
         let len = data.word()?;
         let music: Vec<i16> = data.bytes(len * 4)?.chunks_exact(2).map(|v| i16::from_le_bytes([v[0], v[1]])).collect();
         if frames.is_empty() {
             return None;
         }
         let cuts = cuts(&frames);
-        Some(Opening { frames, cuts, parts, music: music.into() })
+        Some(Opening { frames, cuts, sniper, music: music.into() })
     }
 
     // 1 周の秒数
@@ -189,21 +186,6 @@ fn bulb(t: f32) -> f32 {
     }
 }
 
-// 頂点ごとに混ぜた形。つながりは同じ
-fn blend(from: &Mesh, to: &Mesh, k: f32) -> Mesh {
-    let corners = (0..from.count()).map(|i| (from.corner(i), to.corner(i))).map(|(a, b)| Corner {
-        at: a.at + (b.at - a.at) * k,
-        normal: (a.normal + (b.normal - a.normal) * k).unit(),
-        stuff: b.stuff,
-        shade: a.shade + (b.shade - a.shade) * k,
-        uv: b.uv,
-    }).collect();
-    match &to.atlas {
-        Some(atlas) => Mesh::painted(corners, to.faces.clone(), atlas.clone()),
-        None => Mesh::new(corners, to.faces.clone()),
-    }
-}
-
 // 描く道具。タイトルにいる間だけ持つ
 pub struct Show {
     renderer: Renderer,
@@ -289,21 +271,12 @@ impl Show {
             let glow = Glow { soft: blue * 0.56 + local * 0.245 + warm, hard: v3(0.225, 0.176, 0.142) + local * 0.245 + warm, dir: v3(-0.42, 0.78, -0.47) };
             body.stage(m[5], m[6].to_radians(), (m[9], m[10]), m[7], glow);
             let pose = Pose { glance: m[11].to_radians(), tilt: m[12].to_radians(), kneel: m[13], twist: m[14].to_radians(), sway: m[16], reach: m[17] };
-            let look = LOOKS[id % LOOKS.len()];
-            let who = CAST[look];
-            let reached = &opening.parts.0[SNIPER + 1 + look];
-            let stock = &models.0[who.start() + cast::UPPER];
-            // 伸ばしている途中は、伸ばす前と伸ばした形を混ぜる
-            // Blender で作ったキャラは、手を伸ばした形がないので、そのままの上半身
-            let fits = (0..LEVELS).all(|l| stock[l].count() == reached[l].count());
-            let blended: Option<Part> = (fits && pose.reach > 0. && pose.reach < 1.)
-                .then(|| core::array::from_fn(|l| blend(&stock[l], &reached[l], pose.reach)));
-            let upper = if pose.reach <= 0. || !fits { None } else { Some(blended.as_ref().unwrap_or(reached)) };
-            let extra = (id == SCOPED).then_some(&opening.parts.0[SNIPER]);
+            let who = CAST[LOOKS[id % LOOKS.len()]];
+            let sniper = (id == SCOPED).then_some(&opening.sniper.0[0]);
             let expression = FACES[(m[15] as usize).min(FACES.len() - 1)];
-            body.draw_posed(r, &c, models, Appearance { who, side: id / CAST.len(), expression }, Some((pose, upper, extra)));
+            body.draw_posed(r, &c, models, Appearance { who, side: id / CAST.len(), expression }, Some((pose, sniper)));
             if m[8] > 0. {
-                lights.push((body.muzzle_posed(pose, extra.is_some()), m[8]));
+                lights.push((body.muzzle_posed(pose, sniper.is_some()), m[8]));
                 flashes = flashes.max(m[8]);
             }
         }
@@ -386,7 +359,7 @@ mod tests {
 
     #[test]
     fn yaw_turns_the_short_way() {
-        let opening = Opening { frames: alloc::vec![frame(0.0, 170.0), frame(0.0, -170.0), frame(0.0, -150.0)], cuts: alloc::vec![false, false, true], parts: Models(Vec::new()), music: Rc::from([0i16; 2]) };
+        let opening = Opening { frames: alloc::vec![frame(0.0, 170.0), frame(0.0, -170.0), frame(0.0, -150.0)], cuts: alloc::vec![false, false, true], sniper: Models(Vec::new()), music: Rc::from([0i16; 2]) };
         let yaw = opening.at(0.5 / FPS)[3];
         assert!((yaw - 180.0).abs() < 0.01, "{yaw}");
     }

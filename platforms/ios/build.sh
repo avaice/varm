@@ -13,7 +13,7 @@ cargo build --release --target "$target"
 cmp -s "target/$target/release/libvarm_ios.a" "$BUILT_PRODUCTS_DIR/libvarm_ios.a" || cp "target/$target/release/libvarm_ios.a" "$BUILT_PRODUCTS_DIR/"
 
 build=../../build/fps
-for file in gun.bin sniper.bin pistol.bin turntable.bin scratch.bin models.bin font.ttf opening.bin loading.wav loading-christmas.wav ruins.bin; do
+for file in {gun,sniper,pistol,turntable,scratch}-fine.bin models.bin font.ttf opening.bin loading.wav loading-christmas.wav ruins.bin; do
     if [ ! -f "$build/$file" ]; then
         echo "error: build/fps/$file がありません。./dev.sh ios を実行してください" >&2
         exit 1
@@ -22,7 +22,7 @@ done
 
 out="$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/fps"
 mkdir -p "$out/maps"
-rsync -a "$build"/{gun,sniper,pistol,turntable,scratch,models}.bin "$build"/{font.ttf,opening.bin,loading.wav,loading-christmas.wav} ../../crates/tools/textures/materials.json "$out/"
+rsync -a "$build"/{gun,sniper,pistol,turntable,scratch}-fine.bin "$build"/{models.bin,font.ttf,opening.bin,loading.wav,loading-christmas.wav} ../../crates/tools/textures/materials.json "$out/"
 # カスタム専用のマップ（app.rs の CUSTOM_MAPS と病院）は入れない。dev.sh の ios も同じ
 rm -f "$out"/maps/*
 for json in ../../crates/tools/maps/*.json; do

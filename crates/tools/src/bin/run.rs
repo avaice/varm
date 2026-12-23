@@ -87,9 +87,11 @@ fn song(data: &[u8]) -> Option<Rc<[i16]>> {
 // 手に持つ武器の絵。Weapon の順
 const GUNS: [&str; WEAPONS] = ["gun", "sniper", "pistol", "turntable"];
 
-fn art() -> Result<Art, String> {
-    let guns: Vec<Sprite> = GUNS.iter().map(|name| read(&format!("build/fps/{name}.bin"), Sprite::read)).collect::<Result<_, _>>()?;
-    Ok(Art::new(guns.try_into().ok().unwrap(), read("build/fps/scratch.bin", Sprite::read)?, read("build/fps/models.bin", Models::read)?))
+// fine なら、武器は縦横 2 倍の細かさの絵を使う。GPU で大きな画面に描くとき用
+fn art(fine: bool) -> Result<Art, String> {
+    let held = |name: &str| read(&format!("build/fps/{name}{}.bin", if fine { "-fine" } else { "" }), Sprite::read);
+    let guns: Vec<Sprite> = GUNS.iter().map(|name| held(name)).collect::<Result<_, _>>()?;
+    Ok(Art::new(guns.try_into().ok().unwrap(), held("scratch")?, read("build/fps/models.bin", Models::read)?))
 }
 
 fn number<T: std::str::FromStr>(text: &String) -> Result<T, String> {
@@ -139,7 +141,7 @@ impl Device {
             _ => ((left, right), None),
         };
         app.touch = true;
-        app.resize(View { width, height, scale: 1 });
+        app.resize(View::fit(width, height));
         app.safe((band.0 * ratio) as usize, (band.1 * ratio) as usize, hole.map(|rect| rect.map(|v| v * ratio)));
     }
 }
@@ -192,17 +194,26 @@ fn shot(scene: &Scene, args: &[String]) -> Result<(), String> {
         [x, y, z, yaw, pitch] => Camera::new(v3(x, y, z) + eye, yaw.to_radians(), pitch.to_radians()),
         _ => return Err("場所と向きは x y z yaw pitch の 5 つで書きます".into()),
     };
-    let (width, height) = (WIDTH * 2, HEIGHT * 2);
     let workers = Threads::new();
     let mut renderer = Renderer::new(scene, WIDTH, HEIGHT, MEMORY);
     renderer.draw(scene, &camera, &workers);
     while !renderer.settled() {
         renderer.draw(scene, &camera, &workers);
     }
+    save(file, &mut renderer, &workers)
+}
+
+// 描いた絵を仕上げて、PNG に書く
+fn save(file: &str, renderer: &mut Renderer, workers: &Threads) -> Result<(), String> {
+    let (width, height) = (renderer.width, renderer.height);
     let mut screen = vec![0u32; width * height];
-    Post::new().finish(&mut renderer, 0.0, &mut screen, width, 2, &workers);
+    Post::new().finish(renderer, 0.0, &mut screen, width, (width, height), workers);
+    write(file, width, height, &mut screen)
+}
+
+fn write(file: &str, width: usize, height: usize, screen: &mut [u32]) -> Result<(), String> {
     screen.iter_mut().for_each(|p| *p |= 0xFF00_0000);
-    std::fs::write(file, encode_png(width, height, &screen)).map_err(|e| e.to_string())
+    std::fs::write(file, encode_png(width, height, screen)).map_err(|e| e.to_string())
 }
 
 fn look(scene: &Scene, args: &[String]) -> Result<(), String> {
@@ -217,18 +228,15 @@ fn look(scene: &Scene, args: &[String]) -> Result<(), String> {
     let face = *FACES.get(face).ok_or("表情は 0〜5")?;
     let single = args.get(5).map(|s| number::<usize>(s)).transpose()?;
     if single.is_some_and(|i| i >= CAST.len()) { return Err("人物は 0〜4".into()); }
-    let art = art()?;
+    let art = art(false)?;
     let spawn = &scene.attack[0];
     let ahead = Camera::new(spawn.at, spawn.yaw, 0.0).forward;
     // 1 m より近ければ、顔を写す
     let camera = Camera::new(spawn.at + ahead * 4.5 + v3(0.0, if far < 1.0 { 1.6 } else { 0.94 }, 0.0), spawn.yaw, 0.0);
-    let (width, height) = (if single.is_some() { WIDTH*2 } else if far < 1.0 { 2048 } else { 1536 }, HEIGHT * 2);
+    let width = if single.is_some() { WIDTH } else if far < 1.0 { 2048 } else { 1536 };
     let workers = Threads::new();
-    let mut renderer = Renderer::new(scene, width / 2, HEIGHT, MEMORY);
-    renderer.draw(scene, &camera, &workers);
-    while !renderer.settled() {
-        renderer.draw(scene, &camera, &workers);
-    }
+    let mut renderer = Renderer::new(scene, width, HEIGHT, MEMORY);
+    let mut bodies = Vec::new();
     for (i, who) in CAST.into_iter().enumerate() {
         if single.is_some_and(|index| index != i) { continue; }
         let column = if single.is_some() { 0.0 } else { i as f32 - 2.0 };
@@ -244,13 +252,18 @@ fn look(scene: &Scene, args: &[String]) -> Result<(), String> {
                 body.step(scene, &player, 0.016);
             }
         }
-        body.draw(&mut renderer, &camera, &art.models, &art.shadow, Appearance { who, side: i % 2, expression: face });
+        bodies.push((body, Appearance { who, side: i % 2, expression: face }));
     }
-    renderer.meshes(&workers);
-    let mut screen = vec![0u32; width * height];
-    Post::new().finish(&mut renderer, 0.0, &mut screen, width, 2, &workers);
-    screen.iter_mut().for_each(|p| *p |= 0xFF00_0000);
-    std::fs::write(file, encode_png(width, height, &screen)).map_err(|e| e.to_string())
+    // 近い人の細かい絵は、見えてから何枚かかけて読む
+    loop {
+        renderer.draw(scene, &camera, &workers);
+        bodies.iter().for_each(|(body, looks)| body.draw(&mut renderer, &camera, &art.models, *looks));
+        renderer.meshes(&camera, &workers);
+        if renderer.settled() {
+            break;
+        }
+    }
+    save(file, &mut renderer, &workers)
 }
 
 fn watch(scene: Scene, args: &[String]) -> Result<(), String> {
@@ -258,7 +271,7 @@ fn watch(scene: Scene, args: &[String]) -> Result<(), String> {
     let presses = args.iter().find_map(|a| match a.as_str() { "-inspect" => Some(1), "-traits" => Some(2), _ => None }).unwrap_or(0);
     let mut times: Vec<f32> = args[1..].iter().filter(|a| !a.starts_with('-')).map(number).collect::<Result<_, _>>()?;
     times.sort_by(f32::total_cmp);
-    let mut app = App::new(vec![String::new()], art()?, read("build/fps/font.ttf", |data| Font::read(data.to_vec()))?, Lang::Ja, MEMORY, View { width: WIDTH, height: HEIGHT, scale: 2 });
+    let mut app = App::new(vec![String::new()], art(false)?, read("build/fps/font.ttf", |data| Font::read(data.to_vec()))?, Lang::Ja, MEMORY, View::fit(WIDTH, HEIGHT));
     app.choose(Mode::Watch);
     app.start();
     app.loaded(0, Some(scene));
@@ -266,7 +279,7 @@ fn watch(scene: Scene, args: &[String]) -> Result<(), String> {
         app.step(Input::default(), Menu { debug: true, ..Menu::default() }, true, 0.0);
     }
     let workers = Threads::new();
-    let mut screen = vec![0u32; WIDTH * HEIGHT * 4];
+    let mut screen = vec![0u32; WIDTH * HEIGHT];
     let mut now = 0.0;
     for time in times {
         while now < time {
@@ -274,24 +287,23 @@ fn watch(scene: Scene, args: &[String]) -> Result<(), String> {
             now += 1.0 / 60.0;
         }
         // 面の絵が揃うまで描く
-        app.draw(&mut screen, WIDTH * 2, &workers);
+        app.draw(&mut screen, WIDTH, &workers);
         while !app.settled() {
-            app.draw(&mut screen, WIDTH * 2, &workers);
+            app.draw(&mut screen, WIDTH, &workers);
         }
-        app.draw(&mut screen, WIDTH * 2, &workers);
-        screen.iter_mut().for_each(|p| *p |= 0xFF00_0000);
-        std::fs::write(format!("{name}{time}.png"), encode_png(WIDTH * 2, HEIGHT * 2, &screen)).map_err(|e| e.to_string())?;
+        app.draw(&mut screen, WIDTH, &workers);
+        write(&format!("{name}{time}.png"), WIDTH, HEIGHT, &mut screen)?;
     }
     Ok(())
 }
 
 fn play_steps(scene: Scene, args: &[String], device: Option<&Device>) -> Result<(), String> {
     const STEP: f32 = 1.0 / 60.0;
-    let mut app = App::new(vec![String::new()], art()?, read("build/fps/font.ttf", |data| Font::read(data.to_vec()))?, Lang::Ja, MEMORY, View { width: WIDTH, height: HEIGHT, scale: 2 });
+    let mut app = App::new(vec![String::new()], art(device.is_some())?, read("build/fps/font.ttf", |data| Font::read(data.to_vec()))?, Lang::Ja, MEMORY, View::fit(WIDTH, HEIGHT));
     if let Some(device) = device {
         device.apply(&mut app);
     }
-    let (width, height) = device.map_or((WIDTH * 2, HEIGHT * 2), Device::pixels);
+    let (width, height) = device.map_or((WIDTH, HEIGHT), Device::pixels);
     app.choose(Mode::Side(ATTACK));
     app.start();
     app.loaded(0, Some(scene));
@@ -364,8 +376,7 @@ fn play_steps(scene: Scene, args: &[String], device: Option<&Device>) -> Result<
                     app.redraw();
                     app.draw(&mut screen, width, &workers);
                 }
-                screen.iter_mut().for_each(|p| *p |= 0xFF00_0000);
-                std::fs::write(value, encode_png(width, height, &screen)).map_err(|e| e.to_string())?;
+                write(value, width, height, &mut screen)?;
                 continue;
             }
             // Enter で入力欄を開いて打つ。chat は Enter で、shout は Shift+Enter で送るまで
@@ -404,15 +415,16 @@ fn play_steps(scene: Scene, args: &[String], device: Option<&Device>) -> Result<
 }
 
 fn bench(scene: Scene, args: &[String]) -> Result<(), String> {
-    let View { width, height, scale } = match args {
+    let view = match args {
         [width, height] => View::fit(number::<usize>(width)?.max(128), number::<usize>(height)?.max(128)),
-        _ => View { width: WIDTH, height: HEIGHT, scale: 2 },
+        _ => View::fit(WIDTH, HEIGHT),
     };
+    let out = view.out();
     let workers = Threads::new();
-    let mut game = Game::new(&scene, Rc::new(art()?), Mode::Watch, 5);
-    let mut renderer = Renderer::new(&scene, width, height, MEMORY);
+    let mut game = Game::new(&scene, Rc::new(art(false)?), Mode::Watch, 5);
+    let mut renderer = Renderer::new(&scene, view.width, view.height, MEMORY);
     let mut post = Post::new();
-    let mut screen = vec![0u32; width * height * scale * scale];
+    let mut screen = vec![0u32; out.0 * out.1];
     let mut times: [Vec<f32>; 3] = Default::default();
     for _ in 0..1200 {
         let start = Instant::now();
@@ -420,7 +432,7 @@ fn bench(scene: Scene, args: &[String]) -> Result<(), String> {
         let stepped = Instant::now();
         game.draw(&mut renderer, &scene, &workers);
         let drawn = Instant::now();
-        post.finish(&mut renderer, 0.016, &mut screen, width * scale, scale, &workers);
+        post.finish(&mut renderer, 0.016, &mut screen, out.0, out, &workers);
         for (times, time) in times.iter_mut().zip([stepped - start, drawn - stepped, drawn.elapsed()]) {
             times.push(time.as_secs_f32() * 1000.0);
         }
@@ -435,7 +447,7 @@ fn bench(scene: Scene, args: &[String]) -> Result<(), String> {
 
 fn vis(scene: Scene) -> Result<(), String> {
     let workers = Threads::new();
-    let mut game = Game::new(&scene, Rc::new(art()?), Mode::Watch, 5);
+    let mut game = Game::new(&scene, Rc::new(art(false)?), Mode::Watch, 5);
     let mut renderer = Renderer::new(&scene, WIDTH, HEIGHT, MEMORY);
     let (mut views, mut unknown, mut wrong, mut worst, mut faces) = (0, 0, 0, 0, 0);
     for frame in 0..7200 {
@@ -453,10 +465,10 @@ fn vis(scene: Scene) -> Result<(), String> {
             faces += list.iter().map(|word| word.count_ones() as usize).sum::<usize>();
             renderer.all = true;
             renderer.draw(&scene, &camera, &workers);
-            let all = renderer.owners().to_vec();
+            let all = renderer.owners();
             renderer.all = false;
             renderer.draw(&scene, &camera, &workers);
-            let pixels = all.iter().zip(renderer.owners()).filter(|(a, b)| a != b).count();
+            let pixels = all.into_iter().zip(renderer.owners()).filter(|(a, b)| a != b).count();
             wrong += (pixels > 0) as usize;
             worst = worst.max(pixels);
         }
@@ -469,7 +481,7 @@ fn vis(scene: Scene) -> Result<(), String> {
 // 試合の流れ。無線、撃破、5 秒ごとの全員の場所
 fn log(scene: &Scene, seed: u32, count: u32) -> Result<(), String> {
     const STEP: f32 = 1.0 / 60.0;
-    let mut game = Game::new(scene, Rc::new(art()?), Mode::Watch, seed * 99 + 1234);
+    let mut game = Game::new(scene, Rc::new(art(false)?), Mode::Watch, seed * 99 + 1234);
     let (mut round, mut time, mut mark) = (u32::MAX, 0.0, 0.0);
     let place = |game: &Game, i: usize| match game.place(i) {
         Area::Site(i) => format!("{}", letter(i)),
@@ -510,7 +522,7 @@ fn log(scene: &Scene, seed: u32, count: u32) -> Result<(), String> {
 // 人の回り込みをまねる。ほかの攻撃側を消し、守りが持ち場に着いてから、1 人の背後 7 m を目指して忍び足で歩く
 fn flank(scene: &Scene, count: u32) -> Result<(), String> {
     const STEP: f32 = 1.0 / 60.0;
-    let art = Rc::new(art()?);
+    let art = Rc::new(art(false)?);
     let mut counts = BTreeMap::new();
     for seed in 0..count {
         let mut game = Game::new(scene, art.clone(), Mode::Side(ATTACK), seed * 7 + 3);
@@ -576,7 +588,7 @@ fn flank(scene: &Scene, count: u32) -> Result<(), String> {
 
 fn tdm(scene: &Scene, count: u32) -> Result<(), String> {
     const STEP: f32 = 1.0 / 60.0;
-    let art = Rc::new(art()?);
+    let art = Rc::new(art(false)?);
     for seed in 0..count {
         let mut game = Game::new(scene, art.clone(), Mode::Team(false), seed * 99 + 1234);
         let (mut time, mut still) = (0.0, (0.0, 0.0));
@@ -759,12 +771,12 @@ fn play(scene: &Scene, art: &Rc<Art>, seed: u32, name: Option<&str>) -> (Vec<Rou
 fn rank(scene: &Scene, count: u32, out: Option<&str>) -> Result<(), String> {
     use varm::ladder::Ladder;
     use varm::roster::PEOPLE;
-    art()?;
+    art(false)?;
     let (next, done) = (AtomicU32::new(0), Mutex::new(Vec::new()));
     std::thread::scope(|scope| {
         for _ in 0..std::thread::available_parallelism().map_or(1, |n| n.get()) {
             scope.spawn(|| {
-                let art = Rc::new(art().unwrap());
+                let art = Rc::new(art(false).unwrap());
                 loop {
                     let seed = next.fetch_add(1, Ordering::Relaxed);
                     if seed >= count {
@@ -819,12 +831,12 @@ fn sim(scene: &Scene, count: u32, name: Option<&str>) -> Result<(), String> {
     if let Some(name) = name.filter(|name| *name != "lead" && !varm::roster::PLAIN.clone().parts().iter().any(|part| part.0 == *name)) {
         return Err(format!("知らない値です: {name}"));
     }
-    art()?; // 読めなければ、ここで知らせる
+    art(false)?; // 読めなければ、ここで知らせる
     let (next, done) = (AtomicU32::new(0), Mutex::new(Vec::new()));
     std::thread::scope(|scope| {
         for _ in 0..std::thread::available_parallelism().map_or(1, |n| n.get()) {
             scope.spawn(|| {
-                let art = Rc::new(art().unwrap());
+                let art = Rc::new(art(false).unwrap());
                 loop {
                     let seed = next.fetch_add(1, Ordering::Relaxed);
                     if seed >= count {
@@ -1134,8 +1146,7 @@ fn window(map: &str, draft: bool, device: Option<&Device>) -> Result<(), String>
         .filter_map(|entry| Some(entry.ok()?.file_name().to_str()?.strip_suffix(".json")?.to_string())).collect();
     maps.sort();
     let first = maps.iter().position(|name| name == map).unwrap_or(0);
-    let scale = if cfg!(any(target_os = "macos", windows)) { 1 } else { 2 };
-    let mut app = App::new(maps, art()?, read("build/fps/font.ttf", |data| Font::read(data.to_vec()))?, Lang::Ja, MEMORY, View { width: OPEN.0, height: OPEN.1, scale });
+    let mut app = App::new(maps, art(cfg!(any(target_os = "macos", windows)))?, read("build/fps/font.ttf", |data| Font::read(data.to_vec()))?, Lang::Ja, MEMORY, View::fit(OPEN.0, OPEN.1));
     app.pick(first);
     for (map, path, first, bar) in SONGS {
         app.song(map, read(path, song)?, first, bar);
@@ -1238,10 +1249,10 @@ fn window(map: &str, draft: bool, device: Option<&Device>) -> Result<(), String>
         if window.is_key_pressed(Key::Backspace, KeyRepeat::Yes) {
             typed.push(ERASE);
         }
-        let ratio = device.map_or(scale as f32, |d| d.pixels().0 as f32 / d.points.0);
+        let ratio = device.map_or(1.0, |d| d.pixels().0 as f32 / d.points.0);
         let menu = Menu { up, down: below, left, right, enter, back, click, board: held(Key::Tab), debug: window.is_key_pressed(Key::F3, KeyRepeat::No), radio: page, number, pointer: inside.map(|(x, y)| (x * ratio, y * ratio)), slower, faster, wheel: if locked { 0 } else { turned }, typed, shift };
 
-        // GPU では HUD と描画先を窓と同じ大きさにして転送量を抑える。
+        // HUD と描画先を窓と同じ大きさにして、転送量を抑える
         let (width, height) = match device {
             Some(device) => {
                 device.apply(&mut app);
@@ -1249,11 +1260,11 @@ fn window(map: &str, draft: bool, device: Option<&Device>) -> Result<(), String>
             }
             None => {
                 let (width, height) = (size.0.max(64) / 4 * 4, size.1.max(64) / 4 * 4);
-                app.resize(View { width, height, scale });
+                app.resize(View::fit(width, height));
                 (width, height)
             }
         };
-        screen.resize(width * height * scale * scale, 0);
+        screen.resize(width * height, 0);
 
         if app.opening().is_some() {
             let scene = read(&format!("build/fps/{}{}.bin", varm::opening::MAP, if draft { "-draft" } else { "" }), Scene::read).ok();
@@ -1324,7 +1335,7 @@ fn window(map: &str, draft: bool, device: Option<&Device>) -> Result<(), String>
             }
         }
         #[cfg(not(any(target_os = "macos", windows)))]
-        app.draw(&mut screen, width * 2, &workers);
+        app.draw(&mut screen, width, &workers);
         #[cfg(any(target_os = "macos", windows))]
         let window = &mut display.window;
         let ms = start.elapsed().as_secs_f32() * 1000.0;
@@ -1339,7 +1350,7 @@ fn window(map: &str, draft: bool, device: Option<&Device>) -> Result<(), String>
         #[cfg(any(target_os = "macos", windows))]
         window.update();
         #[cfg(not(any(target_os = "macos", windows)))]
-        window.update_with_buffer(&screen, width * 2, height * 2).map_err(|e| e.to_string())?;
+        window.update_with_buffer(&screen, width, height).map_err(|e| e.to_string())?;
     }
     mouse::lock(false);
     Ok(())
@@ -1367,7 +1378,7 @@ fn gpu_bench(scene: Scene, args: &[String]) -> Result<(), String> {
     let (width, height) = (1280, 800);
     let frames = args.first().map_or(Ok(300usize), number)?.max(1);
     let mut out = Offscreen::new(width, height)?;
-    let mut app = App::new(vec![String::new()], art()?, read("build/fps/font.ttf", |d| Font::read(d.to_vec()))?, Lang::Ja, MEMORY, View { width, height, scale: 1 });
+    let mut app = App::new(vec![String::new()], art(true)?, read("build/fps/font.ttf", |d| Font::read(d.to_vec()))?, Lang::Ja, MEMORY, View::fit(width, height));
     app.choose(Mode::Watch);
     app.start();
     app.loaded(0, Some(scene));
@@ -1402,7 +1413,7 @@ fn gpu_opening(scene: Scene, args: &[String]) -> Result<(), String> {
     if times.is_empty() {
         return Err("秒数を指定してください".into());
     }
-    let art = art()?;
+    let art = art(true)?;
     let opening = read("build/fps/opening.bin", Opening::read)?;
     let workers = Threads::new();
     let (width, height) = (1280, 800);
@@ -1426,7 +1437,7 @@ fn gpu_opening(scene: Scene, args: &[String]) -> Result<(), String> {
 fn aimed_only_at_a_visible_enemy() {
     std::env::set_current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../..")).unwrap();
     let scene = read("build/fps/warehouse.bin", Scene::read).unwrap();
-    let mut game = Game::new(&scene, Rc::new(art().unwrap()), Mode::Side(ATTACK), 3);
+    let mut game = Game::new(&scene, Rc::new(art(false).unwrap()), Mode::Side(ATTACK), 3);
     while game.phase != Phase::Fight {
         game.step(&scene, Input::default(), 1.0 / 60.0);
     }

@@ -60,7 +60,7 @@ pub struct Web {
     sound: Vec<i16>,
 }
 
-// maps は、改行で区切ったマップの名前
+// maps は、改行で区切ったマップの名前。width × height は canvas の画素の数で、width は 4 の倍数
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn open(maps: *mut u8, len: usize, japanese: bool, width: usize, height: usize) -> *mut Web {
     let maps = unsafe { take(maps, len) };
@@ -68,9 +68,9 @@ pub unsafe extern "C" fn open(maps: *mut u8, len: usize, japanese: bool, width: 
     let scratch = Sprite::read(include_bytes!("../../../build/fps/scratch.bin")).expect("scratch.bin is broken");
     let art = Art::new(GUNS.map(|gun| Sprite::read(gun).expect("gun.bin is broken")), scratch, Models::read(MODELS).expect("models.bin is broken"));
     let lang = if japanese { Lang::Ja } else { Lang::En };
-    let mut app = App::new(maps, art, Font::read(FONT).expect("font.ttf is broken"), lang, PICTURES, View { width, height, scale: 2 });
+    let mut app = App::new(maps, art, Font::read(FONT).expect("font.ttf is broken"), lang, PICTURES, View::fit(width, height));
     app.opened(None, None); // オープニングは流さず、背景映像を流す
-    Box::into_raw(Box::new(Web { app, typed: Typed::default(), screen: vec![0; width * height * 4], sound: Vec::new() }))
+    Box::into_raw(Box::new(Web { app, typed: Typed::default(), screen: vec![0; width * height], sound: Vec::new() }))
 }
 
 // 受け渡しに使うメモリ。渡した先の関数が返す
@@ -85,9 +85,15 @@ unsafe fn take(data: *mut u8, len: usize) -> Box<[u8]> {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn resize(web: &mut Web, width: usize, height: usize) {
-    web.app.resize(View { width, height, scale: 2 });
+    web.app.resize(View::fit(width, height));
     web.app.redraw();
-    web.screen.resize(width * height * 4, 0);
+    web.screen.resize(width * height, 0);
+}
+
+// 1 枚の進行と描画にかかった時間（ms）。重ければ、次の枚から少し小さく描いて広げる
+#[unsafe(no_mangle)]
+pub extern "C" fn spent(web: &mut Web, ms: f32) {
+    web.app.spent(ms);
 }
 
 #[unsafe(no_mangle)]
