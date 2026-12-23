@@ -78,7 +78,8 @@ pub fn flare() -> Vec<u32> {
 struct Area<'a> {
     pixels: &'a mut [u32], // 1 行 stride 画素
     stride: usize,
-    depth: &'a [u32], // 1 行 width 画素
+    depth: &'a [u32], // 1 行 across 画素
+    across: usize,
     width: usize,
     left: usize,
     right: usize,
@@ -91,9 +92,9 @@ impl Area<'_> {
     #[inline(always)]
     fn rows(&mut self, mut work: impl FnMut(usize, *mut u32, *const u32)) {
         assert!(self.width % 4 == 0 && self.right <= self.width && self.stride >= self.width);
-        assert!(self.pixels.len() >= (self.bottom - 1) * self.stride + self.width && self.depth.len() >= self.bottom * self.width);
+        assert!(self.pixels.len() >= (self.bottom - 1) * self.stride + self.width && self.across >= self.width && self.depth.len() >= self.bottom * self.across);
         for y in self.top..self.bottom {
-            unsafe { work(y, self.pixels.as_mut_ptr().add(y * self.stride), self.depth.as_ptr().add(y * self.width)) };
+            unsafe { work(y, self.pixels.as_mut_ptr().add(y * self.stride), self.depth.as_ptr().add(y * self.across)) };
         }
     }
 
@@ -513,7 +514,7 @@ impl Renderer {
         }
         (top..bottom).for_each(|y| self.sight.sound(self.cpu, y));
         let stride = self.stride();
-        Some(Area { pixels: &mut self.pixels, stride, depth: &self.sight.depth, width: self.width, left, right, top, bottom })
+        Some(Area { pixels: &mut self.pixels, stride, depth: &self.sight.depth, across: self.sight.across(), width: self.width, left, right, top, bottom })
     }
 
     // ふちのぼけた丸。light なら光として足す

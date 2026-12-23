@@ -6,10 +6,12 @@ use crate::light::{MAX, cbrt};
 use crate::math::{Camera, Vec3, v3};
 use crate::model::{Atlas, Bone, EDGE, Four, Glow, Mesh, UNIT};
 use crate::render::Renderer;
-use crate::sight::{DEPTH, NEAR};
+use crate::sight::{DEPTH, NEAR, TILE};
+use crate::simd::soon;
 use crate::work::{BAND, Workers};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::mem::MaybeUninit;
 
 // 画面に写した頂点
 #[derive(Clone, Copy, Default)]
@@ -30,9 +32,22 @@ struct Piece {
     code: u32, // 画素の上の 8 ビットに入れる、奥行きの番号（air::code）
 }
 
+// 塗る三角形。上の行から順に、下の 20 ビットが頂点の番号で、残りのビットは
+//   どう塗るか（FLAT、SHRINK）と、掛かる行の数（ROWS から 6 ビット。HUGE を越える大きい物は 0）、横に掛かる 4 画素の組が 2 つか（PAIR）
+//   掛かる最初の行
+//   掛かる最初の 4 画素の組
+//   頂点の中で一番手前の w（ビットのまま）
+type Face = [u32; 4];
+
+const HIGH: u32 = 20;
+const INDEX: u32 = (1 << HIGH) - 1;
 const FLAT: u32 = 1 << 31; // 三角形の全部を、最初の頂点の色で塗る
-const SHRINK: u32 = 29; // 三角形の最初の番号の、このビットからの 2 ビットは、模様の段を Piece より何段粗くするか
-const INDEX: u32 = (1 << SHRINK) - 1;
+const SHRINK: u32 = 29; // このビットからの 2 ビットは、模様の段を Piece より何段粗くするか
+const ROWS: u32 = HIGH;
+const PAIR: u32 = ROWS + 6;
+const HUGE: i32 = 12; // これより多い行に掛かる三角形は、隠れているかを先に調べない。たいてい見えていて、調べる分だけ遅くなる
+const QUEUE: usize = 32; // 先に調べて、模様を読み始めておく三角形の数
+const TALL: usize = BAND * 8; // 三角形を分ける帯の行の数。境目をまたぐ小さな三角形を、2 回塗らないように広くする
 const LONGEST: i32 = 1400 * 16; // これより長い三角形は、桁があふれるので塗らない
 const LINE: f32 = 0.2; // 輪郭の線を、面の色からどれだけ暗くするか。強いと、元の絵より漫画のように見える
 pub const CALM: f32 = 0.975; // 形の色に掛ける割合。背景から白く浮いて見えないように、少し抑える
@@ -43,21 +58,21 @@ const STEPS: usize = 512; // 三角形を手前から並べるときの、奥行
 pub(crate) struct Batch {
     dots: Vec<Dot>,
     pieces: Vec<Piece>,
-    bands: Vec<Vec<[u32; 3]>>, // BAND 行ごとの、掛かっている三角形
-    lines: Vec<Vec<[u32; 3]>>, // BAND 行ごとの、輪郭になる辺と、その面の残りの頂点
+    bands: Vec<Vec<Face>>, // TALL 行ごとの、掛かっている三角形
+    lines: Vec<Vec<[u32; 3]>>, // TALL 行ごとの、輪郭になる辺と、その面の残りの頂点
     front: Vec<bool>, // 今の形の面が、表を向いているか
     moved: Vec<[[f32; 4]; 3]>, // 動かした頂点
-    spare: Vec<[u32; 3]>, // 並べ直すときに使う
+    spare: Vec<Face>, // 並べ直すときに使う
 }
 
 impl Batch {
     // 三角形を、手前から奥へ並べ直す。隠れる画素の模様を読まずに済む
     fn sort(&mut self) {
-        let Batch { dots, bands, spare, .. } = self;
+        let Batch { bands, spare, .. } = self;
         for faces in bands.iter_mut().filter(|faces| faces.len() > 1) {
-            let depth = |face: &[u32; 3]| dots[(face[0] & INDEX) as usize].w.to_bits() >> 16;
+            let depth = |face: &Face| face[3] >> 16;
             let near = faces.iter().map(depth).max().unwrap_or(0);
-            let step = |face: &[u32; 3]| ((near - depth(face)) as usize).min(STEPS - 1);
+            let step = |face: &Face| ((near - depth(face)) as usize).min(STEPS - 1);
             let mut places = [0u32; STEPS];
             faces.iter().for_each(|face| places[step(face)] += 1);
             let mut sum = 0;
@@ -65,13 +80,26 @@ impl Batch {
                 (*place, sum) = (sum, sum + *place);
             }
             spare.clear();
-            spare.resize(faces.len(), [0; 3]);
+            spare.resize(faces.len(), [0; 4]);
             for face in faces.iter() {
                 let place = &mut places[step(face)];
                 spare[*place as usize] = *face;
                 *place += 1;
             }
             core::mem::swap(faces, spare);
+        }
+    }
+}
+
+impl Batch {
+    // 三角形が使う模様を、先に読み始める
+    #[inline(always)]
+    fn fetch(&self, face: &Face) {
+        let dots = [0, 1, 2].map(|i| &self.dots[(face[i] & INDEX) as usize]);
+        let Sheet { texels, wide, shrink, .. } = self.pieces[dots[0].piece as usize].sheet(face[0] >> SHRINK & 3);
+        for dot in dots {
+            let at = |k: usize| (dot.uv[k] >> shrink >> 4) as isize;
+            soon(texels.as_ptr().wrapping_offset(at(1) * wide as isize + at(0)));
         }
     }
 }
@@ -132,8 +160,11 @@ impl Renderer {
             atlas => atlas.clone(),
         };
 
-        let Batch { dots, pieces, bands, lines, front, moved, .. } = &mut self.batch;
-        let piece = pieces.len() as u32;
+        let (sight, Batch { dots, pieces, bands, lines, front, moved, .. }) = (&self.sight, &mut self.batch);
+        let (piece, start) = (pieces.len() as u32, dots.len());
+        if start + mesh.fours.len() * 4 > 1 << HIGH {
+            return;
+        }
         let size = scale / middle.z.max(NEAR); // 1m が画面で何画素になるか
         // 模様の段は、画面の 1 画素に合う細かさのもの
         let atlas = atlas.map(|atlas| {
@@ -162,8 +193,7 @@ impl Renderer {
             let color = if painted && stuff != ACCENT as usize { v3(1.0, 1.0, 1.0) } else { colors[stuff] };
             *paint = [color.x, color.y, color.z, SHINE[stuff]];
         }
-        let start = dots.len();
-        dots.resize(start + mesh.fours.len() * 4, Dot::default());
+        dots.reserve(mesh.fours.len() * 4);
         self.cpu.run(Throw {
             fours: &mesh.fours,
             moved: shape.map(|_| &moved[..]),
@@ -179,10 +209,12 @@ impl Renderer {
             wide,
             piece,
             code: code >> 24,
-            dots: &mut dots[start..],
+            dots: &mut dots.spare_capacity_mut()[..mesh.fours.len() * 4],
         });
+        // Safety: Throw が、渡した所を全部書いた
+        unsafe { dots.set_len(start + mesh.fours.len() * 4) };
 
-        let count = self.height.div_ceil(BAND);
+        let count = self.height.div_ceil(TALL);
         bands.resize_with(count, Vec::new);
         lines.resize_with(count, Vec::new);
         let (width, height) = (self.width as i32, self.height as i32);
@@ -205,8 +237,14 @@ impl Renderer {
             if left >= right || top >= bottom || right <= 0 || left >= width || bottom <= 0 || top >= height || bx.abs().max(by.abs()).max(cx.abs()).max(cy.abs()) > LONGEST {
                 continue;
             }
+            let (left, right, top, bottom) = (left.max(0) as usize, right.min(width) as usize, top.max(0) as usize, bottom.min(height) as usize);
+            let near = p.w.max(q.w).max(r.w);
+            // マップの裏に隠れる三角形は、足さない
+            if right - left <= TILE && bottom - top <= TILE && sight.behind((left, right - 1), (top, bottom - 1), near * (1.001 / DEPTH)) {
+                continue;
+            }
             let [i, j, k] = [a, b, c].map(|i| (start + i) as u32);
-            let face = if painted {
+            let [i, j, k] = if painted {
                 // 斜めから見る面は、画素の間に入る点が多く、そのまま塗るとちらつく。その分だけ粗い段を使う
                 let side = |dot: &Dot, k: usize| (dot.uv[k] - p.uv[k]) as i64;
                 let texels = (side(q, 0) * side(r, 1) - side(r, 0) * side(q, 1)).abs();
@@ -217,8 +255,10 @@ impl Renderer {
                 let mixed = (stuff[0] != stuff[1] || stuff[0] != stuff[2]) && !stuff.iter().all(|&s| s == SKIN || s == ROSE);
                 if !mixed { [i, j, k] } else if stuff[1] == stuff[2] { [j | FLAT, k, i] } else { [i | FLAT, j, k] }
             };
-            let (from, to) = (top.max(0) as usize, bottom.min(height) as usize);
-            bands[from / BAND..=(to - 1) / BAND].iter_mut().for_each(|band| band.push(face));
+            let (group, groups) = (left / 4, (right - 1) / 4 - left / 4);
+            let rows = if groups < 2 && bottom - top <= HUGE as usize { (bottom - top) as u32 } else { 0 };
+            let face = [i | rows << ROWS | (groups as u32 & 1) << PAIR, j | (top as u32) << HIGH, k | (group as u32) << HIGH, near.to_bits()];
+            bands[top / TALL..=(bottom - 1) / TALL].iter_mut().for_each(|band| band.push(face));
         }
         if !self.sharp {
             return;
@@ -238,7 +278,7 @@ impl Renderer {
                 // 向こう側に面のない辺は、部品のつなぎ目かもしれないので、線は引かず色だけなじませる
                 let (a, b) = if flip { (b, a) } else { (a, b) };
                 let line = [(start + a) as u32 | if sides[k] == EDGE { FLAT } else { 0 }, (start + b) as u32, start as u32 + face[(k + 2) % 3] as u32];
-                lines[from.max(0) as usize / BAND..=(to.min(height) - 1) as usize / BAND].iter_mut().for_each(|band| band.push(line));
+                lines[from.max(0) as usize / TALL..=(to.min(height) - 1) as usize / TALL].iter_mut().for_each(|band| band.push(line));
             }
         }
     }
@@ -257,13 +297,13 @@ impl Renderer {
     fn fill(&mut self, workers: &impl Workers) {
         let (stride, width, height, cpu) = (self.stride(), self.width, self.height, self.cpu);
         for (band, _) in self.batch.bands.iter().enumerate().filter(|(_, faces)| !faces.is_empty()) {
-            (band * BAND..((band + 1) * BAND).min(height)).for_each(|y| self.sight.sound(cpu, y));
+            (band * TALL..((band + 1) * TALL).min(height)).for_each(|y| self.sight.sound(cpu, y));
         }
         self.batch.sort();
-        let batch = &self.batch;
-        let strips = self.pixels.chunks_mut(stride * BAND).zip(self.sight.depth.chunks_mut(width * BAND)).enumerate().take(batch.bands.len());
+        let (batch, across) = (&self.batch, self.sight.across());
+        let strips = self.pixels.chunks_mut(stride * TALL).zip(self.sight.depth.chunks_mut(across * TALL)).enumerate().take(batch.bands.len());
         workers.each(strips.filter(|(band, _)| !batch.bands[*band].is_empty()).collect(), |(band, (pixels, depth))| {
-            let strip = Strip { batch, band, width, stride, rows: (height - band * BAND).min(BAND), pixels, depth };
+            let strip = Strip { batch, band, width, stride, across, rows: (height - band * TALL).min(TALL), pixels, depth };
             cpu.run(strip);
         });
         let Batch { dots, pieces, bands, lines, .. } = &mut self.batch;
@@ -289,7 +329,7 @@ struct Throw<'a> {
     wide: (f32, f32), // 模様の大きさ
     piece: u32,
     code: u32, // 奥行きの番号（0〜255）
-    dots: &'a mut [Dot],
+    dots: &'a mut [MaybeUninit<Dot>],
 }
 
 impl Job for Throw<'_> {
@@ -373,6 +413,7 @@ struct Strip<'a> {
     band: usize,
     width: usize,
     stride: usize, // pixels の 1 行の画素の数
+    across: usize, // depth の 1 行の長さ
     rows: usize,
     pixels: &'a mut [u32],
     depth: &'a mut [u32],
@@ -412,16 +453,47 @@ impl Job for Strip<'_> {
     type Out = ();
     #[inline(always)]
     fn run<L: Lanes>(self) {
-        let Strip { batch, band, width, stride, rows, pixels, depth } = self;
-        assert!(width % 4 == 0 && stride % 4 == 0 && pixels.len() >= (rows - 1) * stride + width && depth.len() >= rows * width);
-        let base = (band * BAND) as i32;
+        let Strip { batch, band, width, stride, across, rows, pixels, depth } = self;
+        assert!(width % 4 == 0 && stride % 4 == 0 && across % 4 == 0 && across >= width + 4 && pixels.len() >= (rows - 1) * stride + width && depth.len() >= rows * across);
+        let base = (band * TALL) as i32;
         let (pixels, depth) = (pixels.as_mut_ptr(), depth.as_mut_ptr());
-        for face in &batch.bands[band] {
-            unsafe { triangle::<L>(batch, face, (base, base + rows as i32), width as i32, |y| (pixels.add(y * stride), depth.add(y * width))) };
+        let line = |y: usize| unsafe { (pixels.add(y * stride), depth.add(y * across)) };
+        let mut queue = [[0; 4]; QUEUE];
+        for faces in batch.bands[band].chunks(QUEUE) {
+            // 手前の物に全部隠れる三角形は、塗る準備をせずに捨てる。分かれ道の読み違いを減らすため、いつも列に書いて、見える物だけ数える
+            let mut count = 0;
+            for face in faces {
+                queue[count] = *face;
+                let rows = face[0] >> ROWS & 63;
+                if rows == 0 {
+                    count += 1;
+                    continue;
+                }
+                let from = (face[1] >> HIGH) as usize;
+                let (from, to) = (from.max(base as usize), (from + rows as usize).min(base as usize + self.rows));
+                let near = L::whole(L::allf(f32::from_bits(face[3])));
+                let both = L::all32(-((face[0] >> PAIR & 1) as i32));
+                let mut seen = L::zero();
+                let mut wall = unsafe { line(from - base as usize).1.add((face[2] >> HIGH) as usize * 4).cast::<u8>() };
+                for _ in from..to {
+                    unsafe {
+                        seen = L::or(seen, L::or(L::more32(near, L::load_a(wall)), L::and(L::more32(near, L::load_a(wall.add(16))), both)));
+                        wall = wall.add(across * 4);
+                    }
+                }
+                count += (L::signs(seen) != 0) as usize;
+            }
+            // 模様がメモリから届くのを、まとめて待つ
+            for face in &queue[..count] {
+                batch.fetch(face);
+            }
+            for face in &queue[..count] {
+                unsafe { triangle::<L>(batch, face, (base, base + rows as i32), width as i32, line) };
+            }
         }
         // 手前の物から足してあるので、逆の順に、奥の物から重ねる
-        for line in batch.lines[band].iter().rev() {
-            unsafe { edge::<L>(batch, line, (base, base + rows as i32), width as i32, |y| (pixels.add(y * stride), depth.add(y * width))) };
+        for ends in batch.lines[band].iter().rev() {
+            unsafe { edge::<L>(batch, ends, (base, base + rows as i32), width as i32, line) };
         }
     }
 }
@@ -435,11 +507,11 @@ struct Keep5([[u32; 4]; 5]);
 
 // 三角形を 1 つ塗る。line は、帯の中の行の、画素と奥行きの始まり
 #[inline(always)]
-unsafe fn triangle<L: Lanes>(batch: &Batch, face: &[u32; 3], (base, end): (i32, i32), width: i32, line: impl Fn(usize) -> (*mut u32, *mut u32)) {
+unsafe fn triangle<L: Lanes>(batch: &Batch, face: &Face, (base, end): (i32, i32), width: i32, line: impl Fn(usize) -> (*mut u32, *mut u32)) {
     let flat = face[0] & FLAT != 0;
     let whose = &batch.dots[(face[0] & INDEX) as usize];
     // 上から順に並べる
-    let (a, b, c) = (whose, &batch.dots[face[1] as usize], &batch.dots[face[2] as usize]);
+    let (a, b, c) = (whose, &batch.dots[(face[1] & INDEX) as usize], &batch.dots[(face[2] & INDEX) as usize]);
     let (a, b) = if b.y < a.y { (b, a) } else { (a, b) };
     let (b, c) = if c.y < b.y { (c, b) } else { (b, c) };
     let (a, b) = if b.y < a.y { (b, a) } else { (a, b) };

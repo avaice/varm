@@ -168,7 +168,7 @@ pub(crate) struct Sight {
     pub shut: Vec<(u16, u16)>, // 空でなければ、行ごとの、景色を求めない範囲。後から何かを上に描く所
     pub setups: Vec<Setup>,
     pub rows: Vec<Vec<Span>>,
-    pub depth: Aligned, // 画素ごとの 1/z の DEPTH 倍。deep の立っている行だけ正しい
+    pub depth: Aligned, // 画素ごとの 1/z の DEPTH 倍。1 行は across() 個。deep の立っている行だけ正しい
     pub deep: Vec<bool>,
     edges: Vec<Edge>,
     flats: Vec<(u32, u32)>, // 面ごとの、edges の中の範囲。今の絵で足した面だけ正しい
@@ -194,7 +194,7 @@ impl Sight {
 
     pub fn resize(&mut self, width: usize, height: usize) {
         (self.width, self.height) = (width, height);
-        self.depth.resize(width * height);
+        self.depth.resize(self.across() * height);
         self.deep.clear();
         self.deep.resize(height, false);
         self.left.resize(height, 0);
@@ -202,6 +202,10 @@ impl Sight {
         self.rows.resize_with(height, || Vec::with_capacity(64));
         self.tiles.resize(width.div_ceil(TILE) * height.div_ceil(TILE), 0);
     }
+
+    // depth の 1 行の長さ。幅ちょうどだと、1024 画素では 4096 byte になり、上下にとなり合う行が、キャッシュの同じ組を取り合う
+    #[inline(always)]
+    pub fn across(&self) -> usize { self.width + 16 }
 
     // 画面の中心から見た 1 画素あたりの傾き
     pub fn pitch(&self) -> f32 {
@@ -219,14 +223,15 @@ impl Sight {
     #[inline]
     pub fn sound(&mut self, cpu: Cpu, y: usize) {
         if !core::mem::replace(&mut self.deep[y], true) {
-            cpu.run(Deepen { line: &mut self.depth[y * self.width..][..self.width], spans: &self.rows[y], setups: &self.setups, y });
+            let start = y * self.across();
+            cpu.run(Deepen { line: &mut self.depth[start..][..self.width], spans: &self.rows[y], setups: &self.setups, y });
         }
     }
 
     // 画素の 1/z。空なら 0
     pub fn nearest(&self, x: usize, y: usize) -> f32 {
         if self.deep[y] {
-            return self.depth[y * self.width + x] as f32 * (1.0 / DEPTH);
+            return self.depth[y * self.across() + x] as f32 * (1.0 / DEPTH);
         }
         let row = &self.rows[y];
         let (at, by) = self.setups[row[row.partition_point(|span| span.from() as usize <= x) - 1].face() as usize].w.row(y);
@@ -496,6 +501,17 @@ impl Sight {
                 insert(&mut self.rows[y], &mut self.spare, &self.setups, y, Span::new(from, index as u16, part), to, last, &mut hint);
             }
         }
+    }
+
+    // 左右と上下（画素、終わりを含む）が升 1 つ分より小さく、1/z がどこでも near より小さい物が、マップの裏に隠れるか
+    #[inline(always)]
+    pub fn behind(&self, (left, right): (usize, usize), (top, bottom): (usize, usize), near: f32) -> bool {
+        let across = self.width.div_ceil(TILE);
+        let (up, down) = (top / TILE * across, bottom / TILE * across);
+        let (left, right) = (left / TILE, right / TILE);
+        // 0 以上の小数の大小は、ビットのままで比べられる
+        let near = near.to_bits();
+        near < self.tiles[up + left] && near < self.tiles[up + right] && near < self.tiles[down + left] && near < self.tiles[down + right]
     }
 
     // 面が、升の奥行きに全部隠れるか。w は面の 1/z、near はその中で一番手前の値

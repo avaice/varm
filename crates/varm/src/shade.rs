@@ -155,7 +155,8 @@ struct Lay<'a> {
     keep: &'a [u32],
     pixels: &'a mut [u32],
     stride: usize,
-    depth: &'a [u32],
+    depth: &'a [u32], // 1 行 across 個
+    across: usize,
     width: usize,
     rows: (usize, usize),
     // 画面の上で直線的に変わる、1/z（奥行きの表と同じ尺度）と、絵の上の位置（点の数）/z: (横, 縦, 左上の画素)
@@ -168,9 +169,9 @@ impl Job for Lay<'_> {
     type Out = ();
     #[inline(always)]
     fn run<L: Lanes>(self) {
-        let Lay { keep, pixels, stride, depth, width, rows, w, u, v } = self;
-        assert!(keep.len() == SIDE * SIDE && width % 4 == 0 && width <= stride && rows.0 < rows.1);
-        assert!(pixels.len() >= (rows.1 - 1) * stride + width && depth.len() >= rows.1 * width);
+        let Lay { keep, pixels, stride, depth, across: wide, width, rows, w, u, v } = self;
+        assert!(keep.len() == SIDE * SIDE && width % 4 == 0 && width <= stride && width <= wide && rows.0 < rows.1);
+        assert!(pixels.len() >= (rows.1 - 1) * stride + width && depth.len() >= rows.1 * wide);
         let all = L::allf;
         let (zero, order) = (L::zero(), L::order());
         let (limit, across) = (L::all32((SIDE as i32 - 2) << 16 | (SIDE as i32 - 2)), L::all32((SIDE as i32) << 16 | 1));
@@ -191,7 +192,7 @@ impl Job for Lay<'_> {
                 let at = |l: (f32, f32, f32), start: f32| L::addf(all(start + l.0 * x as f32), L::mulf(all(l.0), ramp));
                 let near = at(w, w0);
                 unsafe {
-                    let wall = L::small(L::load_a(depth.as_ptr().add(y * width + x).cast()));
+                    let wall = L::small(L::load_a(depth.as_ptr().add(y * wide + x).cast()));
                     // 床と同じ奥行きの所だけに落とす
                     let seen = L::and(L::moref(L::mulf(near, all(1.012)), wall), L::moref(wall, L::mulf(near, all(0.97))));
                     if L::signs(seen) == 0 {
@@ -256,6 +257,6 @@ impl Renderer {
         let (cpu, stride) = (self.cpu, self.stride());
         (rows.0..rows.1).for_each(|y| self.sight.sound(cpu, y));
         let w = (n.0 * DEPTH, n.1 * DEPTH, n.2 * DEPTH);
-        cpu.run(Lay { keep: &shade.keep, pixels: &mut self.pixels, stride, depth: &self.sight.depth, width: self.width, rows, w, u, v });
+        cpu.run(Lay { keep: &shade.keep, pixels: &mut self.pixels, stride, depth: &self.sight.depth, across: self.sight.across(), width: self.width, rows, w, u, v });
     }
 }
