@@ -103,6 +103,7 @@ DEFAULTS = dict(
     upper=None,                   # 腰より下でも上半身と一緒に動かす頂点（上着の裾、かばん）
     extra=None,                   # 消す頂点（原画にない物）
     bake_hide=None,               # 焼く前に元の形から消す頂点（前髪の隙間から奥の肌を焼かないため）
+    MEND=None,                    # 腕が体に付いていて、模様がない所の埋め方（detail.py が使う。書き方は SKILL.md）
 )
 
 C = SimpleNamespace(**DEFAULTS)

@@ -101,7 +101,27 @@ def pose(C, out):
         gone |= C.bake_hide(moved, colors)
     drop = ((after / np.maximum(before, 1e-7)).max(1) > 2.5) & (after.max(1) > 0.003) | gone[joined].any(1)
     varm_cast.varm(moved)[weld].astype('<f4').tofile(out + 'posed')
+    (np.linalg.norm(moved - co, axis=1) > 0.002)[weld].astype('u1').tofile(out + 'arms')
     faces[~drop][:, [0, 2, 1]].astype('<u4').tofile(out + 'kept')  # 左右を裏返したので、回る向きも逆にする
+
+
+def mend(C, out):
+    # 腕の跡の埋め方（C.MEND）を、src/bin/models/roll.rs が読む並びで書く。1 行目が筒の軸の z（m）で、
+    # あとは 1 行に 1 つ、種類、値、高さのずれ、境目の幅、囲む点の（角度、高さ）
+    lines = [f'{C.MEND["axis"]}']
+
+    def add(kind, area, *numbers):
+        points = area if isinstance(area, list) else [(area[a], area[b]) for a, b in ((0, 2), (1, 2), (1, 3), (0, 3))]
+        lines.append(' '.join(map(str, [kind, *numbers, *(v for point in points for v in point)])))
+
+    for kind in ('close', 'body', 'hair', 'find', 'fill', 'show', 'avoid'):
+        for area in C.MEND.get(kind, ()):
+            add(kind, area, 0, 0, 0)
+    for puff, area in C.MEND.get('notch', ()):
+        add('notch', area, puff, 0, 0)
+    for kind, value, rise, seam, area in C.MEND.get('copy', ()):
+        add(kind, area, value, rise, seam)
+    open(out + 'mend', 'w').write('\n'.join(lines) + '\n')
 
 
 def main(name, glb, cast, out=None):
@@ -111,8 +131,10 @@ def main(name, glb, cast, out=None):
     os.makedirs(out, exist_ok=True)
     if not os.path.exists(out + 'color.size'):
         unpack(glb, out)
-    if not os.path.exists(out + 'kept'):
+    if not all(os.path.exists(out + made) for made in ('kept', 'arms')):
         pose(C, out)
+    if C.MEND:
+        mend(C, out)
     enlarge.enlarge(cast, out, C.LASH_ENDS)
     subprocess.run([HERE + '../target/release/lods', cast, out, HERE + name + '.kpc'], check=True)
 

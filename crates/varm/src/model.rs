@@ -6,7 +6,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-const MAGIC: u32 = 0x364D_504B; // "KPM6"
+const MAGIC: u32 = 0x374D_504B; // "KPM7"
 const NONE: u32 = u32::MAX; // 模様のない形
 pub(crate) const UNIT: f32 = 0.0005; // 位置の 1 は、この長さ（m）
 
@@ -215,7 +215,7 @@ fn sides(corners: &[Corner], faces: &[[u16; 3]]) -> Vec<[u16; 3]> {
     })).collect()
 }
 
-pub const LEVELS: usize = 4; // 描く形の段階の数。細かい形から粗い形まで
+pub const LEVELS: usize = 8; // 描く形の段階の数。細かい形から粗い形まで。最後の段は、床に映る景色だけに使う
 pub const HIT: usize = LEVELS; // 弾を当てる形。見た目を変えても、当たり方は変えない
 pub const SHAPES: usize = LEVELS + 1;
 pub type Part = [Mesh; SHAPES];
@@ -231,11 +231,10 @@ impl Models {
         }
     }
 
-    pub fn thigh(&self, who: Character, level: usize) -> &Mesh {
-        self.0.get(who.painted_thigh())
-            .map(|part| &part[level])
-            .filter(|mesh| !mesh.faces.is_empty())
-            .unwrap_or(&self.0[THIGH][level])
+    // 腿の部品の番号。色を塗った腿がなければ、みんなと同じ物
+    pub fn thigh(&self, who: Character) -> usize {
+        let own = who.painted_thigh();
+        if self.0.get(own).is_some_and(|part| !part[0].faces.is_empty()) { own } else { THIGH }
     }
 
     // 部品が count 個の Models（兵士のほかの形にも使う）

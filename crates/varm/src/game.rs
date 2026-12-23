@@ -1,7 +1,7 @@
 // 対戦の進行。5 対 5 で、爆弾を置く側と守る側に分かれてラウンドを重ねる。TDM では倒されても生き返り、倒した数を競う
 use crate::around::Around;
 use crate::actor::{Actor, FLASH};
-use crate::body::{Body, Place};
+use crate::body::{Body, Fit, Place};
 use crate::cast::{self, Appearance, CAST, Expression};
 use crate::bot::{Brain, Post, flat};
 use crate::chat::{Chat, Tone, Topic};
@@ -1651,13 +1651,16 @@ impl Game {
 
     fn bomb_draw(&self, renderer: &mut impl Draw, scene: &Scene, camera: &Camera) {
         let (Bomb::Dropped(at) | Bomb::Defused(at) | Bomb::Planted { at, .. }) = self.bomb else { return };
-        let Some(size) = renderer.size_at(camera, at, 0.4) else { return };
+        if renderer.size_at(camera, at, 0.4).is_none() {
+            return;
+        }
         let light = scene.light_at(at + v3(0.0, 0.4, 0.0));
         let glow = Glow { soft: light * 0.9, hard: light * 0.6, dir: v3(0.35, 0.80, 0.48) };
         let bone = bomb_bone(at);
         let across = |z: f32| Limb { from: bone.place(v3(-0.13, 0.06, z)), to: bone.place(v3(0.13, 0.06, z)), thick: (0.07, 0.07) };
         renderer.shade(camera, &Shade::new(&[across(-0.05), across(0.05)], at.y, glow.dir, 0.60, 0.92));
-        renderer.mesh(camera, &self.art.models.0[cast::BOMB][(size < 120.0) as usize + (size < 60.0) as usize], &bone, &cast::colors(CAST[0], ATTACK), &glow);
+        let bomb = &self.art.models.0[cast::BOMB];
+        renderer.mesh(camera, &bomb[Fit::new(renderer, camera).level(&bomb[0], &bone)], &bone, &cast::colors(CAST[0], ATTACK), &glow);
     }
 }
 

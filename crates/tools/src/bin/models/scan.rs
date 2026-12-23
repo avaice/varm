@@ -13,6 +13,7 @@ pub struct Scan {
     uv: Vec<[f32; 2]>,
     image: Paint,
     rims: Vec<bool>, // 開いた縁のすぐ近くの点
+    arms: Vec<bool>, // 構えたときに動いた点。腕と、その袖
 }
 
 // 色の絵。<名前> に画素を RGB で、<名前>.size に幅と高さを書いておく
@@ -135,7 +136,13 @@ impl Scan {
             (piece * PIECE..((piece + 1) * PIECE).min(places.len())).map(|i| openness(&tree, places[i], normals[i], i, 16, 0.25)).collect::<Vec<f32>>()
         }).concat();
         let rims = rims(&places, &faces);
-        Scan { tree, faces, normals, open, uv, image, rims }
+        let arms = std::fs::read(dir.join("arms")).expect("arms がありません").iter().map(|v| *v > 0).collect();
+        Scan { tree, faces, normals, open, uv, image, rims, arms }
+    }
+
+    // 一番近い所が腕かと、そこまでの距離
+    pub fn arm(&self, p: Vec3, facing: Vec3) -> Option<(bool, f32)> {
+        self.tree.nearest(p, facing).map(|hit| (self.faces[hit.face].iter().any(|i| self.arms[*i as usize]), hit.far))
     }
 
     // 部位の形を、なめらかに曲げて元データに重ねる。返すのは、残ったずれ（真ん中の値、m）も

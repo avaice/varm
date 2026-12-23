@@ -74,7 +74,7 @@ fn build() -> Models {
         models.0[*place] = part;
     }
     for level in 0..LEVELS {
-        models.0[THIGH][level] = thigh([20, 14, 9, 6][level]);
+        models.0[THIGH][level] = thigh([20, 14, 11, 9, 8, 6, 5, 4][level]);
     }
     models.0[THIGH][HIT] = thigh(7);
     for (who, file) in CASTS {
@@ -99,10 +99,10 @@ fn main() -> Result<(), String> {
     let models = build();
     for who in CAST {
         let parts = &models.0[who.start()..][..PARTS];
-        let counts = std::array::from_fn::<_, 4, _>(|level| {
+        let counts = std::array::from_fn::<_, LEVELS, _>(|level| {
             let n = |i: usize| parts[i][level].faces.len();
             models.0[HELD][level].faces.len() + n(UPPER) + n(HEAD) + n(LOCKS) + n(SKIRT)
-                + 2 * (models.thigh(who, level).faces.len() + n(SHIN) + n(SHOE)) + n(FACE)
+                + 2 * (models.0[models.thigh(who)][level].faces.len() + n(SHIN) + n(SHOE)) + n(FACE)
         });
         println!("{who:?}: 三角形 {counts:?}");
     }
@@ -129,13 +129,13 @@ fn cast_round_trip() {
     assert_eq!(CAST.len(), varm::game::SIZE);
     assert!(loaded.0[Character::Yuki.painted_thigh()][..LEVELS].iter().all(|mesh| !mesh.faces.is_empty()));
     for who in [Character::Nana, Character::Ruri, Character::Shiori, Character::Mia] {
-        assert!(core::ptr::eq(loaded.thigh(who, 0), &loaded.0[THIGH][0]));
+        assert_eq!(loaded.thigh(who), THIGH);
     }
-    // Previously built KPM5 model banks still open with their original shared thigh.
+    // 色を塗った腿のないデータでは、みんなと同じ腿を使う
     let mut legacy = models;
     legacy.0.truncate(COUNT);
     let legacy = Models::read(&legacy.write()).unwrap();
-    assert!(core::ptr::eq(legacy.thigh(Character::Yuki, 0), &legacy.0[THIGH][0]));
+    assert_eq!(legacy.thigh(Character::Yuki), THIGH);
     for who in CAST {
         let parts = &loaded.0[who.start()..][..PARTS];
         for (index, part) in parts.iter().enumerate() {

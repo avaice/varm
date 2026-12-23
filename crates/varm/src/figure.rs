@@ -28,7 +28,6 @@ struct Dot {
 // 一度に写す形
 struct Piece {
     atlas: Option<(Arc<Atlas>, usize)>, // 模様と、正面から見た面に使う段
-    line: f32, // 輪郭の線の濃さ
     code: u32, // 画素の上の 8 ビットに入れる、奥行きの番号（air::code）
 }
 
@@ -49,7 +48,6 @@ const LOW: usize = 32; // 行の数がこれ以下で、横が 4 画素の組 4 
 const QUEUE: usize = 32; // 先に調べて、模様を読み始めておく三角形の数
 const TALL: usize = BAND * 8; // 三角形を分ける帯の行の数。境目をまたぐ小さな三角形を、2 回塗らないように広くする
 const LONGEST: i32 = 1400 * 16; // これより長い三角形は、桁があふれるので塗らない
-const LINE: f32 = 0.2; // 輪郭の線を、面の色からどれだけ暗くするか。強いと、元の絵より漫画のように見える
 pub const CALM: f32 = 0.975; // 形の色に掛ける割合。背景から白く浮いて見えないように、少し抑える
 const STEPS: usize = 512; // 三角形を手前から並べるときの、奥行きの分け方の数。距離が 2 倍になるまでを 128 に分ける
 
@@ -173,9 +171,8 @@ impl Renderer {
         });
         let wide = atlas.as_ref().map_or((0.0, 0.0), |(atlas, level)| ((atlas.width >> level) as f32, (atlas.height >> level) as f32));
         let painted = atlas.is_some();
-        // 遠くの物に線を引くと汚れて見えるので、近いほど濃くする
         let code = code(middle.z.max(0.0));
-        pieces.push(Piece { atlas, line: ((size - 60.0) / 240.0).clamp(0.0, 1.0) * LINE, code });
+        pieces.push(Piece { atlas, code });
         if let Some((shape, _)) = shape {
             moved.clear();
             moved.extend(mesh.fours.iter().map(|Four { at: [x, y, z], .. }| {
@@ -273,9 +270,8 @@ impl Renderer {
                 if to <= 0 || from >= height || p.x.max(q.x) < -32 || p.x.min(q.x) > width * 16 + 32 {
                     continue;
                 }
-                // 向こう側に面のない辺は、部品のつなぎ目かもしれないので、線は引かず色だけなじませる
                 let (a, b) = if flip { (b, a) } else { (a, b) };
-                let line = [(start + a) as u32 | if sides[k] == EDGE { FLAT } else { 0 }, (start + b) as u32, start as u32 + face[(k + 2) % 3] as u32];
+                let line = [a, b, face[(k + 2) % 3] as usize].map(|i| (start + i) as u32);
                 lines[from.max(0) as usize / TALL..=(to.min(height) - 1) as usize / TALL].iter_mut().for_each(|band| band.push(line));
             }
         }
@@ -832,6 +828,7 @@ unsafe fn triangle<L: Lanes>(batch: &Batch, face: &Face, (base, end): (i32, i32)
 
 const GAP: f32 = 0.012; // 後ろの物がこれより（m）離れていれば、輪郭とみなす
 const INSIDE: f32 = 5.0; // 輪郭の色を取る所の、縁からの距離（画素）
+const REACH: f32 = 0.5; // 輪郭の辺から、混ぜる画素の中心までの距離の限り（画素）
 
 // 4 本の辺のうち、すぐ外側に、同じくらいか手前の物がない物。輪郭として描くのは、これだけ
 #[inline(always)]
@@ -839,7 +836,7 @@ unsafe fn bare<L: Lanes>(batch: &Batch, ends: [&[u32; 3]; 4], (base, rows): (i32
     let all = L::allf;
     // 4 つの頂点の（x, y, w, 番号）を、x と y と w に分ける
     let split = |k: usize| {
-        let [a, b, c, d] = ends.map(|ends| unsafe { L::load_a((&raw const batch.dots[(ends[k] & !FLAT) as usize]).cast()) });
+        let [a, b, c, d] = ends.map(|ends| unsafe { L::load_a((&raw const batch.dots[ends[k] as usize]).cast()) });
         let (xy, more, w, last) = (L::low32s(a, b), L::low32s(c, d), L::up32s(a, b), L::up32s(c, d));
         (L::small(L::low64(xy, more)), L::small(L::up64(xy, more)), L::low64(w, last))
     };
@@ -869,13 +866,12 @@ unsafe fn bare<L: Lanes>(batch: &Batch, ends: [&[u32; 3]; 4], (base, rows): (i32
 // 三角形は、a から b へ進む向きの右にある
 #[inline(always)]
 unsafe fn edge<L: Lanes>(batch: &Batch, ends: &[u32; 3], (base, end): (i32, i32), width: i32, (stride, across): (usize, usize), (pixels, depths): (*mut u32, *const u32)) {
-    let [a, b, c] = [ends[0] & !FLAT, ends[1], ends[2]].map(|i| &batch.dots[i as usize]);
+    let [a, b, c] = ends.map(|i| &batch.dots[i as usize]);
     let place = |v: i32| v as f32 / 16.0;
     let (ax, ay, dx, dy) = (place(a.x), place(a.y), place(b.x - a.x), place(b.y - a.y));
     let long = libm::sqrtf(dx * dx + dy * dy);
     let (tx, ty) = (dx / long, dy / long);
     let piece = &batch.pieces[a.piece as usize];
-    let dark = if ends[0] & FLAT != 0 { 0.0 } else { piece.line };
     let all = L::allf;
 
     // 両端の色の平均。髪の束の縁には、模様に濃い影が描いてあることが多く、そのまま取ると黒い線になるので、少し面の内側の色を取る
@@ -892,22 +888,21 @@ unsafe fn edge<L: Lanes>(batch: &Batch, ends: &[u32; 3], (base, end): (i32, i32)
         let paint = L::low8(L::set32([first as i32, second as i32, 0, 0]), L::zero());
         let (one, two) = (L::load8(a.color.as_ptr().cast()), L::load8(b.color.as_ptr().cast()));
         let sum = L::pairs16(L::low16(paint, L::up64(paint, paint)), L::low16(one, two));
-        let mean = L::whole(L::mulf(L::small(sum), all((1.0 - dark) / (2.0 * 255.0 * 128.0))));
+        let mean = L::whole(L::mulf(L::small(sum), all(1.0 / (2.0 * 255.0 * 128.0))));
         let mean = L::pack32(mean, mean);
         L::all32((L::low32(L::pack16(mean, mean)) & 0xFF_FFFF | piece.code) as i32)
     };
 
-    let reach = 0.5 + dark * 0.5; // 近くの物では、線の分だけ太くする
     // 内側の画素から見て、外の画素がある向き（縦か横の、近い方）
     let (ox, oy) = if ty.abs() > tx.abs() { (if ty > 0.0 { 1 } else { -1 }, 0) } else { (0, if tx > 0.0 { -1 } else { 1 }) };
-    let (top, bottom) = (((ay.min(ay + dy) - reach).max(0.0) as i32).max(base), ((ay.max(ay + dy) + reach).max(0.0) as i32 + 1).min(end));
-    let (left, right) = ((ax.min(ax + dx) - reach).max(0.0) as i32 & !3, ((ax.max(ax + dx) + reach).max(0.0) as i32 + 4 & !3).min(width));
+    let (top, bottom) = (((ay.min(ay + dy) - REACH).max(0.0) as i32).max(base), ((ay.max(ay + dy) + REACH).max(0.0) as i32 + 1).min(end));
+    let (left, right) = ((ax.min(ax + dx) - REACH).max(0.0) as i32 & !3, ((ax.max(ax + dx) + REACH).max(0.0) as i32 + 4 & !3).min(width));
     if top >= bottom || left >= right {
         return;
     }
     // 1 行で調べる 4 画素の組の数。長い辺では、行ごとに、辺に近い所だけにする
     let whole = (right - left) / 4;
-    let (lean, side) = if ty.abs() > 0.2 { (dx / dy, reach / ty.abs()) } else { (0.0, 1e6) };
+    let (lean, side) = if ty.abs() > 0.2 { (dx / dy, REACH / ty.abs()) } else { (0.0, 1e6) };
     let few = libm::ceilf(side * 0.5).min(1e6) as i32 + 1;
     let groups = whole.min(few);
     // 辺の真ん中から、辺に沿った位置と、辺からの離れ方
@@ -917,8 +912,8 @@ unsafe fn edge<L: Lanes>(batch: &Batch, ends: &[u32; 3], (base, end): (i32, i32)
     let mut row_along = L::subf(start(left as f32, first_y, tx, ty), all(half));
     let mut row_far = start(left as f32, first_y, ty, -tx);
     let (along_four, far_four, along_down, far_down) = (all(tx * 4.0), all(ty * 4.0), all(ty), all(-tx));
-    let (zero, point) = (L::zero(), all(0.5));
-    let (near_reach, near_half, bits) = (all(reach), all(half + 0.5), L::all32(i32::MAX));
+    let (zero, reach) = (L::zero(), all(REACH));
+    let (near_half, bits) = (all(half + 0.5), L::all32(i32::MAX));
     // 辺の奥行き。これより GAP だけ奥にある物は、後ろの物
     let gap = 1.0 / (1.0 + GAP / DEPTH * (a.w + b.w) * 0.5);
     let (near, deeper) = (all((a.w + b.w) * 0.5 * gap), all((b.w - a.w) / long * gap));
@@ -944,7 +939,7 @@ unsafe fn edge<L: Lanes>(batch: &Batch, ends: &[u32; 3], (base, end): (i32, i32)
             }
             for k in 0..groups {
                 unsafe {
-                    let hit = L::and(L::moref(near_reach, L::and(far, bits)), L::moref(near_half, L::and(along, bits)));
+                    let hit = L::and(L::moref(reach, L::and(far, bits)), L::moref(near_half, L::and(along, bits)));
                     marks.get_unchecked_mut(count).write(Mark { along, far, x: (x + k * 4) as u32, row });
                     count += (L::signs(hit) != 0) as usize;
                 }
@@ -964,13 +959,13 @@ unsafe fn edge<L: Lanes>(batch: &Batch, ends: &[u32; 3], (base, end): (i32, i32)
                 }
                 let (away, slip) = (L::and(far, bits), L::and(along, bits));
                 // 辺のうち、この画素の幅に入る長さ。短い辺が続く所でも、足して 1 を越えない
-                let within = L::maxf(L::addf(L::minf(half, L::addf(slip, point)), L::minf(half, L::subf(point, slip))), zero);
+                let within = L::maxf(L::addf(L::minf(half, L::addf(slip, reach)), L::minf(half, L::subf(reach, slip))), zero);
                 let near = L::whole(L::addf(near, L::mulf(along, deeper)));
                 let open = |step: isize| L::more32(near, L::load(wall.offset(step).cast()));
                 // 1 画素の幅しかない細い束は、内側から削ると点線に見えるので、もう 1 つ内側まで物がある所だけ混ぜる
                 let rim = L::without(open(outer[1]), open(-inner));
                 let open = L::more32(near, L::load_a(wall.cast()));
-                let part = L::mulf(L::subf(L::pick(open, near_reach, point), away), within);
+                let part = L::mulf(L::subf(reach, away), within);
                 let part = L::and(L::maxf(part, zero), L::or(open, rim));
                 let other = L::pick(open, color, L::load(to.offset(outer[0]).cast()));
                 let part = L::whole(L::mulf(part, all(256.0)));

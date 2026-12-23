@@ -19,8 +19,9 @@ const SHIN: f32 = KNEE.y - ANKLE.y;
 const MUZZLE: Vec3 = v3(0.10, 1.49, 0.82);
 const SNIPER_MUZZLE: Vec3 = v3(0.10, 1.49, 1.156);
 
-pub const ERRORS: [f32; LEVELS] = [0.0, 0.0018, 0.0050, 0.0125]; // 形ごとの、元の形とのずれ（m）。tools の lods.rs の STEPS に、丸めの分を少し足したもの
+const ERRORS: [f32; LEVELS] = [0.0, 0.0018, 0.0032, 0.0050, 0.0075, 0.0115, 0.0175, 0.0250]; // 形ごとの、元の形とのずれ（m）。tools の lods.rs の STEPS に、丸めの分を少し足したもの
 const NEAR: f32 = 1.0; // 画面でのずれがこの画素数より小さければ、粗い形を使う
+const DIM: f32 = 2.0; // 床に映る景色はぼかすので、もっと粗い形でよい
 const DUCK: f32 = 0.55; // 解除でしゃがむと、目の下がる高さ
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -73,6 +74,29 @@ pub struct Body {
     sunny: bool, // 日なたにいる
     ground: f32, // 影の落ちる床の高さ
     wait: f32,   // 明るさを調べ直すまでの秒数
+}
+
+// 物ごとに、どの段階の形を使うかを決める
+pub struct Fit<'a> {
+    camera: &'a Camera,
+    size: f32,   // 1 m 先にある 1 m が、画面で何画素になるかを、許すずれの画素数で割ったもの
+    last: usize, // 使ってよい、一番粗い段階
+}
+
+impl Fit<'_> {
+    pub fn new<'a>(renderer: &impl Draw, camera: &'a Camera) -> Fit<'a> {
+        let (slack, last) = if camera.flipped() { (DIM, LEVELS - 1) } else { (NEAR, LEVELS - 2) };
+        Fit { camera, size: renderer.size_at(camera, camera.eye + camera.forward, 1.0).unwrap_or(0.0) / slack, last }
+    }
+
+    // 画面でのずれが目立たない、一番粗い段階。mesh は一番細かい形
+    pub fn level(&self, mesh: &Mesh, bone: &Bone) -> usize {
+        let far = (bone.place(mesh.middle) - self.camera.eye).dot(self.camera.forward);
+        // 目の横や後ろまで広がる物は、画面の端にしか写らないので、一番細かい形は使わない
+        let aside = (far < mesh.reach) as usize;
+        let size = self.size / (far - mesh.reach * 0.5).max(mesh.reach).max(0.1);
+        ERRORS[1..=self.last].iter().take_while(|error| size * **error < 1.0).count().max(aside)
+    }
 }
 
 fn ease(v: f32) -> f32 {
@@ -702,7 +726,9 @@ impl Body {
     pub fn draw_posed(&self, renderer: &mut impl Draw, camera: &Camera, models: &Models, appearance: Appearance, staged: Option<(Pose, Option<&Part>)>) {
         let pose = staged.map(|(pose, _)| pose);
         let middle = self.at + v3(0.0, 0.9, 0.0);
-        let Some(size) = renderer.size_at(camera, middle, 1.1) else { return };
+        if renderer.size_at(camera, middle, 1.1).is_none() {
+            return;
+        }
         // 倒れた体は、横に長い
         let reach = if self.fall > 0.0 { 2.2 } else { 1.0 };
         let loose = self.fall > 0.0;
@@ -711,7 +737,6 @@ impl Body {
         if renderer.hidden(camera, self.at - v3(reach, 0.0, reach), self.at + v3(reach, 1.95, reach)) {
             return;
         }
-        let level = ERRORS[1..].iter().take_while(|error| size / 1.1 * **error < NEAR).count();
         let bones = self.posed(pose);
         let Appearance { who, side, expression } = appearance;
         let empty = pose.is_some_and(|pose| pose.reach > 0.0);
@@ -730,9 +755,15 @@ impl Body {
         let (soft, hard) = if pose.is_some() { (1.18, 0.36) } else { (1.32, 0.44) };
         let portrait = Glow { soft: self.glow.soft * soft + self.glow.hard * hard, hard: self.glow.hard * 0.76, dir: self.glow.dir };
         let start = who.start();
+        let fit = Fit::new(renderer, camera);
+        let parts = [(cast::UPPER, &bones.upper), (cast::HEAD, &bones.head), (cast::SKIRT, &bones.pelvis)].into_iter()
+            .chain(bones.legs.iter().flat_map(|[_, shin, foot]| [(cast::SHIN, shin), (cast::SHOE, foot)]));
+        let closest = parts.map(|(part, bone)| fit.level(&models.0[start + part][0], bone)).min().unwrap_or(0);
         // 一番細かい形の絵は、近づいてから読む。読めるまでは、1 つ粗い形で描く
-        let level = if level == 0 && !renderer.fine(&models.0[start + cast::UPPER][0]) { 1 } else { level };
-        let model = |part: usize| &models.0[part][level];
+        let finest = (closest > 0 || !renderer.fine(&models.0[start + cast::UPPER][0])) as usize;
+        // オープニングの近くからの絵では、部位の境目が目立たないように、体の全部を同じ段階にする
+        let level = |mesh: &Mesh, bone: &Bone| if pose.is_some() { closest } else { fit.level(mesh, bone) }.max(finest);
+        let model = |part: usize, bone: &Bone| &models.0[part][level(&models.0[part][0], bone)];
         // 視線の傾きは見た目だけに反映し、当たり判定の関節は動かさない。
         let mut head = bones.head;
         // オープニングでは、表情を替えても頭を動かさない
@@ -748,10 +779,10 @@ impl Body {
         head.roll(roll);
         if !empty {
             match staged.and_then(|(_, gun)| gun) {
-                Some(gun) => renderer.mesh(camera, &gun[level], &held, &colors, &self.glow),
+                Some(gun) => renderer.mesh(camera, &gun[level(&gun[0], &held)], &held, &colors, &self.glow),
                 None => {
-                    let table = models.0.get(cast::TABLE).filter(|_| self.table).map(|part| &part[level]);
-                    renderer.mesh(camera, table.unwrap_or(model(cast::HELD)), &held, &colors, &self.glow);
+                    let part = if self.table && models.0.len() > cast::TABLE { cast::TABLE } else { cast::HELD };
+                    renderer.mesh(camera, model(part, &held), &held, &colors, &self.glow);
                 }
             }
         }
@@ -784,39 +815,42 @@ impl Body {
                 };
                 renderer.bent(camera, mesh, bone, &colors, light, Some((&shape, 1.0)));
             };
-            piece(model(start + cast::UPPER), &bones.upper, WAIST, &self.glow, arms.as_ref());
-            piece(model(start + cast::HEAD), &head, NECK, &portrait, None);
-            piece(model(start + cast::LOCKS), &hair, cast::KNOT, &portrait, None);
-            piece(model(start + cast::SKIRT), &skirt(&bones), v3(0.0, HIP.y, 0.0), &self.glow, None);
+            let skirt = skirt(&bones);
+            piece(model(start + cast::UPPER, &bones.upper), &bones.upper, WAIST, &self.glow, arms.as_ref());
+            piece(model(start + cast::HEAD, &head), &head, NECK, &portrait, None);
+            piece(model(start + cast::LOCKS, &hair), &hair, cast::KNOT, &portrait, None);
+            piece(model(start + cast::SKIRT, &skirt), &skirt, v3(0.0, HIP.y, 0.0), &self.glow, None);
         } else {
             if !loose && reaching <= 0.0 {
-                renderer.mesh(camera, model(start + cast::UPPER), &bones.upper, &colors, &self.glow);
+                renderer.mesh(camera, model(start + cast::UPPER, &bones.upper), &bones.upper, &colors, &self.glow);
             }
-            renderer.mesh(camera, model(start + cast::HEAD), &head, &colors, &portrait);
+            renderer.mesh(camera, model(start + cast::HEAD, &head), &head, &colors, &portrait);
         }
-        let mut draw = |mesh: &Mesh, bone: &Bone, light: &Glow| renderer.mesh(camera, mesh, bone, &colors, light);
-        draw(model(start + cast::FACE + expression as usize), &head, &portrait);
+        // 顔は、頭と同じ段階でないと、額や頬のふちが合わない
+        renderer.mesh(camera, &models.0[start + cast::FACE + expression as usize][level(&models.0[start + cast::HEAD][0], &head)], &head, &colors, &portrait);
+        let mut draw = |part: usize, bone: &Bone, light: &Glow| renderer.mesh(camera, model(part, bone), bone, &colors, light);
         if !loose && !joined {
-            draw(model(start + cast::LOCKS), &self.locks(head, pose), &portrait);
+            draw(start + cast::LOCKS, &self.locks(head, pose), &portrait);
             if !who.gown() {
-                draw(model(start + cast::SKIRT), &skirt(&bones), &self.glow);
+                draw(start + cast::SKIRT, &skirt(&bones), &self.glow);
             }
         }
+        let thigh_part = models.thigh(who);
         for [thigh, shin, foot] in &bones.legs {
-            draw(models.thigh(who, level), thigh, &self.glow);
-            draw(model(start + cast::SHIN), shin, &self.glow);
-            draw(model(start + cast::SHOE), foot, &self.glow);
+            draw(thigh_part, thigh, &self.glow);
+            draw(start + cast::SHIN, shin, &self.glow);
+            draw(start + cast::SHOE, foot, &self.glow);
         }
         // 長いスカートは傾けずに、脚に当たる所だけ広げる
         if who.gown() {
             let hem = Hem::new(&bones.pelvis, &bones, self.at.y);
             let shape = |p: Vec3| hem.shape(p);
-            renderer.bent(camera, model(start + cast::SKIRT), &bones.pelvis, &colors, &self.glow, Some((&shape, HEM_SLACK)));
+            renderer.bent(camera, model(start + cast::SKIRT, &bones.pelvis), &bones.pelvis, &colors, &self.glow, Some((&shape, HEM_SLACK)));
         }
         if reaching > 0.0 && !loose && !joined {
             let arms = Reach::new(reaching);
             let shape = |p: Vec3| arms.shape(p);
-            renderer.bent(camera, model(start + cast::UPPER), &bones.upper, &colors, &self.glow, Some((&shape, 1.0)));
+            renderer.bent(camera, model(start + cast::UPPER, &bones.upper), &bones.upper, &colors, &self.glow, Some((&shape, 1.0)));
         }
         // 倒れた体は、腕を崩し、髪と服を床に沿わせる
         if loose {
@@ -824,14 +858,14 @@ impl Body {
             let limp = Limp::new(self.yaw, self.away, self.fall);
             let arms = Reach::new(ease(self.work) * (1.0 - limp.all()));
             let shape = |p: Vec3| grounded(&bones.upper, floor, limp.arms(if self.work > 0.0 { arms.shape(p) } else { p }));
-            renderer.bent(camera, model(start + cast::UPPER), &bones.upper, &colors, &self.glow, Some((&shape, 1.0)));
+            renderer.bent(camera, model(start + cast::UPPER, &bones.upper), &bones.upper, &colors, &self.glow, Some((&shape, 1.0)));
             let hair = self.locks(head, pose);
             let shape = |p: Vec3| grounded(&hair, floor, p);
-            renderer.bent(camera, model(start + cast::LOCKS), &hair, &colors, &portrait, Some((&shape, 0.8)));
+            renderer.bent(camera, model(start + cast::LOCKS, &hair), &hair, &colors, &portrait, Some((&shape, 0.8)));
             if !who.gown() {
                 let skirt = skirt(&bones);
                 let shape = |p: Vec3| grounded(&skirt, floor, p);
-                renderer.bent(camera, model(start + cast::SKIRT), &skirt, &colors, &self.glow, Some((&shape, HEM_SLACK)));
+                renderer.bent(camera, model(start + cast::SKIRT, &skirt), &skirt, &colors, &self.glow, Some((&shape, HEM_SLACK)));
             }
         }
     }

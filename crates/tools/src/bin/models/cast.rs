@@ -1,10 +1,11 @@
 // 人物の形のファイル（.kpc）を読み書きする。中身は、模様と、段階ごとに PARTS 個（腿まで色を塗った人物は 1 つ多い）の形。
-// Blender が書く元の形（KPC1、KPC2）には、弾を当てる形がない。lods が、元の形の HITS 段目を写す
+// Blender が書く元の形（KPC1、KPC2）は 4 段で、弾を当てる形がない。元の形の HITS 段目を写す
 use std::sync::Arc;
 use varm::cast::{HEAD, PARTS, SHIN, SHOE, UPPER};
 use varm::math::v3;
-use varm::model::{Atlas, Corner, HIT, LEVELS, Mesh, Part, SHAPES};
+use varm::model::{Atlas, Corner, HIT, Mesh, Part, SHAPES};
 
+const BASE: usize = 4; // 元の形の段階の数
 const HITS: usize = 2; // 弾を当てる形にする段階
 const BODY: [usize; 4] = [UPPER, HEAD, SHIN, SHOE]; // 弾の当たる部位
 
@@ -31,10 +32,10 @@ pub fn read(data: &[u8]) -> Option<Vec<Part>> {
     let mut data = Reader(data);
     // 数が多い方は、最後に色を塗った腿がある
     let (count, shapes) = match data.bytes(4)? {
-        b"KPC1" => (PARTS, LEVELS),
-        b"KPC2" => (PARTS + 1, LEVELS),
-        b"KPC3" => (PARTS, SHAPES),
-        b"KPC4" => (PARTS + 1, SHAPES),
+        b"KPC1" => (PARTS, BASE),
+        b"KPC2" => (PARTS + 1, BASE),
+        b"KPC5" => (PARTS, SHAPES),
+        b"KPC6" => (PARTS + 1, SHAPES),
         _ => return None,
     };
     let atlases = (0..data.word()?).map(|_| {
@@ -63,7 +64,7 @@ pub fn read(data: &[u8]) -> Option<Vec<Part>> {
             };
         }
     }
-    if shapes == LEVELS {
+    if shapes == BASE {
         for part in BODY {
             let Mesh { corners, faces, .. } = &parts[part][HITS];
             parts[part][HIT] = Mesh::new(corners.clone(), faces.clone());
@@ -74,7 +75,7 @@ pub fn read(data: &[u8]) -> Option<Vec<Part>> {
 
 #[allow(dead_code)] // 書くのは lods だけ
 pub fn write(parts: &[Part]) -> Vec<u8> {
-    let mut data = if parts.len() > PARTS { b"KPC4".to_vec() } else { b"KPC3".to_vec() };
+    let mut data = if parts.len() > PARTS { b"KPC6".to_vec() } else { b"KPC5".to_vec() };
     let mut atlases: Vec<&Arc<Atlas>> = Vec::new();
     for atlas in parts.iter().flatten().filter_map(|mesh| mesh.atlas.as_ref()) {
         if !atlases.iter().any(|a| Arc::ptr_eq(a, atlas)) {
