@@ -4,13 +4,15 @@
 
 ![平面図](../../../docs/hills-layout.svg)
 
-[hills.py](hills.py) が hills.json と平面図を、[../textures/hills.swift](../textures/hills.swift) が材質の絵（`hl_*.png`、93 枚）を書く。
+[hills.py](hills.py) が hills.json と平面図を、[../textures/hills.swift](../textures/hills.swift) が材質の絵（`hl_*`、93 枚）を書く。
 
 ```bash
 swiftc -O crates/tools/textures/hills.swift -o build/fps/hills-textures && build/fps/hills-textures crates/tools/textures
 python3 crates/tools/maps/hills.py
 ./dev.sh bake hills
 ```
+
+今ある絵のうち、並べて貼る物は、[finer.py](../textures/finer.py) で 2 倍の細かさにしてある。swift で描き直した材質には、かけ直す（使い方はファイルの先頭にある）。同じ名前の `.jpg` が残っていると、ゲームは描き直した `.png` を使わない。
 
 ## 歩いて確かめる
 

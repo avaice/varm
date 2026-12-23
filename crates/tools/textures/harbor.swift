@@ -1,5 +1,6 @@
-// HARBOR の模様（hb_*.png）を作る
+// HARBOR の看板、字、小物の模様（hb_*.png）を作る
 //   swiftc -O crates/tools/textures/harbor.swift -o build/fps/harbor-textures && build/fps/harbor-textures crates/tools/textures
+// コンテナの社名と扉は plain/ に下地だけを描き、続けて relief.py が波板やさびを付けて仕上げる。れんが、コンテナの波板、町の建物の壁、海は、relief.py だけで描く
 import AppKit
 // 冷蔵倉庫の社章と和文は厚みのある切り文字。英字は平板に印刷。
 // 色差から青い面だけを拾い、板を分割する前に下端の小口と影を焼く。
@@ -177,17 +178,16 @@ func corrugated(_ base: Color, _ seed: Int, _ u: Double, _ v: Double, _ ink: Col
 }
 
 for c in containers {
-    texture("hb_cont_\(c.name)", 256) { u, v, _ in corrugated(c.base, c.seed, u, v, c.ink, 0) }
-
     // 側面の社名。2.4 × 0.8 m の板で、波板の 1.6 m の周期にそろえて貼ると下の模様とつながる
-    texture("hb_logo_\(c.name)", 256, tiles: 3, draw: { s in
+    texture("plain/hb_logo_\(c.name)", 256, tiles: 3, draw: { s in
         text(c.brand, s * 0.78, Color(255, 255, 255), s * 0.5, s * 0.47, aspect: 3, font: "Futura-Bold", kern: s * 0.02, fit: s * 0.86)
     }) { u, v, mask in
         corrugated(c.base, c.seed, (u * 1.5).truncatingRemainder(dividingBy: 1), v * 0.5, c.ink, mask.r / 255 * 0.92)
     }
 
     // 扉。2.34 × 2.5 m
-    texture("hb_cdoor_\(c.name)", 512, draw: { s in
+    texture("plain/hb_cdoor_\(c.name)", 1024, draw: { s in
+        let k = s / 512
         let dark = c.base * 0.55, light = c.base * 1.12
         fill(c.base, 0, 0, s, s)
         // 浅い横の段
@@ -204,15 +204,15 @@ for c in containers {
             fill(Color(64, 66, 68), s * (x - 0.004), 0, s * 0.03, s)
             fill(Color(188, 190, 188), s * (x - 0.012), 0, s * 0.024, s)
             for y in [0.03, 0.3, 0.68, 0.95] {
-                fill(Color(120, 122, 122), s * (x - 0.03), s * y - 5, s * 0.06, 10)
+                fill(Color(120, 122, 122), s * (x - 0.03), s * y - 5 * k, s * 0.06, 10 * k)
             }
             let side: CGFloat = x < 0.5 ? 1 : -1
             fill(Color(170, 172, 170), s * x, s * 0.43, side * s * 0.1, s * 0.014)
             fill(Color(110, 112, 112), s * x + side * s * 0.085, s * 0.42, s * 0.02, s * 0.034)
         }
         for y in [0.08, 0.36, 0.64, 0.92] { // ちょうつがい
-            fill(Color(120, 122, 122), s * 0.012, s * y - 7, s * 0.04, 14)
-            fill(Color(120, 122, 122), s * 0.948, s * y - 7, s * 0.04, 14)
+            fill(Color(120, 122, 122), s * 0.012, s * y - 7 * k, s * 0.04, 14 * k)
+            fill(Color(120, 122, 122), s * 0.948, s * y - 7 * k, s * 0.04, 14 * k)
         }
         // 右の扉: 実物と同じく錠の棒を避け、記号は鋼板だけに吹く。
         let code = c.code.split(separator: " ").map(String.init)
@@ -233,36 +233,13 @@ for c in containers {
         text(c.brand, s * 0.039, c.ink, s * 0.244, s * 0.862, font: "Futura-Bold", fit: s * 0.18)
         fill(Color(176, 178, 174), s * 0.17, s * 0.17, s * 0.16, s * 0.1)
         for i in 0..<5 {
-            fill(Color(90, 92, 92), s * 0.18, s * (0.185 + 0.016 * CGFloat(i)), s * (i % 2 == 0 ? 0.14 : 0.1), 2)
+            fill(Color(90, 92, 92), s * 0.18, s * (0.185 + 0.016 * CGFloat(i)), s * (i % 2 == 0 ? 0.14 : 0.1), 2 * k)
         }
         fill(Color(232, 190, 34), s * 0.66, s * 0.2, s * 0.2, s * 0.07)
-        fill(Color(26, 26, 26), s * 0.66, s * 0.2, s * 0.2, 3)
-        fill(Color(26, 26, 26), s * 0.66, s * 0.27 - 3, s * 0.2, 3)
+        fill(Color(26, 26, 26), s * 0.66, s * 0.2, s * 0.2, 3 * k)
+        fill(Color(26, 26, 26), s * 0.66, s * 0.27 - 3 * k, s * 0.2, 3 * k)
         text("CAUTION  8'6\" HIGH", s * 0.026, Color(26, 26, 26), s * 0.76, s * 0.236, font: helvetica)
     }) { u, v, color in worn(color, u, v, c.seed * 13, rust: 0.5) }
-}
-
-// 赤れんが。24 × 7.5 cm、目地 1 cm。1 枚は 2.4 m
-texture("hb_brick", 512) { u, v, _ in
-    let rows = 28.0
-    let row = floor(v * rows)
-    let shift = Int(row) % 2 == 0 ? 0.0 : 0.5
-    let x = u * 10 + shift
-    let (bx, by) = (x - floor(x), v * rows - row)
-    let grime = cloud(u, v, 5, 77)
-    if bx < 0.045 || by < 0.13 {
-        return Color(150, 144, 132) * (0.75 + grime * 0.35)
-    }
-    let id = hash(Int(floor(x)) % 10, Int(row), 9)
-    let base = Color(142, 66, 46).mix(Color(104, 48, 38), id).mix(Color(170, 96, 60), hash(Int(floor(x)) % 10, Int(row), 11) * 0.5)
-    let grain = cloud(u, v, 64, 3, 2)
-    return base * (0.72 + grain * 0.3 + grime * 0.22) * (by < 0.2 || bx < 0.07 ? 0.82 : 1)
-}
-
-// 海。1 枚は 8 m
-texture("hb_water", 256) { u, v, _ in
-    let wave = cloud(u, v * 2, 6, 21) * 0.6 + cloud(u + 0.3, v * 3, 14, 5, 2) * 0.4
-    return Color(24, 62, 78).mix(Color(70, 120, 132), wave * wave * 1.4)
 }
 
 // ブルーシート。1 枚は 2 m
@@ -276,27 +253,6 @@ texture("hb_tarp", 256) { u, v, _ in
 texture("hb_hazard", 128) { u, v, _ in
     let stripe = ((u + v) * 4).truncatingRemainder(dividingBy: 1) < 0.5
     return worn(stripe ? Color(232, 186, 30) : Color(34, 34, 36), u, v, 13, rust: 0.3)
-}
-
-// 町の建物の壁。1 枚は 6 m × 6 m で 2 階分、窓が 2 列
-texture("hb_windows", 512, draw: { s in
-    fill(Color(196, 188, 170), 0, 0, s, s)
-    fill(Color(150, 142, 128), 0, 0, s, s * 0.07) // 1 階の腰
-    fill(Color(170, 162, 146), 0, s * 0.49, s, s * 0.025) // 階の境
-    for floor in 0..<2 {
-        for column in 0..<2 {
-            let x = s * (0.12 + 0.5 * CGFloat(column)), y = s * (0.17 + 0.5 * CGFloat(floor))
-            fill(Color(112, 116, 118), x - 5, y - 5, s * 0.26 + 10, s * 0.2 + 10) // 枠
-            fill(Color(52, 70, 84), x, y, s * 0.26, s * 0.2)
-            fill(Color(84, 108, 122), x, y + s * 0.11, s * 0.26, s * 0.09) // 映った空
-            fill(Color(112, 116, 118), x + s * 0.13 - 2, y, 4, s * 0.2)
-            fill(Color(140, 134, 122), x - 9, y - 12, s * 0.26 + 18, 7) // 窓台
-        }
-    }
-}) { u, v, c in
-    let stain = cloud(u, v, 4, 55)
-    let drip = cloud(u, v * 0.2, 24, 8, 2)
-    return c * (0.8 + stain * 0.26) * (drip > 0.7 ? 0.9 : 1)
 }
 
 // 鉄の扉

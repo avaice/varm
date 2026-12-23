@@ -10,6 +10,8 @@
 python3 crates/tools/maps/christmas.py
 ```
 
+今ある絵のうち、並べて貼る物は、[finer.py](../textures/finer.py) で 2 倍の細かさにしてある。swift で描き直した材質には、かけ直す（使い方はファイルの先頭にある）。同じ名前の `.jpg` が残っていると、ゲームは描き直した `.png` を使わない。
+
 ## 階
 
 | 階 | 床の高さ | 中身 |

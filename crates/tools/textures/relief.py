@@ -282,7 +282,8 @@ def doors():
     items += [(x, y - 0.0137, 0.04, 0.0273, 0.022, 0.006) for x in (0.012, 0.948) for y in (0.08, 0.36, 0.64, 0.92)]
     height = boxes(size, wide, tall, items) + boxes(size, wide, tall, [(0.497, -1, 0.006, 3, -0.03, 0.004), (-1, -1, 1.012, 3, -0.03, 0.01), (0.988, -1, 2, 3, -0.03, 0.01)])
     for name, (base, seed, _) in PAINTS.items():
-        color = (np.asarray(Image.open(PLAIN / f"hb_cdoor_{name}.jpg"), np.float32) / 255) ** 2.2
+        plain = next(PLAIN.glob(f"hb_cdoor_{name}.*"))
+        color = (np.asarray(Image.open(plain).convert("RGB"), np.float32) / 255) ** 2.2
         mean = color.mean()
         seed = seed * 100 + 50
         color = color * (1 + 0.05 * cloud(size, seed, 300, 1.7) + 0.02 * cloud(size, seed + 1, 12, 0.9))[..., None]
