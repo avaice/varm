@@ -11,6 +11,8 @@ import math
 import numpy as np
 from PIL import Image
 
+import brush
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 CACHE = os.path.join(HERE, "../../../build/fps/polyhaven")
 
@@ -250,15 +252,18 @@ def wood():
 
 # ---- 木製の引き戸。クリームの塗装が剥げる ----
 def door():
-    n = 512
-    p = size(photo("wood_peeling_paint_weathered"), n)
-    g = gray(p)
-    paint = smooth(g, 0.15, 0.3)               # 明るい所が塗装の残り
-    wood = size(photo("wood_table_worn"), n) * 0.8
-    img = mix(wood, tint(np.ones((n, n), np.float32), [0.80, 0.77, 0.66]), paint)
-    img = mix(img, img * 0.7, stains(n, seed=11) * 0.6)
-    save("ho_door", img)
-    SOURCES["ho_door"] = ["wood_peeling_paint_weathered", "wood_table_worn", "concrete_wall_003"]
+    # 何度も塗り重ねた、くすんだ白のペンキ。縦の刷毛の跡、角の欠け、下地の木がのぞくはがれ
+    n = 1024
+    y, x = (np.mgrid[0:n, 0:n] + 0.5) / n
+    grain = brush.noise((n, n), (1.6, 300), 701) * 0.6 + brush.noise((n, n), (5, 160), 702) * 0.4
+    flake = brush.noise((n, n), (26, 60), 703) + 0.45 * brush.noise((n, n), (8, 16), 704) + 0.16 * brush.noise((n, n), (3, 5), 705)
+    bare, edge = brush.step(2.02, 2.10, flake), brush.step(1.86, 2.04, flake)
+    paint = np.array((206, 199, 176.0)) * (1 + 0.018 * grain + 0.030 * brush.noise((n, n), (90, 200), 706))[..., None]
+    paint = brush.mix(paint, (150, 132, 100), np.clip(brush.noise((n, n), (10, 420), 707) - 0.9, 0, 1) * 0.45)
+    wood = np.array((112, 86, 62.0)) * (1 + 0.16 * grain)[..., None]
+    picture = brush.mix(paint, (232, 226, 206), np.clip(edge - bare, 0, 1) * 0.55)
+    picture = brush.mix(picture, wood, bare) * brush.lit(-3.2 * bare + 0.35 * grain, 0.9, 5)[..., None]
+    brush.save(picture, "ho_door", (512, 512), kind="png")
 
 
 # ---- 陶器（洗面器）: 白く、ひびと水垢 ----

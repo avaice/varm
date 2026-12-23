@@ -54,8 +54,10 @@ build_bin() {
 changed() {
     find "$1" crates/tools/textures/materials.json crates/tools/src crates/varm/src/{scene,light,baked,squash,dome,air,sight,nav,player}.rs -type f -newer "$2" ! -name run.rs ! -name check.rs ! -name gun.rs ! -name models.rs ! -name minimap.rs ! -path '*/bin/models/*' ! -name threads.rs ! -name opening.rs ! -name font.rs ! -name song.rs ! -name 'speaker*.rs' ! -path '*/src/gpu/*' ! -path '*/src/arms/*' ! -name lods.rs ! -name sky.rs ! -name wire.rs
     find crates/tools/textures -maxdepth 1 \( -name '*.png' -o -name '*.jpg' \) -newer "$2" | while read -r image; do
-        local name="$(basename "$image")"
-        ! grep -q "\"${name%.*}\"" "$1" || echo "$image"
+        local name="$(basename "${image%.*}")"
+        name="${name%.glow}"
+        # 枝先の絵の名前は、マップではなく materials.json にある
+        { [[ "$name" != *_twig ]] && ! grep -q "\"$name\"" "$1"; } || echo "$image"
     done
 }
 

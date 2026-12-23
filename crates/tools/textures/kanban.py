@@ -5,6 +5,7 @@
 #   sv3_books, sv3_bread, sv3_cafe, sv3_flower, sv3_kiosk, sv3_mall   STATION の店の看板
 #   sv3_fuji, sv3_tea, sv3_bay   STATION に貼った鉄道会社のポスター
 #   hs_poster_0〜5   HOUSE のクラブのポスター
+#   yk_mural_0〜2   YUKIBI の湯屋の壁の、タイル絵（名前は yk_mural）
 #   hl_neighbor_base, hl_shop   HILLS の、となりのビルの 1 階の店先と、珈琲店
 import math
 import os
@@ -525,6 +526,47 @@ def bay():
     b.hang("sv3_bay", (512, 1024))
 
 
+# ---- 湯屋の壁の、タイル絵 ----
+
+# 富士山と湖と松を描いた、10 cm 角のタイル。横に 3 枚並べて 1 つの絵になる
+def mural():
+    b = Print(4.35, 1.45, 430)
+    b.v = b.y / b.tall
+    sky(b, (226, 236, 232), (78, 146, 196), 0.62, 0.95, 601)
+    fuji(b, 1.62, 0.20, 0.92, 1.70, 611, snow=0.50, haze=0.16, air=(150, 190, 206), rock=((92, 116, 158), (44, 70, 120)))
+    hills(b, 0.93, 0.13, (60, 124, 112), 631, 0.35, (170, 206, 210))
+    hills(b, 0.955, 0.06, (34, 96, 70), 635, 0.10)
+    water(b, 0.955, (40, 112, 156), 641, 0.62)
+    trunk = np.clip((0.045 + 0.02 * b.y - np.abs(b.x - 4.06 + 0.16 * np.sin(b.y * 3.1))) * b.k + 0.5, 0, 1) * (b.y > 0.36)
+    b.lay(trunk, np.array((112, 72, 52.0)) * (0.8 + 0.35 * noise(b.shape, (6, 20), 643))[..., None])
+    rng = np.random.default_rng(642)
+    for cx, cy, long in ((3.62, 0.60, 0.62), (3.90, 0.40, 0.50), (4.02, 0.78, 0.66), (0.20, 0.98, 0.42)):   # 松の枝。葉の塊を重ねる
+        for i in range(17):
+            x, y, r = cx + rng.uniform(-0.5, 0.5) * long, cy + rng.uniform(-0.07, 0.07), rng.uniform(0.045, 0.085)
+            u, v = (b.x - x) / (r * 1.7), (b.y - y) / (r * 0.62)
+            way = np.arctan2(v, u)
+            on = np.clip((1 + 0.16 * np.cos(way * 17 + i) - np.hypot(u, v)) * r * 0.62 * b.k + 0.5, 0, 1)
+            b.lay(on, np.array((26, 74, 52.0)) + np.array((44, 62, 26.0)) * np.clip(-v * 0.8 + 0.15, 0, 1)[..., None])
+    shift = 0.0045 * b.k                                                # 筆の跡
+    ys, xs = np.mgrid[0:b.shape[0], 0:b.shape[1]]
+    dx, dy = noise(b.shape, (26, 9), 651) * shift, noise(b.shape, (26, 9), 652) * shift
+    b.p = np.stack([ndimage.map_coordinates(ndimage.median_filter(b.p[..., c], 7), (ys + dy, xs + dx), order=1, mode="nearest") for c in range(3)], -1)
+    b.p *= (1 + 0.035 * noise(b.shape, (40, 5), 653))[..., None]
+    side = 1.45 / 15
+    a, c = b.x / side, b.y / side
+    table = np.random.default_rng(654).normal(size=(16, 46))
+    b.p *= (1 + 0.018 * table[np.minimum(c.astype(int), 15), np.minimum(a.astype(int), 45)])[..., None]
+    gap = np.minimum(np.minimum(a % 1, 1 - a % 1), np.minimum(c % 1, 1 - c % 1)) * side
+    b.p *= (1 + 0.09 * np.exp(-((c % 1 * side - 0.0045) / 0.0022) ** 2) - 0.12 * np.exp(-(((1 - c % 1) * side - 0.0045) / 0.0022) ** 2))[..., None]
+    b.lay(np.clip((0.0022 - gap) * b.k + 0.5, 0, 1), np.array((176, 172, 160.0)) * (1 + 0.10 * noise(b.shape, 30, 655))[..., None], 0.9)
+    whole = b.p
+    for i in range(3):
+        part = Board(1.45, 1.45, 430)
+        x0 = int(i * 1.45 * 430)
+        part.p = whole[:, x0:x0 + part.shape[1]]
+        part.save(f"yk_mural_{i}", (512, 512), None)
+
+
 # ---- クラブのポスター ----
 
 # 色紙に 1 色で刷った、コピー機のポスター。写真は、粗い網点になる
@@ -842,7 +884,7 @@ def coffee():
     b.save("hl_shop", (1024, 1024), (128, 128))
 
 
-PICTURES = {"hs_poster_0": flyer_house, "hs_poster_1": flyer_deep, "hs_poster_2": flyer_warehouse, "hs_poster_3": flyer_long, "hs_poster_4": flyer_year, "hs_poster_5": flyer_tapes, "hl_neighbor_base": street, "hl_shop": coffee, "sv3_fuji": fujiposter, "sv3_tea": tea, "sv3_bay": bay, "sv3_books": books, "sv3_bread": bread, "sv3_cafe": cafe, "sv3_flower": flower, "sv3_kiosk": kiosk, "sv3_mall": mall}
+PICTURES = {"yk_mural": mural, "hs_poster_0": flyer_house, "hs_poster_1": flyer_deep, "hs_poster_2": flyer_warehouse, "hs_poster_3": flyer_long, "hs_poster_4": flyer_year, "hs_poster_5": flyer_tapes, "hl_neighbor_base": street, "hl_shop": coffee, "sv3_fuji": fujiposter, "sv3_tea": tea, "sv3_bay": bay, "sv3_books": books, "sv3_bread": bread, "sv3_cafe": cafe, "sv3_flower": flower, "sv3_kiosk": kiosk, "sv3_mall": mall}
 
 if __name__ == "__main__":
     for name in sys.argv[1:] or PICTURES:
