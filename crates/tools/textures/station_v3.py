@@ -11,33 +11,37 @@ fonts=Path(os.getenv('STATION_FONTS','/usr/share/fonts/opentype/noto'))
 materials=json.loads((out/'materials.json').read_text())
 paper='#efeee4'; dark='#202e38'; ink='#18212a'; yellow='#f4bd33'
 blue='#186090';orange='#de742f';teal='#137864';silver='#a3a7a8'
+Z=4  # draw this many times larger, then shrink; coordinates below stay in the original units
 @lru_cache(None)
 def font(n,style):
     face=['SansCJK-Regular','SansCJK-Bold','SerifCJK-Bold'][style]
-    return ImageFont.truetype(str(fonts/f'Noto{face}.ttc'),n)
+    return ImageFont.truetype(str(fonts/f'Noto{face}.ttc'),n*Z)
 def panel(w,h,c=paper):
     global im,d,W,H
     W,H=w,h
-    im=Image.new('RGB',(w,h),c)
+    im=Image.new('RGB',(w*Z,h*Z),c)
     d=ImageDraw.Draw(im)
-def rect(x,y,r,b,c): d.rectangle((x,y,r,b),fill=c)
-def line(pts,c,w):d.line(pts,fill=c,width=w,joint='curve')
-def poly(pts,c):d.polygon(pts,fill=c)
-def dot(x,y,r,c):d.ellipse((x-r,y-r,x+r,y+r),fill=c)
+def rect(x,y,r,b,c): d.rectangle((x*Z,y*Z,r*Z+Z-1,b*Z+Z-1),fill=c)
+def ring(x,y,r,b,c,w):
+    for k in range(w):
+        for z in range(Z): d.rectangle(((x+k)*Z+z,(y+k)*Z+z,(r-k)*Z+Z-1-z,(b-k)*Z+Z-1-z),outline=c)
+def line(pts,c,w):d.line([(x*Z+Z//2,y*Z+Z//2) for x,y in pts],fill=c,width=w*Z,joint='curve')
+def poly(pts,c):d.polygon([(x*Z,y*Z) for x,y in pts],fill=c)
+def dot(x,y,r,c):d.ellipse(((x-r)*Z,(y-r)*Z,(x+r)*Z+Z-1,(y+r)*Z+Z-1),fill=c)
 def txt(s,x,y,n,c=ink,weight=1,align='l',width=None):
     f=font(n,weight)
     a,b,e,g=f.getbbox(s)
     m=Image.new('L',(e-a+2,g-b+2))
     ImageDraw.Draw(m).text((1-a,1-b),s,font=f,fill=255)
-    if width and m.width>width:m=m.resize((width,m.height),Image.Resampling.LANCZOS)
-    im.paste(c,(round(x-{'l':0,'m':.5,'r':1}[align]*m.width),round(y-m.height/2)),m)
+    if width and m.width>width*Z:m=m.resize((width*Z,m.height),Image.Resampling.LANCZOS)
+    im.paste(c,(round(x*Z-{'l':0,'m':.5,'r':1}[align]*m.width),round(y*Z-m.height/2)),m)
 def arrow(x,y,angle,c,size=1):
     co,si=math.cos(angle),math.sin(angle)
     poly([(x+size*(a*co-b*si),y+size*(a*si+b*co)) for a,b in [(-61,-12),(15,-12),(-8,-35),(10,-53),(63,0),(10,53),(-8,35),(15,12),(-61,12)]],c)
 def save(key,frame=9):
     for i,c in enumerate([ink,'#7e8586','#b3b7b5','#495153']):
         k=i*frame//4
-        d.rectangle((k,k,W-k-1,H-k-1),outline=c,width=frame//4+1)
+        ring(k,k,W-k-1,H-k-1,c,frame//4+1)
     size=materials['sv3_'+key]['size']
     im.resize((size,size),Image.Resampling.LANCZOS).save(out/f'sv3_{key}.png')
 
@@ -73,7 +77,7 @@ for key,jp,en,icon in [('north','北口地下街','North Exit / Shopping Arcade'
             else:rect(x-26,91,x+26,140,paper)
             for dx in (-12,12):rect(x+dx-7,143,x+dx+7,203,paper)
     elif icon=='lift':
-        d.rectangle((61,87,196,202),outline=paper,width=9)
+        ring(61,87,196,202,paper,9)
         for x in (94,128,162):
             dot(x,118,10,paper);rect(x-10,134,x+10,181,paper)
         arrow(102,54,-math.pi/2,paper,.42);arrow(152,54,math.pi/2,paper,.42)

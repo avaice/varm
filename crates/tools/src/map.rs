@@ -471,7 +471,7 @@ mod tests {
             faces.push(Face { light: blocks.len(), ..part.face });
             pack(grid, &mut blocks, &mut points);
         }
-        let texture = || Texture::new(4, 1.0, Skin::default(), (0..16u8).map(|i| [i * 15, i * 9, i * 3]));
+        let texture = || Texture::new((4, 4), 1.0, Skin::default(), (0..16u8).map(|i| [i * 15, i * 9, i * 3]));
         let scene = Scene { sun: level.sun, sky: level.sky, attack: level.attack, defend: vec![], sites: vec![], links: vec![], textures: vec![texture(), texture()], faces, solids: level.solids, blocks, points, vis: Default::default(), index: Default::default(), minimap: None, dome: vec![], air: Default::default() };
         let scene = Scene::read(&scene.write(crate::texture::pack)).unwrap();
         let mut renderers = [0, 64 << 20].map(|limit| Renderer::new(&scene, 160, 120, limit));

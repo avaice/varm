@@ -17,6 +17,7 @@ const LEAST: f32 = 0.10;  // これよりつやの弱い床には、映り込み
 const REACH: usize = 4;   // 床の見えている所から、この画素（縮めた絵の）だけ外まで描く。ぼかすのに使う
 pub const BASE: f32 = 0.30;   // 真上から見たときに映る割合。本物の石やタイルは 0.04 くらいだが、それでは見えない
 const FADE: f32 = 1.0 / 15.0; // 映す床が替わるときの、1 枚ごとの濃さの変わり方
+pub const FAINT: f32 = 1.0 / 64.0; // 床の見えていない所に写ったものを、ぼかすときに混ぜる重み。床の見えている所は 1
 
 pub(crate) struct Mirror {
     // 映る側の画面。描く間だけ、Renderer の同じ名前のものと入れ替える
@@ -35,6 +36,9 @@ pub(crate) struct Mirror {
     fresh: bool,      // まだ 1 枚も描いていない
     pub ready: bool,  // 今の絵で、映る側を描いたか
     pub late: Vec<bool>, // 画面の行ごとの、映している床が見えるか（Paint）
+    seen: Vec<[u16; 2]>, // 縮めた絵の行ごとに、映している床が見えている所の、始まりと終わり
+    starts: Vec<u32>,    // 行ごとの、seen の中の始まり
+    lines: [Vec<[u16; 2]>; 2], // seen を求める間に使う、画面の 2 行の、床の見える所
     glass: Aligned,   // ぼかした絵。映る割合を掛けてある
     shelf: Shelf<Ring>,
 }
@@ -60,7 +64,7 @@ impl Mirror {
             *which = (found + 1).min(255) as u8;
         }
         let sight = if floors.is_empty() { Sight::default() } else { Sight::new(scene.faces.len()) };
-        Mirror { width: 0, height: 0, half: 0.0, sharp: false, pixels: Canvas::default(), sight, batch: Batch::default(), gloss: vec![0.0; floors.len()], floors, which, now: 0, power: 0.0, fresh: true, ready: false, late: Vec::new(), glass: Aligned::default(), shelf: Shelf::default() }
+        Mirror { width: 0, height: 0, half: 0.0, sharp: false, pixels: Canvas::default(), sight, batch: Batch::default(), gloss: vec![0.0; floors.len()], floors, which, now: 0, power: 0.0, fresh: true, ready: false, late: Vec::new(), seen: Vec::new(), starts: Vec::new(), lines: Default::default(), glass: Aligned::default(), shelf: Shelf::default() }
     }
 
     // 画面の大きさに合わせる
@@ -98,22 +102,46 @@ impl Mirror {
         let across = self.width.div_ceil(TILE);
         self.sight.open.clear();
         self.sight.open.resize(across * self.height.div_ceil(TILE), false);
-        for y in (SHRINK / 2..sight.height).step_by(SHRINK) {
-            let row = (y as f32 + oy) as usize / SHRINK;
-            for (from, to, face) in stretches(&sight.rows[y]) {
-                let which = self.which.get(face).copied().unwrap_or(0) as usize;
-                if which == 0 {
-                    continue;
-                }
-                self.gloss[which - 1] += (to - from) as f32;
-                if which == self.now {
-                    let (left, right) = (((from + ox) / SHRINK).saturating_sub(REACH) / TILE, (((to - 1 + ox) / SHRINK + REACH) / TILE).min(across - 1));
-                    for row in row.saturating_sub(REACH) / TILE..=((row + REACH) / TILE).min((self.height - 1) / TILE) {
-                        self.sight.open[row * across + left..=row * across + right].fill(true);
+        self.seen.clear();
+        self.starts.clear();
+        for row in 0..self.height {
+            // 縮めた絵の画素の真ん中をはさむ、画面の 2 行。ちょうど行の真ん中に当たるなら、同じ行
+            let at = (row * SHRINK) as f32 + SHRINK as f32 * 0.5 - 0.5 - oy;
+            for (line, y) in self.lines.iter_mut().zip([at as usize, (at + 0.5) as usize]) {
+                line.clear();
+                for (from, to, face) in stretches(&sight.rows[y]) {
+                    let which = self.which.get(face).copied().unwrap_or(0) as usize;
+                    if which == 0 {
+                        continue;
+                    }
+                    self.gloss[which - 1] += (to - from) as f32 * 0.5;
+                    if which == self.now {
+                        match line.last_mut() {
+                            Some(last) if last[1] as usize == from => last[1] = to as u16,
+                            _ => line.push([from as u16, to as u16]),
+                        }
                     }
                 }
             }
+            for [from, to] in self.lines[1].iter().map(|run| run.map(|x| x as usize + ox)) {
+                let (left, right) = ((from / SHRINK).saturating_sub(REACH) / TILE, (((to - 1) / SHRINK + REACH) / TILE).min(across - 1));
+                for row in row.saturating_sub(REACH) / TILE..=((row + REACH) / TILE).min((self.height - 1) / TILE) {
+                    self.sight.open[row * across + left..=row * across + right].fill(true);
+                }
+            }
+            // 真ん中をはさむ 4 画素の全部に床が見える所を、書き留める
+            self.starts.push(self.seen.len() as u32);
+            let [mut above, mut below] = self.lines.each_ref().map(|line| line.iter().copied().peekable());
+            while let (Some(a), Some(b)) = (above.peek(), below.peek()) {
+                let (from, to) = (a[0].max(b[0]) as usize + ox, a[1].min(b[1]) as usize + ox);
+                let run = [(from + SHRINK / 2) / SHRINK, (to + SHRINK / 2 - 1) / SHRINK].map(|x| x as u16);
+                if from < to && run[0] < run[1] {
+                    self.seen.push(run);
+                }
+                if a[1] < b[1] { above.next() } else { below.next() };
+            }
         }
+        self.starts.push(self.seen.len() as u32);
         // 一番広く見えている床。今の床と同じくらいなら、替えない
         let area = (sight.width * sight.height / SHRINK) as f32;
         let best = (0..self.floors.len()).max_by(|a, b| self.gloss[*a].total_cmp(&self.gloss[*b])).filter(|best| self.gloss[*best] > area * 0.004).map_or(0, |best| best + 1);
@@ -153,6 +181,11 @@ pub struct Scout {
 impl Scout {
     const TALL: usize = 192;
 
+    // width × height の画面を粗く見るときの、画素の数
+    pub fn size(width: usize, height: usize) -> (usize, usize) {
+        ((Scout::TALL * width / height.max(1)).clamp(16, 1024) / 4 * 4, Scout::TALL)
+    }
+
     pub fn new(scene: &Scene) -> Scout {
         Scout { mirror: Mirror::new(scene), sight: Sight::new(scene.faces.len()), shapes: crate::sight::Shapes::new(scene) }
     }
@@ -162,18 +195,35 @@ impl Scout {
         &self.mirror.which
     }
 
-    // 縦の視野の半分の tan が half、横が縦の aspect 倍の画面に、床に映る景色があれば、
-    // 床に映る側の目と、床の高さと番号、映り込みの濃さ
-    pub fn look(&mut self, scene: &Scene, camera: &Camera, half: f32, aspect: f32) -> Option<(Camera, f32, usize, f32)> {
-        let wide = ((Scout::TALL as f32 * aspect) as usize).clamp(16, 1024) / 4 * 4;
-        if self.sight.width != wide {
-            self.sight.resize(wide, Scout::TALL);
-            self.mirror.resize(wide, Scout::TALL);
+    // 縦の視野の半分の tan が half の画面に、床に映る景色があれば、床に映る側の目と、床の高さと番号、映り込みの濃さ。
+    // size は、size が返す画素の数
+    pub fn look(&mut self, scene: &Scene, camera: &Camera, half: f32, size: (usize, usize)) -> Option<(Camera, f32, usize, f32)> {
+        if (self.sight.width, self.sight.height) != size {
+            self.sight.resize(size.0, size.1);
+            self.mirror.resize(size.0, size.1);
         }
         self.sight.half = half;
         self.sight.look(scene, &self.shapes, camera, scene.visible(camera.eye));
         let floor = self.mirror.choose(&self.sight, camera)?;
         Some((below(camera, floor), floor, self.mirror.now, self.mirror.power))
+    }
+
+    // 粗く見た画面の、となりの画素まで映している床が見える所を 255、ほかを 0 にした絵。映ったものをぼかすときに使う
+    pub fn seen(&self) -> Vec<u8> {
+        let (width, height) = (self.sight.width, self.sight.height);
+        let mut near = vec![0u8; width * height];
+        for (y, row) in self.sight.rows[..height].iter().enumerate() {
+            for (from, to, _) in stretches(row).filter(|(.., face)| self.mirror.shows(*face)) {
+                for y in y.saturating_sub(1)..(y + 2).min(height) {
+                    near[y * width..][..width].iter_mut().take(to - (to < width) as usize).skip(from + (from > 0) as usize).for_each(|near| *near += 1);
+                }
+            }
+        }
+        for (at, near) in near.iter_mut().enumerate() {
+            let y = at / width;
+            *near = if *near == 1 + (y > 0) as u8 + (y + 1 < height) as u8 { 255 } else { 0 };
+        }
+        near
     }
 }
 
@@ -265,7 +315,8 @@ impl Job for Blur<'_> {
         let (from, end) = (first * TILE, ((last + 1) * TILE).min(width));
         let all = L::allf;
         let zero = L::zero();
-        // 縦に 5 行、横に 3 画素をぼかす。床のざらつきで、映ったものは縦に伸びて見える
+        // 縦に 5 行、横に 3 画素をぼかす。床のざらつきで、映ったものは縦に伸びて見える。床の見えていない所に写ったものは、
+        // 壁や物の裏側から見た景色なので、ほとんど混ぜない（混ぜると、壁ぎわの床が光って見える）。4 つめの数は、重みの合計
         let mut bench = mirror.shelf.take();
         let ring = &mut bench.0;
         let mut held = [usize::MAX; 5];
@@ -278,13 +329,20 @@ impl Job for Blur<'_> {
                     continue;
                 }
                 held[row % 5] = row;
-                let source = &mirror.pixels[row * width..][..width];
-                for (pixel, to) in source[from..end].iter().zip(&mut ring[row % 5][from + 1..]) {
-                    let v = L::low8(L::set32([(*pixel & 0xFF_FFFF) as i32, 0, 0, 0]), zero);
-                    let v = L::small(L::low16(v, zero));
-                    unsafe { L::store(to.as_mut_ptr().cast(), L::mulf(L::mulf(v, v), v)) };
+                let (source, ring) = (&mirror.pixels[row * width..][..width], &mut ring[row % 5]);
+                let seen = &mirror.seen[mirror.starts[row] as usize..mirror.starts[row + 1] as usize];
+                let mut x = from;
+                for run in seen.iter().chain([&[end as u16; 2]]) {
+                    for (to, weight) in [(run[0], FAINT), (run[1], 1.0)] {
+                        let to = (to as usize).clamp(x, end);
+                        for (pixel, out) in source[x..to].iter().zip(&mut ring[x + 1..]) {
+                            let v = L::low8(L::set32([(*pixel & 0xFF_FFFF | 1 << 24) as i32, 0, 0, 0]), zero);
+                            let v = L::small(L::low16(v, zero));
+                            unsafe { L::store(out.as_mut_ptr().cast(), L::mulf(L::mulf(L::mulf(v, v), v), all(weight))) };
+                        }
+                        x = to;
+                    }
                 }
-                let ring = &mut ring[row % 5];
                 (ring[from], ring[end + 1]) = (ring[from + 1], ring[end]);
             }
             let (past, sum) = ring.split_at_mut(5);
@@ -308,12 +366,12 @@ impl Job for Blur<'_> {
                 let f = L::maxf(L::subf(all(1.0), steep), zero);
                 let square = L::mulf(f, f);
                 let part = L::addf(all(BASE), L::mulf(L::mulf(L::mulf(square, square), f), all(1.0 - BASE)));
-                let part = L::getf(L::mulf(part, all(mirror.power / (9.0 * 4.0))));
+                let part = L::getf(L::mulf(part, all(mirror.power)));
                 for (k, part) in part.into_iter().enumerate() {
                     let read = |x: usize| unsafe { L::load(sum[x].as_ptr().cast()) };
                     let here = read(x + k + 1);
                     let v = L::addf(L::addf(read(x + k), read(x + k + 2)), L::addf(here, here));
-                    let v = L::whole(cbrt::<L>(L::mulf(v, all(part)), 1.0));
+                    let v = L::whole(cbrt::<L>(L::mulf(v, L::mulf(L::over(L::lane::<3>(v)), all(part))), 1.0));
                     let v = L::pack32(v, v);
                     line[x + k] = L::low32(L::pack16(v, v));
                 }

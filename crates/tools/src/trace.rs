@@ -12,10 +12,11 @@ const SUN_SPREAD: f32 = 0.012; // 影のふちをぼかす
 const BOUNCES: usize = 5;
 const ROUGH: f32 = 0.5; // 照り返しの元になる明るさを求めておく間隔（m）
 const ROUGH_RAYS: usize = 96;
-const STRIP: usize = 32; // 届く照明をまとめて調べる点の数
+const TILE: usize = 32; // 直接の光をまとめて調べる範囲の一辺（点の数）
 const STEP: usize = 4; // 照り返しを初めに調べる点の間隔
 const OPEN: usize = 48; // 影のない所で、照明 1 つを調べる点の数
-const PROBES: usize = 4; // 影の光線の結果がここまで揃っていれば、それ以上調べない
+// 影のふちを探すために、点ごとに調べる、光の上の場所。四隅まで調べないと、広い光の端だけが見える所を、全部の影と間違える
+const PROBES: [(f32, f32); 5] = [(0.01, 0.01), (0.99, 0.99), (0.5, 0.5), (0.99, 0.01), (0.01, 0.99)];
 const NEAR: f32 = 0.002;
 const DIM: f32 = 0.003; // これより暗い照明は数えない
 // 進み具合を出すための、焼く時間の割合。直接の光と照り返しが、ここまでに終わる
@@ -141,33 +142,24 @@ impl<'a> Tracer<'a> {
         sun.then_some(0).into_iter().chain(lamps.map(|(i, _)| i + 1)).collect()
     }
 
-    // lights の光のうち、直接届くもの。光ごとに、place の返す点を count 回まで調べる。out(方向, 強さ)
-    fn direct(&self, lights: &[usize], n: Vec3, count: usize, rng: &mut Random, mut place: impl FnMut(usize, &mut Random) -> Vec3, mut out: impl FnMut(Vec3, Vec3)) {
-        let mut found = Vec::with_capacity(count);
-        let mut places = Vec::with_capacity(count);
+    // 点 p に、light 番目の光の (u, v) の所から直接届く光の、方向と強さ
+    fn lit(&self, light: usize, p: Vec3, n: Vec3, (u, v): (f32, f32)) -> Option<(Vec3, Vec3)> {
+        self.shine(light, p, n, u, v).filter(|(dir, _, far)| !self.blocked(p, *dir, *far)).map(|(dir, color, _)| (dir, color))
+    }
+
+    // lights の光のうち、点 p に直接届くもの。out(方向, 強さ)
+    fn direct(&self, lights: &[usize], p: Vec3, n: Vec3, rng: &mut Random, mut out: impl FnMut(Vec3, Vec3)) {
         for &light in lights {
             let (a, b) = (rng.next(), rng.next());
-            // 光の上を、まんべんなく選ぶ
-            let spot = |i: usize| ((a + i as f32 * 0.754_877_7).fract(), (b + i as f32 * 0.569_840_3).fract());
-            found.clear();
-            places.clear();
-            while places.len() < count && (places.len() != PROBES || found.len() % PROBES != 0) {
-                let p = place(places.len(), rng);
-                let (u, v) = spot(places.len());
-                found.extend(self.shine(light, p, n, u, v).filter(|(dir, _, far)| !self.blocked(p, *dir, *far)));
-                places.push(p);
+            let spot = |i: usize| { let (u, v) = over(i); ((u + a).fract(), (v + b).fract()) };
+            let few = PROBES.iter().filter_map(|spot| self.lit(light, p, n, *spot)).count();
+            if few == PROBES.len() && light > 0 {
+                // 影がなければ、光線を飛ばさずに多く調べて、ざらつきをなくす
+                (0..OPEN).filter_map(|i| { let (u, v) = spot(i); self.shine(light, p, n, u, v) }).for_each(|(dir, color, _)| out(dir, color * (1.0 / OPEN as f32)));
+            } else if few > 0 {
+                let count = 8;
+                (0..count).filter_map(|i| self.lit(light, p, n, spot(i))).for_each(|(dir, color)| out(dir, color * (1.0 / count as f32)));
             }
-            let mut rays = places.len();
-            // 影がなければ、光線を飛ばさずに多く調べて、ざらつきをなくす
-            if rays == PROBES && found.len() == PROBES && light > 0 {
-                found.clear();
-                rays = OPEN;
-                found.extend((0..OPEN).filter_map(|i| {
-                    let (u, v) = spot(i);
-                    self.shine(light, places[i % PROBES], n, u, v)
-                }));
-            }
-            found.iter().for_each(|(dir, color, _)| out(*dir, *color * (1.0 / rays as f32)));
         }
     }
 
@@ -194,7 +186,7 @@ impl<'a> Tracer<'a> {
                 return None;
             }
             let mut sum = Vec3::default();
-            self.direct(&self.lights(p, 0.0, Some(n)), n, PROBES * 2, &mut seed(*spot), |_, _| p, |dir, color| sum = sum + color * n.dot(dir));
+            self.direct(&self.lights(p, 0.0, Some(n)), p, n, &mut seed(*spot), |dir, color| sum = sum + color * n.dot(dir));
             Some(sum)
         });
         let places: Vec<Option<(Vec3, Vec3)>> = spots.iter().zip(&direct).map(|(spot, light)| light.map(|_| (place(*spot), self.level.parts[spot.0].face.normal))).collect();
@@ -257,31 +249,59 @@ impl<'a> Tracer<'a> {
         (n, BASIS.map(|b| frame[0] * b.x + frame[1] * b.y + frame[2] * b.z))
     }
 
-    // 点 (x, y) に直接届く光。見えない点なら None
-    fn sharp(&self, lights: &[usize], index: usize, x: usize, y: usize, samples: usize) -> Option<Light> {
-        let face = &self.level.parts[index].face;
-        let p = self.place(face, x as f32, y as f32);
-        if !self.level.playable(p) {
-            return None;
-        }
-        // まわりの点がどれも立体に埋まらないなら、1 つずつ調べなくてよい
-        let corners = [(-0.5, -0.5), (0.5, -0.5), (-0.5, 0.5), (0.5, 0.5)].map(|(dx, dy)| self.place(face, x as f32 + dx, y as f32 + dy));
-        let (min, max) = corners.iter().fold((p, p), |(a, b), c| (v3(a.x.min(c.x), a.y.min(c.y), a.z.min(c.z)), v3(b.x.max(c.x), b.y.max(c.y), b.z.max(c.z))));
-        let crowded = self.crowded(min, max);
-        if crowded && self.inside(p) {
-            return None;
-        }
-        let (n, axes) = self.frame(index, p);
-        let mut sum = Sum::default();
-        // 影のふちのため、点のまわりを 4 つに分けて細かく調べる
-        let near = |i: usize, rng: &mut Random| {
-            let part = |side: usize| (side as f32 + rng.next()) * 0.5 - 0.5;
-            let (dx, dy) = { let mut part = part; (part(i & 1), part(i >> 1 & 1)) };
+    // 面 index（点は size の並び）の、(left, top) から TILE 四方の点に直接届く光を、行の順に返す。見えない点は None
+    fn sharp(&self, index: usize, size: (usize, usize), (left, top): (usize, usize), samples: usize) -> Vec<Option<Light>> {
+        let part = &self.level.parts[index];
+        let face = &part.face;
+        // 影のふちを見つけるため、まわりの 1 点ずつも調べる
+        let (from, to) = ((left.saturating_sub(1), top.saturating_sub(1)), ((left + TILE + 1).min(size.0), (top + TILE + 1).min(size.1)));
+        let [a, b] = [from, (to.0 - 1, to.1 - 1)].map(|(x, y)| self.place(face, x as f32, y as f32));
+        let lights = self.lights((a + b) * 0.5, (b - a).length() * 0.5 + 0.2, part.round.is_none().then_some(face.normal));
+        let list = || (from.1..to.1).flat_map(|y| (from.0..to.0).map(move |x| (x, y)));
+        // 点の場所と、そのまわりに立体に埋まった所があるか
+        let dots: Vec<Option<(Vec3, bool)>> = list().map(|(x, y)| {
+            let p = self.place(face, x as f32, y as f32);
+            if !self.level.playable(p) {
+                return None;
+            }
+            let corners = [(-0.5, -0.5), (0.5, -0.5), (-0.5, 0.5), (0.5, 0.5)].map(|(dx, dy)| self.place(face, x as f32 + dx, y as f32 + dy));
+            let (min, max) = corners.iter().fold((p, p), |(a, b), c| (v3(a.x.min(c.x), a.y.min(c.y), a.z.min(c.z)), v3(b.x.max(c.x), b.y.max(c.y), b.z.max(c.z))));
+            let crowded = self.crowded(min, max);
+            (!crowded || !self.inside(p)).then_some((p, crowded))
+        }).collect();
+        // 点のまわりの、隣の点との間の半分までを、まんべんなく count か所調べるときの、i 番目の場所
+        let near = |(x, y): (usize, usize), (p, crowded): (Vec3, bool), i: usize, count: usize| {
+            let (dx, dy) = ((i as f32 + 0.5) / count as f32 - 0.5, (i as f32 * 0.618_034 + 0.25).fract() - 0.5);
             let q = self.place(face, x as f32 + dx, y as f32 + dy);
             if crowded && self.inside(q) { p } else { q }
         };
-        self.direct(lights, n, (samples / 4).max(PROBES * 4), &mut seed(index, x, y), near, |dir, color| sum.add(n, &axes, dir, color));
-        Some(sum.settle())
+        // 点ごと、光ごとの、届いた光線の数。見えない点は GONE
+        const GONE: u8 = u8::MAX;
+        let seen: Vec<u8> = list().zip(&dots).flat_map(|(at, dot)| {
+            let probe = dot.map(|dot| (self.frame(index, dot.0).0, core::array::from_fn::<_, { PROBES.len() }, _>(|i| near(at, dot, i, PROBES.len()))));
+            lights.iter().map(move |light| probe.map_or(GONE, |(n, places)| places.iter().zip(PROBES).filter(|(place, spot)| self.lit(*light, **place, n, *spot).is_some()).count() as u8))
+        }).collect();
+        let (wide, count) = (to.0 - from.0, (samples * 3 / 4).max(16));
+        list().zip(&dots).enumerate().filter(|(_, ((x, y), _))| (left..left + TILE).contains(x) && (top..top + TILE).contains(y)).map(|(spot, (at, dot))| {
+            let dot = (*dot)?;
+            let (n, axes) = self.frame(index, dot.0);
+            let mut sum = Sum::default();
+            for (k, light) in lights.iter().enumerate() {
+                let own = seen[spot * lights.len() + k];
+                // まわりの点も含めて、全部届くか、全部届かないなら、影のふちではない
+                let edge = own as usize % PROBES.len() != 0 || (at.1.max(from.1 + 1) - 1..(at.1 + 2).min(to.1)).any(|y| (at.0.max(from.0 + 1) - 1..(at.0 + 2).min(to.0)).any(|x| {
+                    let other = seen[((y - from.1) * wide + x - from.0) * lights.len() + k];
+                    other != own && other != GONE
+                }));
+                if edge {
+                    (0..count).filter_map(|i| self.lit(*light, near(at, dot, i, count), n, over(i))).for_each(|(dir, color)| sum.add(n, &axes, dir, color * (1.0 / count as f32)));
+                } else if own > 0 {
+                    // 影がなければ、光線を飛ばさずに多く調べて、ざらつきをなくす
+                    (0..OPEN).filter_map(|i| { let (u, v) = over(i); self.shine(*light, dot.0, n, u, v) }).for_each(|(dir, color, _)| sum.add(n, &axes, dir, color * (1.0 / OPEN as f32)));
+                }
+            }
+            Some(sum.settle())
+        }).collect()
     }
 
     // 点 (x, y) に届く照り返し
@@ -306,15 +326,12 @@ impl<'a> Tracer<'a> {
         part(0.0, SHARP_PART);
         let mut faces: Vec<Work> = self.level.parts.iter().map(|part| Work::new(cells(part.face.width) + 1, cells(part.face.height) + 1)).collect();
         // 直接の光は、細い影を逃さないよう全部の点で調べる
-        let rows: Vec<(usize, usize, usize)> = faces.iter().enumerate().flat_map(|(i, work)| (0..work.height).flat_map(move |y| (0..work.width).step_by(STRIP).map(move |x| (i, x, y)))).collect();
-        let done = spread_work(&rows, |&(index, from, y)| {
-            let (part, to) = (&self.level.parts[index], (from + STRIP).min(faces[index].width));
-            let [a, b] = [from, to - 1].map(|x| self.place(&part.face, x as f32, y as f32));
-            let lights = self.lights((a + b) * 0.5, (b - a).length() * 0.5 + 0.2, part.round.is_none().then_some(part.face.normal));
-            (from..to).map(|x| self.sharp(&lights, index, x, y, samples)).collect::<Vec<_>>()
-        });
-        for ((index, ..), row) in rows.iter().zip(done) {
-            faces[*index].sharp.extend(row);
+        let tiles: Vec<(usize, usize, usize)> = faces.iter().enumerate().flat_map(|(i, work)| (0..work.height).step_by(TILE).flat_map(move |y| (0..work.width).step_by(TILE).map(move |x| (i, x, y)))).collect();
+        let done = spread_work(&tiles, |&(index, x, y)| self.sharp(index, (faces[index].width, faces[index].height), (x, y), samples));
+        for ((index, x, y), lights) in tiles.iter().zip(done) {
+            let work = &mut faces[*index];
+            let wide = TILE.min(work.width - x);
+            lights.chunks(wide).enumerate().for_each(|(row, lights)| work.sharp[(y + row) * work.width + x..][..wide].copy_from_slice(lights));
         }
         // 照り返しは、粗い点から始めて、違いの大きい所だけ間を埋める
         let count = samples * 4;
@@ -345,6 +362,11 @@ type Light = [Vec3; 3];
 
 fn seed(index: usize, x: usize, y: usize) -> Random {
     Random::new((index as u64) << 32 ^ (y as u64) << 16 ^ x as u64)
+}
+
+// 光の上を、何番目までで止めてもまんべんなく選ぶ場所（0〜1）。どの点でも同じ場所を使うと、となりの点との違いがざらつかない
+fn over(i: usize) -> (f32, f32) {
+    ((0.5 + i as f32 * 0.754_877_7).fract(), (0.5 + i as f32 * 0.569_840_3).fract())
 }
 
 // まんべんなく散らばった count 個の (0〜1, 0〜1)。点ごとに全体をずらす
@@ -468,7 +490,7 @@ struct Work {
 impl Work {
     fn new(width: usize, height: usize) -> Work {
         let places = |size: usize| (0..size - 1).step_by(STEP).chain([size - 1]).collect();
-        Work { width, height, sharp: Vec::new(), soft: vec![None; width * height], xs: places(width), ys: places(height) }
+        Work { width, height, sharp: vec![None; width * height], soft: vec![None; width * height], xs: places(width), ys: places(height) }
     }
 
     fn start(&self) -> Vec<usize> {
@@ -588,7 +610,8 @@ fn blur(light: &[[Vec3; 3]], valid: &[bool], w: usize, h: usize) -> Vec<[Vec3; 3
     pass(&light, w, &|i| i / w, h)
 }
 
-// ほかの立体に埋まった点は、見える点の明るさで埋める
+// ほかの立体に埋まった点は、見える点の明るさで埋める。薄い壁の両側で明るさが違えば、暗い方にする（明るい方が混ざると、
+// 暗い側の床の、壁との境目が光って見える）
 fn spread(light: &mut [[Vec3; 3]], valid: &mut [bool], w: usize, h: usize) {
     while valid.iter().any(|v| !v) {
         let before = valid.to_vec();
@@ -599,6 +622,9 @@ fn spread(light: &mut [[Vec3; 3]], valid: &mut [bool], w: usize, h: usize) {
             if near.is_empty() {
                 continue;
             }
+            let bright = |j: usize| light[j].iter().fold(0.0, |sum, v| sum + v.x + v.y + v.z);
+            let limit = near.iter().map(|j| bright(*j)).fold(f32::MAX, f32::min) * 1.5 + 1e-4;
+            let near: Vec<usize> = near.into_iter().filter(|j| bright(*j) <= limit).collect();
             let mut sum = [Vec3::default(); 3];
             near.iter().for_each(|j| (0..3).for_each(|k| sum[k] = sum[k] + light[*j][k]));
             light[i] = sum.map(|v| v * (1.0 / near.len() as f32));

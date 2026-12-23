@@ -29,7 +29,7 @@ fn bake() -> Result<(), String> {
     let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("textures");
     let level = map::load(Path::new(input), &map::materials(&folder.join("materials.json"))?)?;
     let (textures, albedo) = (0..level.used.len()).map(|i| match level.settings(i) {
-        Some(material) => texture::load(&folder, &level.used[i], material),
+        Some(material) => texture::load(&folder, &level.used[i], material, level.shape(i, material.size)),
         None => Ok(texture::white()),
     }).collect::<Result<Vec<_>, _>>()?.into_iter().unzip();
     if only {

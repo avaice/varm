@@ -2,7 +2,7 @@
 pub use crate::air::{FAR, SHIFT, SKY};
 pub use crate::figure::CALM;
 pub use crate::flare::{MOST, PALE};
-pub use crate::mirror::{BASE, SHRINK, Scout};
+pub use crate::mirror::{BASE, FAINT, SHRINK, Scout};
 pub use crate::objects::{CLOUD, FLARE, LEAST, LUMPS, flare};
 pub use crate::post::{CELL, CURVE, EXPOSURE, GAIN, GRAIN, LIFT, SHARE, TOP, grains};
 pub use crate::surface::Skins;

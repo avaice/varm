@@ -15,29 +15,29 @@ pub struct Detail {
 }
 
 impl Detail {
-    // full は一辺 size の絵、half はそれを半分に縮めたもの
-    pub fn new(full: &[u32], half: &[u32], size: usize) -> Detail {
-        assert!(size.is_power_of_two() && full.len() == size * size && half.len() * 4 == size * size);
-        Cpu::detect().run(Thin { full, half, size })
+    // full は横 wide の絵、half はそれを半分に縮めたもの
+    pub fn new(full: &[u32], half: &[u32], wide: usize) -> Detail {
+        assert!(wide.is_power_of_two() && full.len().is_power_of_two() && full.len() >= wide * 2 && half.len() * 4 == full.len());
+        Cpu::detect().run(Thin { full, half, size: (wide, full.len() / wide) })
     }
 
-    // 行 y の、first（偶数）から count 画素を to に戻す。half は半分の絵で、一辺 side
+    // 行 y の、first（偶数）から count 画素を to に戻す。half は半分の絵で、横 wide、縦 tall
     #[inline(always)]
-    pub fn row<L: Lanes>(&self, half: &[u32], side: usize, y: usize, first: usize, count: usize, to: &mut [u32; SPAN]) {
-        let marks = &self.marks[(y & (side * 2 - 1)) * side..][..side];
+    pub fn row<L: Lanes>(&self, half: &[u32], (wide, tall): (usize, usize), y: usize, first: usize, count: usize, to: &mut [u32; SPAN]) {
+        let marks = &self.marks[(y & (tall * 2 - 1)) * wide..][..wide];
         // pairs は、1 バイトの値の全部にある
-        let pair = |i: usize| unsafe { L::load8(self.pairs.as_ptr().add(marks[(first / 2 + i) & (side - 1)] as usize).cast()) };
-        soften::<L>(half, side, y, first, count, to, |i| L::low64(pair(i), pair(i + 1)));
+        let pair = |i: usize| unsafe { L::load8(self.pairs.as_ptr().add(marks[(first / 2 + i) & (wide - 1)] as usize).cast()) };
+        soften::<L>(half, (wide, tall), y, first, count, to, |i| L::low64(pair(i), pair(i + 1)));
     }
 }
 
 // 半分の絵を、近い画素 3、となり 1 の割合で混ぜて 2 倍にする。more は、半分の絵の 2 画素（戻した 4 画素）ごとに足す数
 #[inline(always)]
-fn soften<L: Lanes>(half: &[u32], side: usize, y: usize, first: usize, count: usize, to: &mut [u32; SPAN], more: impl Fn(usize) -> L::V) {
-    assert!(count <= SPAN && half.len() == side * side);
-    let mask = side - 1;
-    let row = |y: usize| &half[(y & mask) * side..][..side];
-    let (near, far) = (row(y / 2), row(y / 2 + if y % 2 == 0 { mask } else { 1 }));
+fn soften<L: Lanes>(half: &[u32], (wide, tall): (usize, usize), y: usize, first: usize, count: usize, to: &mut [u32; SPAN], more: impl Fn(usize) -> L::V) {
+    assert!(count <= SPAN && half.len() == wide * tall);
+    let mask = wide - 1;
+    let row = |y: usize| &half[(y & (tall - 1)) * wide..][..wide];
+    let (near, far) = (row(y / 2), row(y / 2 + if y % 2 == 0 { tall - 1 } else { 1 }));
     let three = |v: L::V| L::add16(v, L::shl16::<1>(v));
     // 縦に混ぜたもの。左右に 1 画素ずつ余分に作る
     let mut mid = [[0u16; 4]; SPAN / 2 + 8];
@@ -66,25 +66,25 @@ fn soften<L: Lanes>(half: &[u32], side: usize, y: usize, first: usize, count: us
 struct Thin<'a> {
     full: &'a [u32],
     half: &'a [u32],
-    size: usize,
+    size: (usize, usize),
 }
 
 impl Job for Thin<'_> {
     type Out = Detail;
     #[inline(always)]
     fn run<L: Lanes>(self) -> Detail {
-        let Thin { full, half, size } = self;
-        let wide = size.min(SPAN / 16 * 16);
+        let Thin { full, half, size: (wide, tall) } = self;
+        let part = wide.min(SPAN / 16 * 16);
         // full の一番上の 8 ビットは、明るさ（Texture::new）
         let bright = |p: u32| ((p >> 16 & 255) * 77 + (p >> 8 & 255) * 150 + (p & 255) * 29 >> 8) as i32;
         // 絵の全部を、(行、左端、元の画素、なめらかにした画素) に分けて渡す
         let scan = |every: usize, each: &mut dyn FnMut(usize, usize, &[u32], &[u32])| {
             let mut soft = [0u32; SPAN];
-            for y in (0..size).step_by(every) {
-                for x in (0..size).step_by(wide) {
-                    let count = wide.min(size - x);
-                    soften::<L>(half, size / 2, y, x, count, &mut soft, |_| L::zero());
-                    each(y, x, &full[y * size + x..][..count], &soft[..count]);
+            for y in (0..tall).step_by(every) {
+                for x in (0..wide).step_by(part) {
+                    let count = part.min(wide - x);
+                    soften::<L>(half, (wide / 2, tall / 2), y, x, count, &mut soft, |_| L::zero());
+                    each(y, x, &full[y * wide + x..][..count], &soft[..count]);
                 }
             }
         };
@@ -104,9 +104,9 @@ impl Job for Thin<'_> {
         let scale = (most as f32 / STEPS[15]).max(0.35);
         let steps = STEPS.map(|v| libm::roundf(v * scale).clamp(-127.0, 127.0) as i32);
         let nearest: Vec<u8> = (-255..=255).map(|gap: i32| (0..16u8).min_by_key(|i| (gap - steps[*i as usize]).abs()).unwrap_or(0)).collect();
-        let mut marks = vec![0u8; size * size / 2];
+        let mut marks = vec![0u8; full.len() / 2];
         scan(1, &mut |y, x, full, soft| {
-            let to = &mut marks[(y * size + x) / 2..][..full.len() / 2];
+            let to = &mut marks[(y * wide + x) / 2..][..full.len() / 2];
             for (i, (a, b)) in full.iter().zip(soft).enumerate() {
                 let mut mark = nearest[((a >> 24) as i32 - bright(*b) + 255) as usize] as usize;
                 // どの成分も 0〜255 に収まる差にする
@@ -134,24 +134,24 @@ mod tests {
     // 戻した絵が元に近く、端がつながり、途中から戻しても同じになること
     #[test]
     fn near_the_original() {
-        let size = 256;
+        let (wide, tall) = (256, 128);
         let color = |i: usize| {
-            let (x, y) = (i % size, i / size);
-            let wave = |v: f32| libm::sinf(v * core::f32::consts::TAU / size as f32);
+            let (x, y) = (i % wide, i / wide);
+            let wave = |v: f32| libm::sinf(v * core::f32::consts::TAU / tall as f32);
             let light = 0.55 + 0.2 * wave(x as f32 * 3.0 + y as f32) + 0.12 * wave(y as f32 * 40.0) * wave(x as f32 * 31.0) + if (x / 32 + y / 32) % 2 == 0 { 0.1 } else { 0.0 };
             [light, light * 0.8, light * 0.5].map(|v| (v * 255.0) as u8)
         };
-        let texture = Texture::new(size, 1.0, Skin::default(), (0..size * size).map(color));
+        let texture = Texture::new((wide, tall), 1.0, Skin::default(), (0..wide * tall).map(color));
         let full = texture.texels.clone();
         let thin = texture.thin();
-        assert_eq!((thin.size, thin.texels.len()), (size / 2, size * size / 4));
+        assert_eq!((thin.wide, thin.tall, thin.texels.len()), (wide / 2, tall / 2, wide * tall / 4));
         let (whole, texels) = thin.finest();
-        assert_eq!(whole, size);
+        assert_eq!(whole, (wide, tall));
         let gap = |a: u32, b: u32| a.to_le_bytes().iter().zip(b.to_le_bytes()).map(|(a, b)| a.abs_diff(b) as u64).sum::<u64>();
         let sum: u64 = full.iter().zip(&texels).map(|(a, b)| gap(*a, *b)).sum();
-        assert!(sum < (size * size * 4) as u64 * 3, "平均の差 {}", sum as f32 / (size * size * 4) as f32);
+        assert!(sum < (wide * tall * 4) as u64 * 3, "平均の差 {}", sum as f32 / (wide * tall * 4) as f32);
         let mut part = [0u32; super::SPAN];
-        thin.detail.as_ref().unwrap().row::<crate::lanes::Plain>(&thin.texels, thin.size, 7, 250, 20, &mut part);
-        assert!((0..20).all(|i| part[i] == texels[7 * size + (250 + i) % size]));
+        thin.detail.as_ref().unwrap().row::<crate::lanes::Plain>(&thin.texels, (thin.wide, thin.tall), 7, 250, 20, &mut part);
+        assert!((0..20).all(|i| part[i] == texels[7 * wide + (250 + i) % wide]));
     }
 }

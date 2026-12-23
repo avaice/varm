@@ -6,6 +6,7 @@ use varm::{
     held::Held,
     math::{Camera, Vec3, v3},
     model::{Bone, Glow, Mesh},
+    overlay::Scout,
     post::{Grade, Look},
     scene::Scene,
     surface::Mark,
@@ -74,6 +75,7 @@ struct Targets {
     glow: w::TextureView,
     veil: w::TextureView,
     mirror: [w::TextureView; 2], // 床に映る側の、色と奥行き
+    floors: w::Texture,          // 粗く見た画面の、映している床が見える所
     frames: [w::BindGroup; 2],   // 画面と、床に映る側を描くときの、共通の束
     blur: Step,
     steps: Vec<Step>,
@@ -101,15 +103,18 @@ impl Targets {
         let [scene, near, glow, veil] = [COLOR, CLOSE, LIGHT, CLOSE].map(|format| target(drawn, format, 1));
         let [mirror, deep] = [COLOR, DEPTH].map(|format| target(low, format, 1));
         let glass = target((low.0 / 2, low.1 / 2), COLOR, 1);
-        let hud = ctx.device.create_texture(&w::TextureDescriptor {
-            label: None,
-            size: extent(width, height),
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: w::TextureDimension::D2,
-            format: PICTURE,
-            usage: w::TextureUsages::TEXTURE_BINDING | w::TextureUsages::COPY_DST,
-            view_formats: &[],
+        // 絵ごとに書き込むもの
+        let [hud, floors] = [((width, height), PICTURE), (Scout::size(drawn.0, drawn.1), w::TextureFormat::R8Unorm)].map(|((width, height), format)| {
+            ctx.device.create_texture(&w::TextureDescriptor {
+                label: None,
+                size: extent(width, height),
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: w::TextureDimension::D2,
+                format,
+                usage: w::TextureUsages::TEXTURE_BINDING | w::TextureUsages::COPY_DST,
+                view_formats: &[],
+            })
         });
 
         let view = |view| w::BindingResource::TextureView(view);
@@ -151,7 +156,7 @@ impl Targets {
                 let glass = if i == 0 { &glass } else { &ctx.grains };
                 ctx.bind(&ctx.frame, &[ctx.views[i].as_entire_binding(), soft.clone(), view(glass), ctx.shades.as_entire_binding(), view(&shadows)])
             }),
-            blur: step(Wash::Blur, &[(1, soft.clone()), (2, view(&mirror))], &[&glass], 0),
+            blur: step(Wash::Blur, &[(1, soft.clone()), (2, view(&mirror)), (14, view(&floors.create_view(&Default::default())))], &[&glass], 0),
             expose: ctx.gather(&ctx.expose.get_bind_group_layout(0), &[(0, main.clone()), (6, view(&raw)), (12, exposure.as_entire_binding())]),
             steps,
             scene,
@@ -159,6 +164,7 @@ impl Targets {
             glow,
             veil,
             mirror: [mirror, deep],
+            floors,
             hud,
         }
     }

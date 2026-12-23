@@ -91,7 +91,14 @@ impl Draw for Gpu {
         };
         self.view.floor[3] = map.fog(ctx, scene, camera, half) as u8 as f32;
         // 床に映る側。床より下の物は描かない
-        self.mirror = map.scout.look(scene, camera, half.1, half.0 / half.1).map(|(below, floor, which, power)| {
+        let rough = targets.floors.size();
+        self.mirror = map.scout.look(scene, camera, half.1, (rough.width as usize, rough.height as usize)).map(|(below, floor, which, power)| {
+            ctx.queue.write_texture(
+                targets.floors.as_image_copy(),
+                &map.scout.seen(),
+                w::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(rough.width), rows_per_image: None },
+                rough,
+            );
             self.view.floor[..2].copy_from_slice(&[which as f32, power]);
             self.low = View {
                 eye: rgba(below.eye, 0.0),

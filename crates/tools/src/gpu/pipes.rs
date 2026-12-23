@@ -70,6 +70,7 @@ fn constants() -> String {
         ("DENSITY", f(surface::DENSITY)),
         ("BASIS", vec(&[light::BASIS[0].x, light::BASIS[1].y, light::BASIS[0].z])),
         ("BASE", f(own::BASE)),
+        ("FAINT", f(own::FAINT)),
         ("CALM", f(own::CALM)),
         ("FLARE", f(own::FLARE as f32)),
         ("CLOUD", f(own::CLOUD as f32)),

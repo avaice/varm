@@ -127,13 +127,15 @@ pub trait Lanes: Copy {
         Self::or(Self::and(a, mask), Self::without(b, mask))
     }
 
-    // 詰めた色（light::encode）のまま、光を足す。大きい方を a、小さい方を b として、3 乗和の 3 乗根はおよそ a + max(b - a / 2, 0) / 2
+    // 詰めた色（light::encode）のまま、光を足す。大きい方を a、小さい方を b として、3 乗和の 3 乗根はおよそ、
+    // b が a の 5/16 を超えた分と、11/16 を超えた分の、1/4 ずつを a に足したもの。255 のうち 3 までしかずれない
     #[inline(always)]
     fn glow(a: Self::V, b: Self::V) -> Self::V {
         let (more, less) = (Self::max8(a, b), Self::min8(a, b));
-        let halves = Self::all8(127);
-        let half = Self::and(Self::shr16::<1>(more), halves);
-        Self::adds8(more, Self::and(Self::shr16::<1>(Self::subs8(less, half)), halves))
+        let quarter = |v: Self::V| Self::and(Self::shr16::<2>(v), Self::all8(63));
+        let part = quarter(more);
+        let part = Self::adds8(part, quarter(part));
+        Self::adds8(more, quarter(Self::adds8(Self::subs8(less, part), Self::subs8(less, Self::subs8(more, part)))))
     }
 
     // 4 画素の a と b を混ぜる。part は画素ごとの b の割合（16 ビット × 8、0〜256。2 画素ずつ part0 と part1）
@@ -1188,6 +1190,7 @@ mod tests {
             out.push(("get32", L::set32(L::get32(c).map(|v| v as i32))));
             let bits = L::all16(0x7F);
             out.push(("mix", L::mix(a, b, L::and(c, bits), L::and(b, bits))));
+            out.push(("glow", L::glow(a, b)));
             out.into_iter().map(|(name, v)| {
                 let mut bytes = [0u8; 16];
                 unsafe { L::store(bytes.as_mut_ptr(), v) };
@@ -1230,6 +1233,27 @@ mod tests {
                 let v = libm::powf(1.007, step as f32 - 2000.0);
                 let found = cpu.run(Over([v, v * 1.3, v * 1.7, v * 1.99]));
                 assert!(found.iter().all(|one| (one - 1.0).abs() < 4e-4), "{cpu:?} {v} {found:?}");
+            }
+        }
+    }
+
+    struct Glows(u8, u8);
+
+    impl Job for Glows {
+        type Out = u8;
+        #[inline(always)]
+        fn run<L: Lanes>(self) -> u8 { L::low32(L::glow(L::all8(self.0), L::all8(self.1))) as u8 }
+    }
+
+    #[test]
+    fn glow_adds_light() {
+        for a in 0..=255u8 {
+            assert_eq!(Glows(a, 0).run::<Plain>(), a);
+            for b in 0..=a {
+                let exact = libm::cbrtf((a as f32).powi(3) + (b as f32).powi(3)).min(255.0);
+                let found = Glows(a, b).run::<Plain>();
+                assert!((found as f32 - exact).abs() < 3.0, "{a} {b}: {found} {exact}");
+                assert_eq!(found, Glows(b, a).run::<Plain>());
             }
         }
     }

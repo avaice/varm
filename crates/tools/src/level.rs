@@ -93,6 +93,16 @@ impl Level {
         self.materials.get(&self.used[material])
     }
 
+    // 長い方が size 画素の模様の、横と縦の画素の数。横長や縦長の面に引き伸ばして貼る絵は、細かくなりすぎる方を減らし、
+    // 一番広い面の上で、縦横の細かさをそろえる
+    pub fn shape(&self, material: usize, size: usize) -> (usize, usize) {
+        let faces = self.parts.iter().map(|part| &part.face).filter(|face| face.texture == material);
+        let Some(face) = faces.max_by(|a, b| (a.width * a.height).total_cmp(&(b.width * b.height))) else { return (size, size) };
+        let ratio = (face.uv[1].abs() / face.uv[3].abs().max(1e-9)).log2().round() as i32;
+        let less = |times: i32| (size >> times.clamp(0, 5)).max(size.min(32));
+        (less(ratio), less(-ratio))
+    }
+
     fn solid(&mut self, rings: Vec<(Vec<Vec3>, Option<Round>)>, material: usize, panel: Option<(usize, usize)>) {
         let solid = self.solids.len();
         let sides = rings.len() - 2; // 丸い柱の、横の面の数

@@ -20,9 +20,15 @@ const LEAD: usize = 3; // 高さと模様の行は、画素 i を i + LEAD 番�
 pub const GRAIN: usize = 256; // 細かい凹凸の模様の一辺（1m 分）
 const NOISE: usize = 512; // ばらつきの行の長さ
 
-// 一番細かいページの 1 画素に、uv（Face::uv）で張った size の模様が何画素入るか
-pub fn fineness(uv: &[f32; 4], size: usize) -> f32 {
-    uv[1].abs().max(uv[3].abs()) * size as f32 / DENSITY
+// 一番細かいページの 1 画素に、uv（Face::uv）で張った、横と縦が size 画素の模様が、何画素入るか。横と縦の多い方
+pub fn fineness(uv: &[f32; 4], size: (usize, usize)) -> f32 {
+    texels(uv, size) / DENSITY
+}
+
+// uv で張った模様の、1m あたりの画素の数。横と縦の多い方
+#[inline(always)]
+pub fn texels(uv: &[f32; 4], (wide, tall): (usize, usize)) -> f32 {
+    (uv[1].abs() * wide as f32).max(uv[3].abs() * tall as f32)
 }
 
 // 画素は A << 24 | R << 16 | G << 8 | B（色は light::encode した値、A はつやの強さの 3 乗根）。
@@ -57,10 +63,10 @@ fn looks(scene: &Scene) -> (Vec<(usize, f32)>, Vec<Relief>) {
     let mut reliefs: Vec<Relief> = Vec::new();
     let looks = scene.textures.iter().map(|texture| {
         // 模様の変わり方が激しい向き。木目などは、それと直角に走っている
-        let (size, mut sum, mut across, mut down) = (texture.size, 0, 0, 0);
-        let high = |x: usize, y: usize| (texture.texels[y % size * size + x % size] >> 24) as i32;
-        for y in 0..size {
-            for x in 0..size {
+        let (Texture { wide, tall, .. }, mut sum, mut across, mut down) = (texture, 0, 0, 0);
+        let high = |x: usize, y: usize| (texture.texels[y % tall * wide + x % wide] >> 24) as i32;
+        for y in 0..*tall {
+            for x in 0..*wide {
                 let here = high(x, y);
                 sum += here as i64;
                 across += (high(x + 1, y) - here).unsigned_abs() as u64;
@@ -72,7 +78,7 @@ fn looks(scene: &Scene) -> (Vec<(usize, f32)>, Vec<Relief>) {
             reliefs.push(Relief::new(grain));
             reliefs.len() - 1
         });
-        (found, sum as f32 / (size * size) as f32)
+        (found, sum as f32 / (wide * tall) as f32)
     }).collect();
     (looks, reliefs)
 }
@@ -159,21 +165,20 @@ impl Job for Weave<'_> {
 
         // 画素より細かすぎない模様を選ぶ
         let (full, small) = (&scene.textures[face.texture], &painter.small[face.texture]);
-        let fine = face.uv[1].abs().max(face.uv[3].abs()) * full.size as f32 / density;
-        let fine = fine * core::f32::consts::SQRT_2;
+        let fine = texels(&face.uv, (full.wide, full.tall)) / density * core::f32::consts::SQRT_2;
         let depth = (((fine.max(1.0).to_bits() >> 23) - 127) as usize).min(small.len());
         let texture = if depth == 0 { full } else { &small[depth - 1] };
         // 目の前の面なら、さらに 2 倍細かい段
         let detail = full.detail.as_ref().filter(|_| fine < 1.0);
-        let (side, bump) = if detail.is_some() { (full.size * 2, full.bump * 2.0) } else { (texture.size, texture.bump) };
-        let (size, mask) = (side as f32, side - 1);
+        let (wide, tall, bump) = if detail.is_some() { (full.wide * 2, full.tall * 2, full.bump * 2.0) } else { (texture.wide, texture.tall, texture.bump) };
+        let mask = wide - 1;
         // 画素 i（ページの余分の 1 画素のさらに外が 0）の、模様の上での左（上）の点の番号と、右（下）の点の割合（32768 倍）
-        let along = |from: f32, scale: f32, page: usize, i: f32| {
-            let at = (from + ((page * PAGE) as f32 - 1.5 + i) / density * scale) * size - 0.5;
+        let along = |from: f32, scale: f32, size: usize, page: usize, i: f32| {
+            let at = (from + ((page * PAGE) as f32 - 1.5 + i) / density * scale) * size as f32 - 0.5;
             let whole = libm::floorf(at);
             (whole as i32, ((at - whole) * 32767.0) as i16)
         };
-        let column = |i: usize| along(face.uv[0], face.uv[1], place.column, i as f32 - LEAD as f32);
+        let column = |i: usize| along(face.uv[0], face.uv[1], wide, place.column, i as f32 - LEAD as f32);
         let across = (width + 2 + LEAD).next_multiple_of(4); // 模様の行の、使う画素の数
         // detail のある段は、使う所だけを 1 行ずつ戻す。その左端（偶数）と画素の数
         let ends = [0, across - 1].map(|i| column(i).0);
@@ -194,7 +199,7 @@ impl Job for Weave<'_> {
         // 模様の高さと、細かい凹凸を、傾きの単位にそろえる
         let (which, mean) = painter.looks[face.texture];
         let relief = &painter.reliefs[which];
-        let rise = 4.0 * bump.max(0.01) / 255.0 * density / (face.uv[1].abs().max(face.uv[3].abs()) * size).max(1e-3);
+        let rise = 4.0 * bump.max(0.01) / 255.0 * density / texels(&face.uv, (wide, tall)).max(1e-3);
         let grain = relief.levels.get(place.level);
         let grain_size = GRAIN >> place.level;
         let (steep, shade) = (relief.steep / (1u32 << place.level) as f32, relief.tint);
@@ -220,7 +225,7 @@ impl Job for Weave<'_> {
             while ready < y + rows + 2 {
                 let y = ready;
                 // 模様の行 y の色と高さ。上下の点の行を、横に合わせてから混ぜる
-                let (at, part) = along(face.uv[2], face.uv[3], place.row, y as f32);
+                let (at, part) = along(face.uv[2], face.uv[3], tall, place.row, y as f32);
                 let mut slots = [0; 2];
                 for (slot, (want, other)) in slots.iter_mut().zip([(at, at + 1), (at + 1, at)]) {
                     if let Some(found) = held.iter().position(|held| *held == want) {
@@ -231,10 +236,10 @@ impl Job for Weave<'_> {
                     held[*slot] = want;
                     let texels = match detail {
                         Some(detail) => {
-                            detail.row::<L>(&full.texels, full.size, want as usize & mask, first as usize & mask, reach, &mut fresh);
+                            detail.row::<L>(&full.texels, (full.wide, full.tall), want as usize & (tall - 1), first as usize & mask, reach, &mut fresh);
                             &fresh[..]
                         }
-                        None => &texture.texels[(want as usize & mask) * side..][..side],
+                        None => &texture.texels[(want as usize & (tall - 1)) * wide..][..wide],
                     };
                     let line = &mut line[*slot];
                     for (half, (to, parts)) in line.chunks_exact_mut(8).zip(parts.chunks_exact(8)).enumerate().take(across / 2) {
@@ -489,9 +494,10 @@ impl Relief {
             let step = heights[at(i % GRAIN + 2, i / GRAIN)] - heights[i];
             step * step
         }).sum();
+        // 遠くの粗い段まで作っておかないと、凹凸が急に消える境目が見える
         let mut levels = Vec::new();
         let mut size = GRAIN;
-        while size >= GRAIN / 4 {
+        while size >= GRAIN / 16 {
             levels.push((0..size).flat_map(|y| (0..size + WIDE).map(move |x| (x, y))).map(|(x, y)| (heights[y * size + x % size] * 1024.0).clamp(-32767.0, 32767.0) as i16).collect());
             let half = size / 2;
             heights = (0..half * half).map(|i| {

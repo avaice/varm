@@ -8,7 +8,7 @@ use varm::{
     overlay::{Scout, Skins},
     scene::{Face, Texture},
     simd::Cpu,
-    surface::GRAIN,
+    surface::{GRAIN, texels},
 };
 
 const WIDE: usize = 4096; // 焼いた光を詰める絵の幅
@@ -61,7 +61,7 @@ impl Map {
                 uv: face.uv,
                 emit: rgba(root(face.emit), lamp(face) as u8 as f32),
                 skin: [
-                    4.0 * texture.bump.max(0.01) / (face.uv[1].abs().max(face.uv[3].abs()) * texture.size as f32),
+                    4.0 * texture.bump.max(0.01) / texels(&face.uv, (texture.wide, texture.tall)),
                     gloss * (1.0 - mean / 160.0),
                     gloss * 255.0 / 160.0,
                     if skins.grains[grain].is_empty() { -1.0 } else { grain as f32 },
@@ -255,15 +255,18 @@ fn grains(ctx: &Context, skins: &Skins) -> w::Texture {
 // 模様を、縮めた段まで送る。上の 8 ビットは高さ
 fn picture(ctx: &Context, texture: &Texture) -> w::BindGroup {
     let (size, mut data) = texture.finest();
-    if size > texture.size {
+    let mut mips = 1;
+    if size.0 > texture.wide {
         data.extend_from_slice(&texture.texels);
+        mips += 1;
     }
     let mut small = texture.half();
     while let Some(level) = small {
         data.extend_from_slice(&level.texels);
+        mips += 1;
         small = level.half();
     }
-    skin(ctx, &ctx.picture((size, size), 1, size.ilog2() as usize + 1, PICTURE, cast_slice(&data)))
+    skin(ctx, &ctx.picture(size, 1, mips, PICTURE, cast_slice(&data)))
 }
 
 // 空を、立方体の 6 面の絵にする

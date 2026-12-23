@@ -13,6 +13,7 @@
 @group(0) @binding(11) var<storage, read> exposure: f32;
 @group(0) @binding(12) var<storage, read_write> adapting: f32;
 @group(0) @binding(13) var veil: texture_2d<f32>; // 煙などの分の、霞の区切りの上での位置（透け具合を掛けてある）と、透け具合
+@group(0) @binding(14) var floors: texture_2d<f32>; // 映している床が見える所
 
 struct Spot {
     @builtin(position) at: vec4f,
@@ -120,15 +121,17 @@ fn cell(at: vec2i) -> vec4f {
     return own * share[in.level] + far * select(1.0, share[4], in.level == 3u);
 }
 
-// 床に映る景色をぼかす。縦に 1-2-3-2-1、横に 1-2-1 の割合で、明るさに直して混ぜる
+// 床に映る景色をぼかす。縦に 1-2-3-2-1、横に 1-2-1 の割合で、明るさに直して混ぜる。床の見えていない所に写ったものは、
+// 壁や物の裏側から見た景色なので、ほとんど混ぜない（混ぜると、壁ぎわの床が光って見える）
 @fragment fn blur(in: Spot) -> @location(0) vec4f {
-    var sum = vec3f(0.0);
+    var sum = vec4f(0.0);
     for (var i = 0; i < 15; i++) {
         let step = vec2i(i % 3 - 1, i / 3 - 2);
-        let weight = f32((2 - abs(step.x)) * (3 - abs(step.y))) / 36.0;
-        sum += cube(textureSampleLevel(scene, soft, in.uv + vec2f(step) * 2.0 / vec2f(textureDimensions(scene)), 0.0).rgb) * weight;
+        let at = in.uv + vec2f(step) * 2.0 / vec2f(textureDimensions(scene));
+        let weight = f32((2 - abs(step.x)) * (3 - abs(step.y))) * select(FAINT, 1.0, textureSampleLevel(floors, soft, at, 0.0).r > 0.99);
+        sum += vec4f(cube(textureSampleLevel(scene, soft, at, 0.0).rgb), 1.0) * weight;
     }
-    return vec4f(root(sum), 1.0);
+    return vec4f(root(sum.rgb / sum.w), 1.0);
 }
 
 // 仕上げ

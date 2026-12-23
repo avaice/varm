@@ -47,10 +47,11 @@ impl Grain {
     pub const ALL: [Grain; 6] = [Grain::None, Grain::Stone, Grain::Metal, Grain::Wood, Grain::Cloth, Grain::Soil];
 }
 
-// 一辺 size の、並べてつながる模様。1 画素は 高さ << 24 | R << 16 | G << 8 | B で、色は反射率の 3 乗根（1 が 255）。
-// 3 乗根なら、light::encode した光との積が、そのまま面の色になる
+// 横 wide、縦 tall 画素（どちらも 2 の累乗）の、並べてつながる模様。1 画素は 高さ << 24 | R << 16 | G << 8 | B で、
+// 色は反射率の 3 乗根（1 が 255）。3 乗根なら、light::encode した光との積が、そのまま面の色になる
 pub struct Texture {
-    pub size: usize,
+    pub wide: usize,
+    pub tall: usize,
     pub bump: f32, // 凹凸の強さ
     pub skin: Skin,
     pub tone: Vec3, // 平均の反射率
@@ -58,11 +59,11 @@ pub struct Texture {
     pub(crate) detail: Option<Detail>, // texels よりさらに 2 倍細かい段。目の前で見るときに使う
 }
 
-const THIN: usize = 128; // 一辺がこれ以上の模様は、一番細かい段を Detail で持つ
+const THIN: usize = 128; // 横がこれ以上の模様は、一番細かい段を Detail で持つ
 
 impl Texture {
     // 高さは、明るい所を高いとみなして作る。ファイルには色だけを入れる
-    pub fn new(size: usize, bump: f32, skin: Skin, colors: impl Iterator<Item = [u8; 3]>) -> Texture {
+    pub fn new((wide, tall): (usize, usize), bump: f32, skin: Skin, colors: impl Iterator<Item = [u8; 3]>) -> Texture {
         let texels: Vec<u32> = colors.map(|[r, g, b]| {
             let high = (r as u32 * 77 + g as u32 * 150 + b as u32 * 29) >> 8;
             high << 24 | (r as u32) << 16 | (g as u32) << 8 | b as u32
@@ -71,38 +72,46 @@ impl Texture {
         let part = |v: u32| (v & 255) as f32 / 255.0;
         let some = texels.iter().step_by(67).map(|p| [p >> 16, p >> 8, *p].map(part)).map(|[r, g, b]| v3(r * r * r, g * g * g, b * b * b));
         let tone = some.fold(Vec3::default(), |sum, color| sum + color) * (1.0 / texels.len().div_ceil(67).max(1) as f32);
-        Texture { size, bump, skin, tone, texels, detail: None }
+        Texture { wide, tall, bump, skin, tone, texels, detail: None }
     }
 
     pub fn colors(&self) -> impl Iterator<Item = [u8; 3]> + '_ {
         self.texels.iter().map(|texel| [(texel >> 16) as u8, (texel >> 8) as u8, *texel as u8])
     }
 
-    // 半分に縮めたもの。1 画素なら None
+    // 縦横を半分に縮めたもの。縦か横が 1 画素なら None
     pub fn half(&self) -> Option<Texture> {
-        (self.size > 1).then(|| Texture { size: self.size / 2, bump: self.bump * 0.5, skin: self.skin, tone: self.tone, texels: Cpu::detect().run(Half(self)), detail: None })
+        (self.wide > 1 && self.tall > 1).then(|| Texture {
+            wide: self.wide / 2,
+            tall: self.tall / 2,
+            bump: self.bump * 0.5,
+            skin: self.skin,
+            tone: self.tone,
+            texels: Cpu::detect().run(Half(self)),
+            detail: None,
+        })
     }
 
     // 一番細かい段を、半分の絵との差で持つ形にする
     pub(crate) fn thin(self) -> Texture {
         match self.half() {
-            Some(half) if self.size >= THIN => Texture { detail: Some(Detail::new(&self.texels, &half.texels, self.size)), ..half },
+            Some(half) if self.wide >= THIN => Texture { detail: Some(Detail::new(&self.texels, &half.texels, self.wide)), ..half },
             _ => self,
         }
     }
 
-    // 一番細かい段まで戻した絵の、一辺と画素。GPU に送るときに使う
-    pub fn finest(&self) -> (usize, Vec<u32>) {
+    // 一番細かい段まで戻した絵の、横と縦の画素の数と、画素。GPU に送るときに使う
+    pub fn finest(&self) -> ((usize, usize), Vec<u32>) {
         match &self.detail {
-            Some(detail) => (self.size * 2, Cpu::detect().run(Whole(self, detail))),
-            None => (self.size, self.texels.clone()),
+            Some(detail) => ((self.wide * 2, self.tall * 2), Cpu::detect().run(Whole(self, detail))),
+            None => ((self.wide, self.tall), self.texels.clone()),
         }
     }
 
     // data は JPEG か PNG
-    fn read(size: usize, bump: f32, skin: Skin, data: &[u8]) -> Option<Texture> {
+    fn read(size: (usize, usize), bump: f32, skin: Skin, data: &[u8]) -> Option<Texture> {
         let image = image::decode(data, None).ok()?;
-        if size == 0 || image.width as usize != size || image.height as usize != size {
+        if image.pixels.is_empty() || (image.width as usize, image.height as usize) != size {
             return None;
         }
         Some(Texture::new(size, bump, skin, image.pixels.iter().map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8])))
@@ -115,12 +124,12 @@ impl Job for Whole<'_> {
     type Out = Vec<u32>;
     #[inline(always)]
     fn run<L: Lanes>(self) -> Vec<u32> {
-        let Whole(Texture { size: side, texels, .. }, detail) = self;
-        let mut out = Vec::with_capacity(side * side * 4);
+        let Whole(Texture { wide, tall, texels, .. }, detail) = self;
+        let mut out = Vec::with_capacity(texels.len() * 4);
         let mut part = [0u32; SPAN];
-        for y in 0..side * 2 {
-            for x in (0..side * 2).step_by(THIN) {
-                detail.row::<L>(texels, *side, y, x, THIN, &mut part);
+        for y in 0..tall * 2 {
+            for x in (0..wide * 2).step_by(THIN) {
+                detail.row::<L>(texels, (*wide, *tall), y, x, THIN, &mut part);
                 out.extend_from_slice(&part[..THIN]);
             }
         }
@@ -135,13 +144,12 @@ impl Job for Half<'_> {
     type Out = Vec<u32>;
     #[inline(always)]
     fn run<L: Lanes>(self) -> Vec<u32> {
-        let Texture { size, texels, .. } = self.0;
-        let half = size / 2;
-        assert!(texels.len() == size * size);
+        let Texture { wide, tall, texels, .. } = self.0;
+        assert!(texels.len() == wide * tall);
         // 高さ（一番上の 8 ビット）は、そのまま平均する
         let high = L::set32([0, 0, 0, !0]);
-        let mut out = Vec::with_capacity(half * half);
-        for (above, below) in texels.chunks_exact(size * 2).map(|rows| rows.split_at(*size)) {
+        let mut out = Vec::with_capacity(texels.len() / 4);
+        for (above, below) in texels.chunks_exact(wide * 2).map(|rows| rows.split_at(*wide)) {
             for (a, b) in above.as_chunks::<2>().0.iter().zip(below.as_chunks::<2>().0) {
                 let mut sum = L::zero();
                 for texel in [a[0], a[1], b[0], b[1]] {
@@ -473,6 +481,7 @@ impl Scene {
         })?;
         let pictures = r.list(|r| {
             let size = r.u32()? as usize;
+            let size = (size & 0xFFFF, size >> 16);
             let (bump, gloss) = (r.f32()?, r.f32()?);
             let grain = *Grain::ALL.get(r.u32()? as usize)?;
             let len = r.u32()? as usize;
@@ -545,7 +554,7 @@ impl Scene {
             && vis.size.iter().try_fold(1usize, |all, size| all.checked_mul(*size)) == Some(vis.rooms.len())
             && vis.rooms.iter().all(|room| *room == NONE || (*room as usize + 1) * words <= vis.bits.len())
             && scene.faces.len() <= MAX_FACES
-            && scene.textures.iter().all(|t| t.size.is_power_of_two())
+            && scene.textures.iter().all(|t| t.wide.is_power_of_two() && t.tall.is_power_of_two())
             && scene.faces.iter().all(|f| f.texture < scene.textures.len() && f.points.len() >= 3 && scene.lit(f));
         valid.then_some(scene)
     }
@@ -698,7 +707,7 @@ impl Scene {
             w.vec(link.max);
         });
         w.list(&self.textures, |w, t| {
-            w.u32(t.size);
+            w.u32(t.tall << 16 | t.wide);
             w.f32(t.bump);
             w.f32(t.skin.gloss);
             w.u32(t.skin.grain as usize);

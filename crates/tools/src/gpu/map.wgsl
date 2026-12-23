@@ -136,7 +136,8 @@ fn tile(in: Spot) -> vec3f {
     let pixel = max(sqrt(sqrt(long * max(min(sides.x, sides.y), long * 0.04))), 1.0 / DENSITY);
     // となりとの高さの差から、面の傾きを求める
     let step = slab.uv.yw * pixel;
-    let level = log2(max(abs(slab.uv.y), abs(slab.uv.w)) * pixel * f32(textureDimensions(picture).x));
+    let texels = abs(slab.uv.yw) * vec2f(textureDimensions(picture)) * pixel;
+    let level = log2(max(texels.x, texels.y));
     let rise = vec2f(
         tall(uv - vec2f(step.x, 0.0), level) - tall(uv + vec2f(step.x, 0.0), level),
         tall(uv - vec2f(0.0, step.y), level) - tall(uv + vec2f(0.0, step.y), level),
@@ -149,7 +150,14 @@ fn tile(in: Spot) -> vec3f {
     // 3 方向それぞれに向いている割合
     let side = slope.y * BASIS.y;
     let faces = max(vec3f(slope.x * BASIS.x, slope.x * -0.5 * BASIS.x + side, slope.x * -0.5 * BASIS.x - side) + BASIS.z, vec3f(0.0));
-    let light = baked(slab.light, in.st) * (faces * faces * ((1.0 + grain.z) / (1.0 + dot(slope, slope))));
+    // 光の点の間隔より長く伸びた画素では、伸びた向きに何点か平均する。1 点だけでは、遠くの床の影のふちがぎざぎざになる
+    let along = select(down, across, sides.x > sides.y);
+    let count = clamp(ceil(sqrt(long) * CELLS), 1.0, 8.0);
+    var arriving = mat3x3f();
+    for (var i = 0.5; i < count; i += 1.0) {
+        arriving += baked(slab.light, in.st + along * (i / count - 0.5));
+    }
+    let light = arriving * (faces * faces * ((1.0 + grain.z) / (1.0 + dot(slope, slope)) / count));
     let keep = struck(in.face, in.st, pixel);
     let color = texel.rgb * root(light * (1.0 / MAX)) * (keep.x * shaded(in.place));
     if (slab.light.w == 0u || f32(slab.light.w) != view.floor.x) {
