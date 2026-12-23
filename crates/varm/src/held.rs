@@ -410,7 +410,7 @@ impl Job for Stamp<'_> {
                     let base = (u >> 16).clamp(0, own as i32 - PAD as i32) as usize;
                     let at = L::or(L::add32(L::all32(u >> 9 & 127), ramp), down);
                     u += step;
-                    L::four(texels.add(base), texels.add(base + own), at, limit, across, order)
+                    L::four(texels.add(base), texels.add(base + own), at, limit, across, order, None)
                 };
                 let shine = |color: L::V| L::high16(color, tint);
                 for x in (from..to).step_by(4) {

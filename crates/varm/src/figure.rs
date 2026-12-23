@@ -535,7 +535,7 @@ unsafe fn triangle<L: Lanes>(batch: &Batch, face: &[u32; 3], (base, end): (i32, 
                     let mask = L::and(mask, L::load_a(UNTIL.0[(to - at_x).min(4) as usize].as_ptr().cast()));
                     let hit = L::and(mask, L::more32(here, old));
                     if L::signs(hit) != 0 {
-                        let texel = L::four(above, below, at, limit, texels, order);
+                        let texel = L::four(above, below, at, limit, texels, order, None);
                         let paint = L::pack16(L::high16(L::low8(texel, L::zero()), low), L::high16(L::up8(texel, L::zero()), L::add16(low, color_two)));
                         L::store_a(wall, L::pick(hit, here, old));
                         L::store_a(pixel, L::pick(hit, paint, L::load_a(pixel)));

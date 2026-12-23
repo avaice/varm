@@ -392,18 +392,20 @@ impl Job for Tone<'_> {
                     let (a, b) = (L::load_a(a), L::load_a(b));
                     L::add16(a, L::mulr16(L::sub16(b, a), part))
                 };
+                // 2 画素ずつの 2 組を、そろえて進める
+                let both = |f: &dyn Fn(usize) -> L::V| L::abreast([f(0), f(1)]);
                 let group = |x: usize, p: L::V, rise: [L::V; 2], bend: [L::V; 2]| {
                     let noise = L::load_a(noise.add(x % GRAIN).cast());
                     let scale = L::high16(L::load_a(post.across.as_ptr().add(x).cast()), dim);
-                    let half = |v: L::V, rise: L::V, bend: L::V| {
-                        let t = L::subs16(one, L::high16(v, scale));
-                        let t = L::add16(t, L::mulr16(t, L::sub16(rise, L::mulr16(bend, t))));
-                        let sum = L::add16(L::mulr16(curve[3], t), curve[2]);
-                        let sum = L::add16(L::mulr16(sum, t), curve[1]);
-                        let sum = L::add16(L::mulr16(sum, t), curve[0]);
-                        L::sar16::<2>(L::add16(L::mulr16(sum, t), white))
-                    };
-                    L::store_a(line.add(x).cast(), L::pack16(half(L::low8(noise, p), rise[0], bend[0]), half(L::up8(noise, p), rise[1], bend[1])));
+                    let v = [L::low8(noise, p), L::up8(noise, p)];
+                    let t = both(&|k| L::subs16(one, L::high16(v[k], scale)));
+                    let part = both(&|k| L::sub16(rise[k], L::mulr16(bend[k], t[k])));
+                    let t = both(&|k| L::add16(t[k], L::mulr16(t[k], part[k])));
+                    let mut sum = [curve[3]; 2];
+                    for c in [curve[2], curve[1], curve[0], white] {
+                        sum = both(&|k| L::add16(L::mulr16(sum[k], t[k]), c));
+                    }
+                    L::store_a(line.add(x).cast(), L::pack16(L::sar16::<2>(sum[0]), L::sar16::<2>(sum[1])));
                 };
                 // 四角の左端の値と右端の値を、直線でつなぐ。rise と bend それぞれの、2 画素ずつの値と、その進み方
                 let ramp = |left: L::V, right: L::V| {

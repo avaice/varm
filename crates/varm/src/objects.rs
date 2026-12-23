@@ -307,7 +307,7 @@ impl Job for Flare<'_> {
                 let (u, v) = (fixed(u, step.0), fixed(v, step.1));
                 let spot = L::or(L::and(u, L::all32(0xFFFF)), L::shl32::<16>(v));
                 unsafe {
-                    let color = L::four(above, below, spot, limit, stride, order);
+                    let color = L::four(above, below, spot, limit, stride, order, None);
                     let color = L::pack16(L::high16(L::low8(color, L::zero()), power), L::high16(L::up8(color, L::zero()), power));
                     let to = line.add(x).cast();
                     L::store_a(to, L::glow(L::load_a(to), color));
@@ -392,7 +392,7 @@ impl Job for Smoke<'_> {
                     let u = L::addf(L::mulf(L::addf(px, L::mulf(pz, all(0.6))), all(fine)), all(age * drift.0 + 512.0));
                     let v = L::addf(L::mulf(L::addf(py, L::mulf(pz, all(0.45))), all(fine)), all(512.0 - age * drift.1));
                     let fixed = |v: L::V| L::and(L::whole(L::mulf(v, all(128.0))), L::all32(CLOUD as i32 * 128 - 1));
-                    unsafe { L::four(cloud.as_ptr(), cloud[CLOUD_WIDE..].as_ptr(), L::or(fixed(u), L::shl32::<16>(fixed(v))), limit, stride, order) }
+                    unsafe { L::four(cloud.as_ptr(), cloud[CLOUD_WIDE..].as_ptr(), L::or(fixed(u), L::shl32::<16>(fixed(v))), limit, stride, order, None) }
                 };
                 let rough = L::small(L::and(spot(17.0, (2.0, 3.5)), L::all32(255)));
                 let fine = L::small(L::shr32::<8>(spot(39.0, (-3.0, 7.0))));

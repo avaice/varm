@@ -200,7 +200,7 @@ impl Job for Lay<'_> {
                     let z = L::divf(all(DEPTH * 128.0), near);
                     let spot = |l: (f32, f32, f32), start: f32| L::whole(L::minf(L::maxf(L::subf(L::mulf(at(l, start), z), all(64.0)), zero), all((SIDE - 1) as f32 * 128.0 - 1.0)));
                     let at = L::or(spot(u, u0), L::shl32::<16>(spot(v, v0)));
-                    let keep = L::four(keep.as_ptr(), keep.as_ptr().add(SIDE), at, limit, across, order);
+                    let keep = L::four(keep.as_ptr(), keep.as_ptr().add(SIDE), at, limit, across, order, None);
                     // 一番上の 8 ビット（つやの強さか、奥行きの番号）は変えない
                     let keep = L::or(L::or(keep, L::xor(seen, L::all32(!0))), L::all32(!0 << 24));
                     let to = pixels.as_mut_ptr().add(y * stride + x).cast();

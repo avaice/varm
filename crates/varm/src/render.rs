@@ -370,6 +370,7 @@ enum Veil {
 }
 
 const LEAVES: usize = 64; // 帯ごとに覚えておくページの数
+const AHEAD: usize = 4; // 模様は、この行数だけ先で読む所を、先に運び始める
 const SHIFT: u32 = PAGE_BITS + SUB; // 面の絵の上の位置から、ページの番号を取り出すときにずらす数
 
 // 塗るのに使うページ 1 枚
@@ -380,6 +381,7 @@ struct Leaf<L: Lanes> {
     corner: (i32, i32), // 左上の、up を掛けた後の位置
     above: *const u32,
     below: *const u32,
+    wide: i32,   // 1 行の画素の数
     start: L::V, // corner を、sample の at の形にしたもの
     limit: L::V,
     stride: L::V,
@@ -401,13 +403,14 @@ struct Walk {
     dv: i32,
     code: u32, // 奥行きの番号（air::codes）
     more: u32,
+    ahead: u32, // AHEAD 行先までに進む画素の数（下の 16 ビットが横、上が縦）
 }
 
 impl<'a, L: Lanes, const SMOOTH: bool> Brush<'a, L, SMOOTH> {
     #[inline(always)]
     fn new(store: &'a Store) -> Self {
         let none = core::ptr::null();
-        let leaves = core::array::from_fn(|_| Leaf { spot: !0, face: !0, up: 0, corner: (0, 0), above: none, below: none, start: L::zero(), limit: L::zero(), stride: L::zero() });
+        let leaves = core::array::from_fn(|_| Leaf { spot: !0, face: !0, up: 0, corner: (0, 0), above: none, below: none, wide: 0, start: L::zero(), limit: L::zero(), stride: L::zero() });
         Brush { store, order: L::order(), leaves }
     }
 
@@ -443,6 +446,7 @@ impl<'a, L: Lanes, const SMOOTH: bool> Brush<'a, L, SMOOTH> {
         let (size_u, size_v) = (all(sheet.last.0), all(sheet.last.1));
         let low = L::all32(0xFFFF);
         let round = L::all32(if SMOOTH { 1 << (SUB - 8) } else { 1 << (SUB - 1) }); // 四捨五入の分。混ぜないときは半画素
+        let phase = all((y % 4) as f32);
         // 左端は、4 の倍数の所から塗って、はみ出した分を元に戻す
         let back = from % 4;
         let first = unsafe { line.add(from - back) };
@@ -457,7 +461,8 @@ impl<'a, L: Lanes, const SMOOTH: bool> Brush<'a, L, SMOOTH> {
             let slope = |d: L::V, p: L::V, dw: L::V| L::mulf(L::subf(d, L::mulf(p, dw)), z);
             let square = |a: L::V, b: L::V| L::addf(L::mulf(a, a), L::mulf(b, b));
             let across = square(slope(ds, ps, dw), slope(dt, pt, dw));
-            let down = square(slope(sy, ps, wy), slope(ty, pt, wy));
+            let (down_s, down_t) = (slope(sy, ps, wy), slope(ty, pt, wy));
+            let down = square(down_s, down_t);
             let long = L::maxf(across, down);
             let short = L::maxf(L::minf(across, down), L::mulf(long, all(0.04)));
             let area = L::mulf(L::mulf(short, long), all(DENSITY * DENSITY * DENSITY * DENSITY)); // 画素の面積の 2 乗
@@ -485,6 +490,9 @@ impl<'a, L: Lanes, const SMOOTH: bool> Brush<'a, L, SMOOTH> {
             let (iu, iv) = (L::whole(du), L::whole(dv));
             let ones = L::get32(pair(iu, iv));
             let fours = L::get32(pair(L::shl32::<2>(iu), L::shl32::<2>(iv)));
+            // 4 画素の組ごとに 1 か所しか頼まないので、行ごとに 1 画素ずつ横へずらし、縦に進む模様でも、もれがないようにする
+            let ahead = |down: L::V, across: L::V| L::whole(L::mulf(L::addf(L::mulf(L::mulf(down, scale), all(AHEAD as f32)), L::mulf(across, phase)), all(1.0 / (1 << SUB) as f32)));
+            let aheads = L::get32(L::or(L::and(ahead(down_s, du), low), L::shl32::<16>(ahead(down_t, dv))));
             // 番号の差は、符号付きの 32 ビットからあふれるので、4 分の 1 にして計算する
             let code = coded(z);
             let first_code = L::slide(before_code, code);
@@ -497,10 +505,10 @@ impl<'a, L: Lanes, const SMOOTH: bool> Brush<'a, L, SMOOTH> {
                 unsafe {
                     if leaf.spot == spots[i] && leaf.face == face as u32 && stays >> i & 1 != 0 {
                         let code = codes[i].wrapping_sub(mores[i].wrapping_mul(behind));
-                        self.sample(leaf, line.add(x), line.add(end), L::sub16(L::all32(starts[i] as i32), leaf.start), L::all32(ones[i] as i32), L::all32(fours[i] as i32), (code, mores[i], keep));
+                        self.sample(leaf, line.add(x), line.add(end), L::sub16(L::all32(starts[i] as i32), leaf.start), L::all32(ones[i] as i32), L::all32(fours[i] as i32), (code, mores[i], keep), aheads[i]);
                     } else {
                         let whole = |v: L::V| L::get32(L::whole(v))[i] as i32;
-                        self.stretch(face, spots[i] >> 28, line, (x.max(from), end), Walk { u: whole(u0), v: whole(v0), du: whole(du), dv: whole(dv), code: codes[i], more: mores[i] }, keep);
+                        self.stretch(face, spots[i] >> 28, line, (x.max(from), end), Walk { u: whole(u0), v: whole(v0), du: whole(du), dv: whole(dv), code: codes[i], more: mores[i], ahead: aheads[i] }, keep);
                     }
                 }
                 (x, behind) = (end, 0);
@@ -556,7 +564,7 @@ impl<'a, L: Lanes, const SMOOTH: bool> Brush<'a, L, SMOOTH> {
             unsafe {
                 let first = line.add(x - back);
                 let kept = L::load_a(first.cast());
-                self.sample(leaf, first, line.add(x + count as usize), start, pair(inside.du, inside.dv), pair(inside.du.wrapping_mul(4), inside.dv.wrapping_mul(4)), (code, walk.more, keep));
+                self.sample(leaf, first, line.add(x + count as usize), start, pair(inside.du, inside.dv), pair(inside.du.wrapping_mul(4), inside.dv.wrapping_mul(4)), (code, walk.more, keep), walk.ahead);
                 let mask = L::load_a(KEEP[back].0.as_ptr().cast());
                 L::store_a(first.cast(), L::pick(mask, kept, L::load_a(first.cast())));
             }
@@ -587,6 +595,7 @@ impl<'a, L: Lanes, const SMOOTH: bool> Brush<'a, L, SMOOTH> {
             corner,
             above: page.pixels.as_ptr(),
             below: page.pixels[width as usize..].as_ptr(),
+            wide: width,
             start: L::all32((corner.1 >> (SUB - 7)) << 16 | (corner.0 >> (SUB - 7)) & 0xFFFF),
             limit: L::all32((height - 2) << 16 | (width - 2)),
             stride: L::all32(width << 16 | 1),
@@ -597,7 +606,7 @@ impl<'a, L: Lanes, const SMOOTH: bool> Brush<'a, L, SMOOTH> {
     // 上の 8 ビットには、奥行きの番号 code（1 画素ごとに more 増える）を入れる。ページの画素のうち、keep のビットは残す
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
-    unsafe fn sample(&self, leaf: &Leaf<L>, mut to: *mut u32, end: *mut u32, at: L::V, one: L::V, four: L::V, (code, more, keep): (u32, u32, L::V)) {
+    unsafe fn sample(&self, leaf: &Leaf<L>, mut to: *mut u32, end: *mut u32, at: L::V, one: L::V, four: L::V, (code, more, keep): (u32, u32, L::V), ahead: u32) {
         // 0, 1, 2, 3 画素先
         let mut at = L::add16(at, L::add16(L::low32s(L::zero(), one), L::low64(L::zero(), L::add16(one, one))));
         let more = L::all32(more as i32);
@@ -605,9 +614,10 @@ impl<'a, L: Lanes, const SMOOTH: bool> Brush<'a, L, SMOOTH> {
         let more = L::shl32::<2>(more);
         let color = L::all32(COLOR);
         let (above, below, limit, stride, order) = (leaf.above, leaf.below, leaf.limit, leaf.stride, self.order);
+        let ahead = above.wrapping_offset(((ahead as i32 >> 16) * leaf.wide + ahead as i16 as i32) as isize);
         loop {
             unsafe {
-                let colors = if SMOOTH { L::four(above, below, at, limit, stride, order) } else { L::near(above, at, limit, stride) };
+                let colors = if SMOOTH { L::four(above, below, at, limit, stride, order, Some(ahead)) } else { L::near(above, at, limit, stride) };
                 L::store_a(to.cast(), L::or(L::and(colors, keep), L::without(code, color)));
                 to = to.add(4);
             }

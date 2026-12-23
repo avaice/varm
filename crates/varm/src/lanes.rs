@@ -94,10 +94,16 @@ pub trait Lanes: Copy {
 
     // 模様の上の場所 4 つの色を、それぞれ周りの 4 点を混ぜて求める。at は（横, 縦）の組を 16 ビットずつ 4 つ並べたもので、
     // 下の 7 ビットが小数。limit は左上の点の番号の上限（横, 縦）、stride は（1, 1 行の点の数）を、どちらも 4 組並べたもの。
-    // above と below は左上の点と、その 1 行下。order は Self::order() を、繰り返しの前に 1 度だけ呼んで渡す
+    // above と below は左上の点と、その 1 行下。order は Self::order() を、繰り返しの前に 1 度だけ呼んで渡す。
+    // ahead は、この後の行で同じ画素が読む所が、above からどれだけ離れているかを足した場所。あれば、そこを先に運び始める
     type Order: Copy;
     fn order() -> Self::Order;
-    unsafe fn four(above: *const u32, below: *const u32, at: Self::V, limit: Self::V, stride: Self::V, order: Self::Order) -> Self::V;
+    unsafe fn four(above: *const u32, below: *const u32, at: Self::V, limit: Self::V, stride: Self::V, order: Self::Order, ahead: Option<*const u32>) -> Self::V;
+
+    // 長い計算を 2 つ並べて進めるとき、途中の値をここでそろえる。Core 2 は、待っている命令を 32 個までしか持てないので、
+    // コンパイラに片方ずつまとめて並べられると、待つ間に、もう片方を進められない
+    #[inline(always)]
+    fn abreast(pair: [Self::V; 2]) -> [Self::V; 2] { pair }
 
     // 同じ場所の点を、混ぜずにそのまま読む
     #[inline(always)]
@@ -213,21 +219,26 @@ mod x86 {
         out
     }
 
+    // _mm_packus_epi16 だと、命令が自分でする「0〜255 に収める」計算を、コンパイラが前に重ねて入れてしまう
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    fn squeeze(mut a: __m128i, b: __m128i) -> __m128i {
+        unsafe { core::arch::asm!("packuswb {}, {}", inout(xmm_reg) a, in(xmm_reg) b, options(pure, nomem, nostack, preserves_flags)) };
+        a
+    }
+    #[cfg(target_arch = "x86")]
+    #[inline(always)]
+    fn squeeze(a: __m128i, b: __m128i) -> __m128i { unsafe { _mm_packus_epi16(a, b) } }
+
     #[inline(always)]
     fn f(v: __m128i) -> __m128 { unsafe { _mm_castsi128_ps(v) } }
     #[inline(always)]
     fn i(v: __m128) -> __m128i { unsafe { _mm_castps_si128(v) } }
 
-    // four で使う並べ替え。となりどうしの同じ色を並べる順と、割合を 2 画素の分に広げる順（0x80 は 0）
+    // four で使う、となりどうしの同じ色を並べる順
     #[repr(C, align(16))]
-    struct Orders([[u8; 16]; 5]);
-    static ORDERS: Orders = Orders([
-        [0, 4, 1, 5, 2, 6, 3, 7, 8, 12, 9, 13, 10, 14, 11, 15],
-        [0, 1, 0, 1, 0, 1, 0, 1, 4, 5, 4, 5, 4, 5, 4, 5],
-        [8, 9, 8, 9, 8, 9, 8, 9, 12, 13, 12, 13, 12, 13, 12, 13],
-        [0x80, 3, 0x80, 3, 0x80, 3, 0x80, 3, 0x80, 7, 0x80, 7, 0x80, 7, 0x80, 7],
-        [0x80, 11, 0x80, 11, 0x80, 11, 0x80, 11, 0x80, 15, 0x80, 15, 0x80, 15, 0x80, 15],
-    ]);
+    struct Next([u8; 16]);
+    static NEXT: Next = Next([0, 4, 1, 5, 2, 6, 3, 7, 8, 12, 9, 13, 10, 14, 11, 15]);
 
     impl<const FAST: bool> Lanes for Sse<FAST> {
         type V = __m128i;
@@ -331,7 +342,6 @@ mod x86 {
             low64(a, b) = _mm_unpacklo_epi64(a, b);
             up64(a, b) = _mm_unpackhi_epi64(a, b);
             slide(a, b) = if FAST { _mm_alignr_epi8::<12>(b, a) } else { _mm_or_si128(_mm_srli_si128::<12>(a), _mm_slli_si128::<4>(b)) };
-            pack16(a, b) = _mm_packus_epi16(a, b);
             pack32(a, b) = _mm_packs_epi32(a, b);
             addf(a, b) = i(_mm_add_ps(f(a), f(b)));
             subf(a, b) = i(_mm_sub_ps(f(a), f(b)));
@@ -344,6 +354,8 @@ mod x86 {
             whole(a) = _mm_cvttps_epi32(f(a));
             small(a) = i(_mm_cvtepi32_ps(a));
         }
+        #[inline(always)]
+        fn pack16(a: __m128i, b: __m128i) -> __m128i { squeeze(a, b) }
         #[inline(always)]
         fn shl16<const N: i32>(a: __m128i) -> __m128i { unsafe { _mm_slli_epi16::<N>(a) } }
         #[inline(always)]
@@ -359,6 +371,14 @@ mod x86 {
         #[inline(always)]
         fn signs(a: __m128i) -> u32 { unsafe { _mm_movemask_ps(f(a)) as u32 } }
 
+        #[cfg(target_arch = "x86_64")]
+        #[inline(always)]
+        fn abreast([mut a, mut b]: [__m128i; 2]) -> [__m128i; 2] {
+            // 中身は空。2 つの値を両方使うことにして、並べ替えを止める
+            unsafe { core::arch::asm!("/* {} {} */", inout(xmm_reg) a, inout(xmm_reg) b, options(pure, nomem, nostack, preserves_flags)) };
+            [a, b]
+        }
+
         #[inline(always)]
         unsafe fn along(from: *const u32, step: &Step) -> __m128i {
             unsafe {
@@ -371,49 +391,58 @@ mod x86 {
                     let sum = _mm_maddubs_epi16(pairs, _mm_load_si128(step.part[i].as_ptr().cast()));
                     _mm_srli_epi16::<6>(_mm_add_epi16(sum, _mm_set1_epi16(32)))
                 };
-                _mm_packus_epi16(half(0), half(1))
+                squeeze(half(0), half(1))
             }
         }
 
-        type Order = [__m128i; 5];
+        type Order = __m128i;
         #[inline(always)]
-        fn order() -> [__m128i; 5] {
+        fn order() -> __m128i {
             // 中身が決まっていると、コンパイラが 1 つの並べ替えを 2 つの命令に直してしまうので、読むまで分からないことにする
-            core::array::from_fn(|i| unsafe { core::ptr::read_volatile(ORDERS.0.as_ptr().add(i).cast()) })
+            unsafe { core::ptr::read_volatile(NEXT.0.as_ptr().cast()) }
         }
         #[inline(always)]
-        unsafe fn four(above: *const u32, below: *const u32, at: __m128i, limit: __m128i, stride: __m128i, order: [__m128i; 5]) -> __m128i {
+        unsafe fn four(above: *const u32, below: *const u32, at: __m128i, limit: __m128i, stride: __m128i, order: __m128i, ahead: Option<*const u32>) -> __m128i {
             unsafe {
-                let index = _mm_madd_epi16(_mm_min_epi16(_mm_srli_epi16::<7>(at), limit), stride);
+                let place = _mm_min_epi16(_mm_srli_epi16::<7>(at), limit);
+                // 点の番号の 4 倍（byte 数）
                 #[cfg(target_arch = "x86_64")]
                 let index = {
+                    let index = _mm_madd_epi16(place, _mm_slli_epi16::<2>(stride));
                     let (low, high) = (halves(index), halves(_mm_unpackhi_epi64(index, index)));
                     [low as u32 as usize, (low >> 32) as usize, high as u32 as usize, (high >> 32) as usize]
                 };
                 #[cfg(target_arch = "x86")]
-                let index = [_mm_extract_epi16::<0>(index), _mm_extract_epi16::<2>(index), _mm_extract_epi16::<4>(index), _mm_extract_epi16::<6>(index)].map(|i| i as usize);
+                let index = {
+                    let index = _mm_madd_epi16(place, stride);
+                    [_mm_extract_epi16::<0>(index), _mm_extract_epi16::<2>(index), _mm_extract_epi16::<4>(index), _mm_extract_epi16::<6>(index)].map(|i| i as usize * 4)
+                };
+                if let Some(ahead) = ahead {
+                    crate::simd::soon(ahead.wrapping_byte_add(index[0]));
+                }
                 // 割合は 1〜127。0 だと、左の 128 が符号付きの 8 ビットに入らない
                 let part = _mm_or_si128(_mm_and_si128(at, _mm_set1_epi16(127)), _mm_set1_epi16(1));
                 if FAST {
-                    let [next, across0, across1, down0, down1] = order;
                     let two = |from: *const u32, i: usize, k: usize| {
-                        let low = _mm_castsi128_pd(_mm_loadl_epi64(from.add(i).cast()));
-                        _mm_shuffle_epi8(_mm_castpd_si128(_mm_loadh_pd(low, from.add(k).cast())), next)
+                        let low = _mm_castsi128_pd(_mm_loadl_epi64(from.byte_add(i).cast()));
+                        _mm_shuffle_epi8(_mm_castpd_si128(_mm_loadh_pd(low, from.byte_add(k).cast())), order)
                     };
-                    // 16 ビットの下に 128 - 割合、上に割合
+                    // 16 ビットの下に 128 - 割合、上に割合。横と縦が、交互に並ぶ
                     let part = _mm_add_epi16(_mm_mullo_epi16(part, _mm_set1_epi16(255)), _mm_set1_epi16(128));
-                    let pair = |i: usize, k: usize, across: __m128i, down: __m128i| {
-                        let across = _mm_shuffle_epi8(part, across);
+                    // sides は、2 画素の割合を（横, 横, 縦, 縦）の順に並べたもの
+                    let pair = |i: usize, k: usize, sides: __m128i| {
+                        let across = _mm_shuffle_epi32::<0xA0>(sides);
                         let top = _mm_maddubs_epi16(two(above, i, k), across);
                         let bottom = _mm_maddubs_epi16(two(below, i, k), across);
-                        let step = _mm_mulhrs_epi16(_mm_sub_epi16(bottom, top), _mm_shuffle_epi8(part, down));
+                        // 縦の割合は、下に残っている 128 - 割合の分だけ大きいが、多くても 1/256 で、見えない
+                        let step = _mm_mulhrs_epi16(_mm_sub_epi16(bottom, top), _mm_shuffle_epi32::<0xF5>(sides));
                         _mm_srli_epi16::<7>(_mm_add_epi16(top, step))
                     };
-                    _mm_packus_epi16(pair(index[0], index[1], across0, down0), pair(index[2], index[3], across1, down1))
+                    squeeze(pair(index[0], index[1], _mm_unpacklo_epi16(part, part)), pair(index[2], index[3], _mm_unpackhi_epi16(part, part)))
                 } else {
                     let zero = _mm_setzero_si128();
                     let rest = _mm_sub_epi16(_mm_set1_epi16(128), part);
-                    let read = |from: *const u32, i: usize| _mm_unpacklo_epi8(_mm_loadl_epi64(from.add(i).cast()), zero);
+                    let read = |from: *const u32, i: usize| _mm_unpacklo_epi8(_mm_loadl_epi64(from.byte_add(i).cast()), zero);
                     // sides は（128 - 横, 横, 128 - 縦, 縦）を下の半分に置いたもの
                     let one = |i: usize, sides: __m128i| {
                         let ups = _mm_shufflelo_epi16::<0xAA>(sides);
@@ -428,7 +457,7 @@ mod x86 {
                     let (low, high) = (_mm_unpacklo_epi16(rest, part), _mm_unpackhi_epi16(rest, part));
                     let first = both(one(index[0], low), one(index[1], _mm_unpackhi_epi64(low, low)));
                     let second = both(one(index[2], high), one(index[3], _mm_unpackhi_epi64(high, high)));
-                    _mm_packus_epi16(first, second)
+                    squeeze(first, second)
                 }
             }
         }
@@ -608,7 +637,7 @@ mod arm {
         #[inline(always)]
         fn order() {}
         #[inline(always)]
-        unsafe fn four(above: *const u32, below: *const u32, at: V, limit: V, stride: V, _: ()) -> V {
+        unsafe fn four(above: *const u32, below: *const u32, at: V, limit: V, stride: V, _: (), _: Option<*const u32>) -> V {
             let index = Self::get32(Self::pairs16(Self::min16(Self::shr16::<7>(at), limit), stride));
             let part = Self::or(Self::and(at, Self::all16(127)), Self::all16(1));
             let mut parts = [0u16; 8];
@@ -765,7 +794,7 @@ mod web {
         #[inline(always)]
         fn order() {}
         #[inline(always)]
-        unsafe fn four(above: *const u32, below: *const u32, at: v128, limit: v128, stride: v128, _: ()) -> v128 {
+        unsafe fn four(above: *const u32, below: *const u32, at: v128, limit: v128, stride: v128, _: (), _: Option<*const u32>) -> v128 {
             let index = Self::get32(Self::pairs16(Self::min16(Self::shr16::<7>(at), limit), stride));
             let part = Self::or(Self::and(at, Self::all16(127)), Self::all16(1));
             let rest = i16x8_sub(i16x8_splat(128), part);
@@ -1021,7 +1050,7 @@ mod scalar {
         #[inline(always)]
         fn order() {}
         #[inline(always)]
-        unsafe fn four(above: *const u32, below: *const u32, at: Bytes, limit: Bytes, stride: Bytes, _: ()) -> Bytes {
+        unsafe fn four(above: *const u32, below: *const u32, at: Bytes, limit: Bytes, stride: Bytes, _: (), _: Option<*const u32>) -> Bytes {
             let index = Self::get32(Self::pairs16(Self::min16(Self::shr16::<7>(at), limit), stride));
             let part = u16s(at).map(|v| (v & 127 | 1) as i32);
             from32(from_fn(|i| {
@@ -1134,7 +1163,7 @@ mod tests {
             let at = L::set32(self.1.map(|[x, y]| (y as i32) << 16 | x as i32));
             let (limit, stride) = (L::all32(2 << 16 | 2), L::all32(4 << 16 | 1));
             let from = self.0.as_ptr();
-            [L::get32(unsafe { L::four(from, from.add(4), at, limit, stride, L::order()) }), L::get32(unsafe { L::near(from, at, limit, stride) })]
+            [L::get32(unsafe { L::four(from, from.add(4), at, limit, stride, L::order(), None) }), L::get32(unsafe { L::near(from, at, limit, stride) })]
         }
     }
 
