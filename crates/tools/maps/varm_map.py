@@ -37,16 +37,19 @@ class Map:
         self.spawns = {"attack": [], "defend": []}
         self.sites = []
         self.links = []
+        self.steam = []
         self.solids = []
         self.notes = []  # 平面図に書く文字 (文字, x, z)
         self.routes = []  # 平面図に書く道 (側, [(x, z), ...])
 
     # 全体
-    def light(self, sun=None, color=(8, 7, 5.6), horizon=(1.4, 1.6, 1.9), zenith=(0.5, 0.8, 1.5), glow=None):
+    # extra は、sky に足す項目（cloud、haze、dust、snow）
+    def light(self, sun=None, color=(8, 7, 5.6), horizon=(1.4, 1.6, 1.9), zenith=(0.5, 0.8, 1.5), glow=None, **extra):
         self.sun = {"direction": list(sun), "color": list(color)} if sun else None
         self.sky = {"horizon": list(horizon), "zenith": list(zenith)}
         if glow:
             self.sky["glow"] = list(glow)
+        self.sky.update(extra)
 
     def area(self, name, x, y, z):
         (x0, x1), (y0, y1), (z0, z1) = span(x), span(y), span(z)
@@ -141,6 +144,8 @@ class Map:
         data.update({"sky": self.sky, "areas": self.areas, "spawns": self.spawns, "sites": self.sites})
         if self.links:
             data["links"] = self.links
+        if self.steam:
+            data["steam"] = self.steam
         data["solids"] = self.solids
         return data
 

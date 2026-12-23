@@ -2,6 +2,7 @@
 use crate::lanes::{Aligned, Job, Lanes};
 use crate::light::{cbrt, pack};
 use crate::math::{Camera, Vec3, v3};
+use crate::motes::Mote;
 use crate::render::Renderer;
 use crate::sight::{DEPTH, NEAR, SKY, first, stretches};
 use crate::work::Workers;
@@ -164,6 +165,60 @@ impl Job for Blot<'_> {
                 }
             }
         });
+    }
+}
+
+// 画面の上の、雪か埃の 1 粒
+struct Speck {
+    at: (f32, f32),
+    size: f32,
+    color: u32,
+    cover: f32,
+    light: bool,
+}
+
+const LEAST: f32 = 1.4; // 粒の半径の下限（画素）
+
+struct Specks<'a> {
+    specks: &'a [Speck],
+    width: usize,
+    height: usize,
+    stride: usize,
+    pixels: &'a mut [u32],
+}
+
+impl Job for Specks<'_> {
+    type Out = ();
+    #[inline(always)]
+    fn run<L: Lanes>(self) {
+        let Specks { specks, width, height, stride, pixels } = self;
+        assert!(width % 4 == 0 && stride >= width && pixels.len() >= (height - 1) * stride + width);
+        let all = L::allf;
+        let zero = L::zero();
+        for Speck { at: (x, y), size, color, cover, light } in specks {
+            let (left, right) = (first(x - size, width) & !3, first(x + size, width));
+            let (top, bottom) = (first(y - size, height), first(y + size, height));
+            let (scale, color) = (1.0 / size, L::all32(*color as i32));
+            let high = L::low8(zero, color);
+            for row in top..bottom {
+                let dy = (row as f32 + 0.5 - y) * scale;
+                for column in (left..right).step_by(4) {
+                    let dx = L::mulf(L::addf(all(column as f32 - x), L::setf([0.5, 1.5, 2.5, 3.5])), all(scale));
+                    let part = L::maxf(L::subf(all(1.0 - dy * dy), L::mulf(dx, dx)), zero);
+                    let part = L::mulf(L::mulf(part, part), all(*cover));
+                    unsafe {
+                        let to = pixels.as_mut_ptr().add(row * stride + column).cast();
+                        let old = L::load_a(to);
+                        L::store_a(to, if *light {
+                            L::glow(old, scaled::<L>(high, L::whole(L::mulf(cbrt::<L>(part), all(65535.0)))))
+                        } else {
+                            let (low, high) = wide::<L>(L::whole(L::mulf(part, all(256.0))));
+                            L::mix(old, color, low, high)
+                        });
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -524,6 +579,25 @@ impl Renderer {
         let (cpu, half) = (self.cpu, (width * self.height as f32).max(1.1));
         let Some(area) = self.area((a.0.min(b.0) - half, a.0.max(b.0) + half), (a.1.min(b.1) - half, a.1.max(b.1) + half)) else { return };
         cpu.run(Trail { area, from: (a.0, a.1, a.2 * DEPTH), to: (b.0, b.1, b.2 * DEPTH), half, color: pack(color) });
+    }
+
+    // 雪や埃。小さいので、真ん中の 1 点だけで、物の裏に隠れるかを決める
+    pub fn motes(&mut self, camera: &Camera, motes: &[Mote]) {
+        let (width, height, stride, cpu) = (self.width, self.height, self.stride(), self.cpu);
+        let mut specks = Vec::with_capacity(motes.len());
+        for mote in motes {
+            let Some((x, y, w)) = self.project(camera, mote.at) else { continue };
+            if !(x >= 0.0 && y >= 0.0 && x < width as f32 && y < height as f32) || self.sight.nearest(x as usize, y as usize) > w {
+                continue;
+            }
+            // 1 画素より小さいものは、大きさの代わりに薄くする
+            let size = mote.radius * w / self.pitch();
+            let cover = mote.cover * (size * size * (1.0 / (LEAST * LEAST))).min(1.0);
+            if cover > 0.01 {
+                specks.push(Speck { at: (x, y), size: size.max(LEAST), color: pack(mote.color), cover, light: mote.light });
+            }
+        }
+        cpu.run(Specks { specks: &specks, width, height, stride, pixels: &mut self.pixels });
     }
 
     // 銃口の火。at は画面の中心からの位置、size は半径（どちらも画面の高さに対する割合）

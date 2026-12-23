@@ -8,6 +8,7 @@ use crate::math::{Camera, Vec3, small};
 use crate::mirror::Mirror;
 use crate::figure::Batch;
 use crate::model::{Bone, Glow, Mesh};
+use crate::motes::Mote;
 use crate::held::{Held, Mixed, Shine};
 use crate::objects::Props;
 use crate::scene::Scene;
@@ -90,6 +91,8 @@ pub trait Draw {
     fn smoke(&mut self, camera: &Camera, at: Vec3, radius: f32, color: Vec3, cover: f32, age: f32, workers: &impl Workers);
     fn streak(&mut self, camera: &Camera, from: Vec3, to: Vec3, width: f32, color: Vec3);
     fn flash(&mut self, at: (f32, f32), size: f32, turn: f32, power: f32);
+    fn motes(&mut self, camera: &Camera, motes: &[Mote]);
+    fn lamp(&mut self, at: Vec3, power: Vec3); // この絵の間だけ点く明かり。power は、1 m 離れた所の光の強さ
     fn held(&mut self, gun: &Held, shift: (f32, f32), zoom: f32, shine: &Shine, turn: u8);
 }
 
@@ -114,6 +117,8 @@ impl Draw for Renderer {
     fn smoke(&mut self, camera: &Camera, at: Vec3, radius: f32, color: Vec3, cover: f32, age: f32, workers: &impl Workers) { Renderer::smoke(self, camera, at, radius, color, cover, age, workers) }
     fn streak(&mut self, camera: &Camera, from: Vec3, to: Vec3, width: f32, color: Vec3) { Renderer::streak(self, camera, from, to, width, color) }
     fn flash(&mut self, at: (f32, f32), size: f32, turn: f32, power: f32) { Renderer::flash(self, at, size, turn, power) }
+    fn motes(&mut self, camera: &Camera, motes: &[Mote]) { Renderer::motes(self, camera, motes) }
+    fn lamp(&mut self, at: Vec3, power: Vec3) { self.lamps.push((at, power)) }
     fn held(&mut self, gun: &Held, shift: (f32, f32), zoom: f32, shine: &Shine, turn: u8) { Renderer::held(self, gun, shift, zoom, shine, turn) }
 }
 
@@ -131,12 +136,14 @@ pub struct Renderer {
     pub(crate) shapes: Shapes,
     pub(crate) store: Store,
     pub(crate) mirror: Mirror, // 床に映る側
-    mist: Mist, // 空気に散る光
+    pub(crate) mist: Mist, // 空気に散る光
+    pub(crate) lamps: Vec<(Vec3, Vec3)>, // この絵の間だけ点く明かりの、場所と強さ
+    pub(crate) gain: Aligned, // flare で使い回す
     pub(crate) props: Option<Box<Props>>, // 使っている間だけ None
     pub(crate) batch: Batch,
     pub(crate) held: Vec<Mixed>, // 手に持った物の、今の明るさで混ぜた絵。新しい順
     pub(crate) closeups: Closeups, // 目の前の人物に使う、細かい模様
-    past: Option<(Camera, f32)>, // 前の絵の、目と視野
+    pub(crate) past: Option<(Camera, f32)>, // 前の絵の、目と視野
 }
 
 impl Renderer {
@@ -158,6 +165,8 @@ impl Renderer {
             store: Store::new(scene, limit, cpu),
             mirror: Mirror::new(scene),
             mist: Mist::default(),
+            lamps: Vec::new(),
+            gain: Aligned::default(),
             props: Some(Box::new(Props::new())),
             batch: Batch::default(),
             held: Vec::new(),
@@ -231,15 +240,16 @@ impl Renderer {
     pub fn draw(&mut self, scene: &Scene, camera: &Camera, workers: &impl Workers) {
         self.store.begin();
         self.closeups.begin();
+        self.lamps.clear();
         // 目が動いている間は、小さな物が見えるようになるのが何枚か遅れてもよい
         let hurry = self.past.replace((*camera, self.half)) != Some((*camera, self.half));
         self.sight.hurry = hurry;
         self.look(scene, camera);
         self.sight.shut.clear();
+        self.mist.size = (self.width.div_ceil(CELL), self.height.div_ceil(CELL));
+        self.sight.farthest(CELL, &mut self.mist.depth, false);
         self.mist.on = !scene.air.clear();
         if self.mist.on {
-            self.mist.size = (self.width.div_ceil(CELL), self.height.div_ceil(CELL));
-            self.sight.farthest(CELL, &mut self.mist.depth, false);
             self.mist.gather(&scene.air, camera, (self.half * self.width as f32 / self.height as f32, self.half), scene.sun, self.cpu);
         }
         self.pixels.fit(self.width * self.height);

@@ -223,6 +223,16 @@ impl Sight {
         }
     }
 
+    // 画素の 1/z。空なら 0
+    pub fn nearest(&self, x: usize, y: usize) -> f32 {
+        if self.deep[y] {
+            return self.depth[y * self.width + x] as f32 * (1.0 / DEPTH);
+        }
+        let row = &self.rows[y];
+        let (at, by) = self.setups[row[row.partition_point(|span| span.from() as usize <= x) - 1].face() as usize].w.row(y);
+        at + by * small(x)
+    }
+
     // cell 画素四方の升ごとに、中の 4 点で一番奥の 1/z を near に入れる（空なら 0）。
     // 手前の細い物に合わせると、その後ろの霞が升の形に抜けて見える。drawn なら、奥行きの表のある行（人物などを描いた行）だけを求め直す
     pub fn farthest(&self, cell: usize, near: &mut Vec<f32>, drawn: bool) {

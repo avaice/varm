@@ -4,6 +4,7 @@ use crate::render::Draw;
 use alloc::vec::Vec;
 
 const PARTICLES: usize = 200;
+const GLARE: f32 = 0.9; // 爆発の光が、まわりを照らす秒数
 
 // 乱数
 pub struct Dice(pub u32);
@@ -59,11 +60,12 @@ pub struct Effects {
     pub dice: Dice,
     particles: Vec<Particle>,
     tracers: Vec<Tracer>,
+    blast: Option<(Vec3, f32)>, // 爆発した所と、それからの秒数
 }
 
 impl Effects {
     pub fn new(seed: u32) -> Effects {
-        Effects { dice: Dice(seed | 1), particles: Vec::with_capacity(PARTICLES), tracers: Vec::new() }
+        Effects { dice: Dice(seed | 1), particles: Vec::with_capacity(PARTICLES), tracers: Vec::new(), blast: None }
     }
 
     fn add(&mut self, particle: Particle) {
@@ -91,6 +93,7 @@ impl Effects {
             tracer.far += seconds * 170.0 / (tracer.to - tracer.from).length().max(0.1);
         }
         self.tracers.retain(|tracer| tracer.far < 1.0);
+        self.blast = self.blast.map(|(at, age)| (at, age + seconds)).filter(|(_, age)| *age < GLARE);
     }
 
     pub fn tracer(&mut self, from: Vec3, to: Vec3) {
@@ -120,6 +123,7 @@ impl Effects {
 
     pub fn explode(&mut self, at: Vec3) {
         self.particles.clear();
+        self.blast = Some((at + v3(0.0, 1.0, 0.0), 0.0));
         for i in 0..70 {
             let way = (self.any() + v3(0.0, 0.5, 0.0)) * 1.0;
             let fast = 3.0 + self.dice.part() * 9.0;
@@ -136,6 +140,10 @@ impl Effects {
     }
 
     pub fn draw(&self, renderer: &mut impl Draw, camera: &Camera) {
+        if let Some((at, age)) = self.blast {
+            let left = 1.0 - age / GLARE;
+            renderer.lamp(at, v3(90.0, 45.0, 14.0) * (left * left * left));
+        }
         for p in &self.particles {
             let left = 1.0 - p.age / p.life;
             match p.kind {

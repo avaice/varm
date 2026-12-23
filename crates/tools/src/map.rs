@@ -24,6 +24,8 @@ struct File {
     sites: Vec<Area>,
     #[serde(default)]
     links: Vec<Area>, // name は、となりのマップの名前
+    #[serde(default)]
+    steam: Vec<Steam>,
     solids: Vec<serde_json::Value>, // 何番目が間違っているかを言えるように、後で 1 つずつ読む
 }
 
@@ -44,6 +46,8 @@ struct SkyColors {
     cloud: Option<f32>, // 雲が空を覆う割合
     haze: Option<f32>,  // 1 m 進む間に、屋外の霞に当たって散る光の割合
     dust: Option<f32>,  // 屋内の埃の分
+    #[serde(default)]
+    snow: f32, // 降る雪の量。1 で本降り
 }
 
 #[derive(Deserialize)]
@@ -52,6 +56,15 @@ struct Area {
     name: String,
     min: Point,
     max: Point,
+}
+
+// 湯気の立つ所
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Steam {
+    min: Point,
+    max: Point,
+    haze: f32, // 1 m 進む間に、湯気に当たって散る光の割合
 }
 
 #[derive(Deserialize)]
@@ -196,6 +209,8 @@ fn build(file: File, materials: &Materials) -> Result<Level, String> {
     level.cloud = file.sky.cloud.unwrap_or(level.cloud);
     level.haze = file.sky.haze.unwrap_or(level.haze);
     level.dust = file.sky.dust.unwrap_or(level.dust);
+    level.snow = file.sky.snow;
+    level.steam = file.steam.iter().map(|steam| (vec(steam.min), vec(steam.max), steam.haze)).collect();
     if let Some(sun) = file.sun {
         if vec(sun.direction).length() < 1e-3 || sun.direction[1] <= 0.0 {
             return Err("sun.direction は、上（y が正）にある太陽への向きで書きます".into());

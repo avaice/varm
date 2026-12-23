@@ -8,7 +8,8 @@ use alloc::vec::Vec;
 use compression::deflate::Deflate;
 use compression::inflate::Format;
 
-const MAGIC: u32 = 0x3252_4941; // "AIR2"
+const MAGIC: u32 = 0x3352_4941; // "AIR3"
+pub const ROOF: f32 = 0.1;
 
 pub const COLUMNS: (usize, usize) = (33, 25); // 視線の格子の、横と縦の点の数。端の点は画面の端に当たる
 pub const SLICES: usize = 16; // 奥行きの区切りの数
@@ -25,6 +26,9 @@ pub struct Air {
     pub haze: f32, // 1 m 進む間に、霞や埃に当たって散る光の割合。場所ごとの濃さの違いは、升の明るさに含めてある。0 なら霞がない
     pub fade: f32, // 1 m 進む間に、奥の光が減る割合
     pub sun: Vec3, // 日なたの升に加わる光
+    pub snow: f32, // 降る雪の量。1 で本降り。0 なら降らない
+    pub roof: Vec<u8>, // 横と奥行きの升ごとの、空から見て一番高い所の、corner からの高さ（ROOF m を 1 とする）。雪は、これより下には降らない
+    pub steam: Vec<(Vec3, Vec3)>, // 湯気の立つ箱
     // 横、縦、奥行きの升の数と、升ごとの 日の当たる割合 << 24 | 赤 << 16 | 緑 << 8 | 青。色は、まわりから届く光の平均（light::encode した値）。
     // 2 つ目からは、升の一辺を倍にしたもの
     pub levels: Vec<([usize; 3], Vec<u32>)>,
@@ -34,7 +38,7 @@ impl Air {
     // マップのデータの後ろに付ける
     pub fn tail(&self) -> Vec<u8> {
         let mut data = Vec::new();
-        [self.corner, self.sun, v3(self.cell, self.haze, self.fade)].into_iter().flat_map(|v| [v.x, v.y, v.z]).for_each(|v| data.extend(v.to_le_bytes()));
+        [self.corner, self.sun, v3(self.cell, self.haze, self.fade), v3(self.snow, 0.0, 0.0)].into_iter().flat_map(|v| [v.x, v.y, v.z]).for_each(|v| data.extend(v.to_le_bytes()));
         data.push(self.levels.len() as u8);
         for (size, texels) in &self.levels {
             size.iter().for_each(|v| data.extend((*v as u16).to_le_bytes()));
@@ -47,6 +51,9 @@ impl Air {
                 }));
             }
         }
+        data.extend(&self.roof);
+        data.push(self.steam.len() as u8);
+        self.steam.iter().flat_map(|(min, max)| [min.x, min.y, min.z, max.x, max.y, max.z]).for_each(|v| data.extend(v.to_le_bytes()));
         let mut deflate = Deflate::new(Format::Zlib);
         deflate.feed(&data);
         let mut tail = deflate.finish();
@@ -61,9 +68,10 @@ impl Air {
             data = rest;
             Some(head)
         };
-        let reals: Vec<f32> = take(36)?.as_chunks::<4>().0.iter().map(|v| f32::from_le_bytes(*v)).collect();
-        let vec = |i: usize| v3(reals[i], reals[i + 1], reals[i + 2]);
-        let mut air = Air { corner: vec(0), sun: vec(3), cell: reals[6], haze: reals[7], fade: reals[8], levels: Vec::new() };
+        let reals = |data: &[u8]| -> Vec<f32> { data.as_chunks::<4>().0.iter().map(|v| f32::from_le_bytes(*v)).collect() };
+        let vec = |reals: &[f32]| v3(reals[0], reals[1], reals[2]);
+        let head = reals(take(48)?);
+        let mut air = Air { corner: vec(&head), sun: vec(&head[3..]), cell: head[6], haze: head[7], fade: head[8], snow: head[9], ..Air::default() };
         for _ in 0..take(1)?[0] {
             let sides = take(6)?;
             let size: [usize; 3] = core::array::from_fn(|i| u16::from_le_bytes([sides[i * 2], sides[i * 2 + 1]]) as usize);
@@ -79,7 +87,31 @@ impl Air {
             }
             air.levels.push((size, texels));
         }
+        air.roof = take(air.levels.first().map_or(0, |(size, _)| size[0] * size[2]))?.to_vec();
+        let count = take(1)?[0] as usize;
+        air.steam = reals(take(count * 24)?).chunks_exact(6).map(|v| (vec(v), vec(&v[3..]))).collect();
         (air.cell > 0.0).then_some(air)
+    }
+
+    // 升の番号。外なら None
+    fn place(&self, p: Vec3) -> Option<[usize; 3]> {
+        let size = self.levels.first()?.0;
+        let at = (p - self.corner) * (1.0 / self.cell) + v3(0.5, 0.5, 0.5);
+        let inside = at.x >= 0.0 && at.y >= 0.0 && at.z >= 0.0 && at.x < small(size[0]) && at.y < small(size[1]) && at.z < small(size[2]);
+        inside.then_some([at.x as usize, at.y as usize, at.z as usize])
+    }
+
+    // p の升から目に届く光。濃さが haze のときの、1 m 分の haze 倍になる前の値
+    pub fn seen(&self, p: Vec3) -> Option<Vec3> {
+        let [x, y, z] = self.place(p)?;
+        let (size, texels) = &self.levels[0];
+        let texel = texels[(z * size[1] + y) * size[0] + x];
+        Some(crate::light::unpack(texel & 0xFF_FFFF) + self.sun * (small((texel >> 24) as usize) * (1.0 / 255.0)))
+    }
+
+    // p に雪が降ってくるか
+    pub fn falls(&self, p: Vec3) -> bool {
+        self.place(p).is_some_and(|[x, _, z]| p.y - self.corner.y > small(self.roof[z * self.levels[0].0[0] + x] as usize) * ROOF)
     }
 
     pub fn clear(&self) -> bool {
@@ -312,7 +344,8 @@ mod tests {
     // 明るさの決まった空気。日の当たるのは x が 2 m より大きい側
     fn air() -> Air {
         let level = |size: [usize; 3]| (size, (0..size[0] * size[1] * size[2]).map(|i| if i % size[0] >= size[0] / 2 { 0xFF40_4040 } else { 0x0040_4040 }).collect());
-        Air { corner: v3(-2.0, 0.0, -2.0), cell: 0.5, haze: 0.05, fade: 0.02, sun: v3(1.0, 0.8, 0.6), levels: vec![level([16, 8, 12]), level([8, 4, 6])] }
+        let roof = (0..16 * 12).map(|i| if i % 16 < 8 { 30 } else { 0 }).collect();
+        Air { corner: v3(-2.0, 0.0, -2.0), cell: 0.5, haze: 0.05, fade: 0.02, sun: v3(1.0, 0.8, 0.6), snow: 1.0, roof, steam: vec![(v3(1.0, 2.0, 3.0), v3(4.0, 5.0, 6.0))], levels: vec![level([16, 8, 12]), level([8, 4, 6])] }
     }
 
     #[test]
@@ -321,8 +354,16 @@ mod tests {
         let data = [vec![1, 2, 3], air.tail()].concat();
         let (rest, read) = split(&data);
         assert_eq!(rest, [1, 2, 3]);
-        assert!(read.levels == air.levels && read.haze == air.haze && read.fade == air.fade && read.cell == air.cell);
+        assert!(read.levels == air.levels && read.roof == air.roof && read.steam == air.steam && read.snow == air.snow && read.haze == air.haze && read.fade == air.fade && read.cell == air.cell);
         assert_eq!(split(&[5; 40]).0, [5; 40]);
+    }
+
+    #[test]
+    fn snow_stays_out_of_the_roofed_side() {
+        let air = air();
+        assert!(!air.falls(v3(0.0, 1.0, 0.0)) && air.falls(v3(0.0, 3.4, 0.0)) && air.falls(v3(4.0, 1.0, 0.0)));
+        assert!(!air.falls(v3(40.0, 1.0, 0.0)) && air.seen(v3(0.0, -9.0, 0.0)).is_none());
+        assert!(air.seen(v3(4.0, 1.0, 0.0)).unwrap().x > air.seen(v3(0.0, 1.0, 0.0)).unwrap().x + 0.9);
     }
 
     #[test]

@@ -11,10 +11,11 @@ use crate::grenade::{self, Grenade, Smoke, Toss, Tossed};
 use crate::math::{Camera, Vec3, v3};
 use crate::mind::Mind;
 use crate::model::{Bone, Glow, Models};
+use crate::motes::{self, Motes};
 use crate::nav::{Nav, covered, sees, walled};
 use crate::player::{Input, Player, SPEED};
 use crate::radio::{Area, Radio, Say};
-use crate::render::Draw;
+use crate::render::{Draw, HALF_WIDTH};
 use crate::roster::{LUCK, PEOPLE, between, draft};
 use crate::scene::Scene;
 use crate::shade::{Limb, Shade};
@@ -45,6 +46,8 @@ pub const DEFUSE: f32 = 6.0;
 pub const SITE_REACH: f32 = 0.6;
 const ARM: f32 = 1.3; // 爆弾に手の届く距離
 const BLAST: f32 = 14.0;
+const FIRE: Vec3 = v3(2.6, 1.6, 0.75); // 撃った瞬間の火が、まわりを照らす強さ
+const CORNER: f32 = HALF_WIDTH * 1.3; // 画面の角までの傾き
 pub const HIT: f32 = 0.25; // 当たった印を出す秒数
 pub const BADGE: f32 = 2.4; // キルバッジを出す秒数
 const DYING: f32 = 2.0; // 倒れてから、味方の視点に移るまで
@@ -167,6 +170,7 @@ pub struct Game {
     pub phase: Phase,
     pub time: f32, // この段階の残り
     elapsed: f32, // 試合時計が止まっている間も表情は動く
+    motes: Motes,
     pub round: u32, // 0 から
     pub score: [u32; 2], // 陣営ごと
     pub won: (usize, Why), // 前のラウンドを取った陣営と、その理由
@@ -288,6 +292,7 @@ impl Game {
             phase: Phase::Ready,
             time: READY,
             elapsed: 0.0,
+            motes: Motes::new(),
             round: 0,
             score: [0, 0],
             won: (0, Why::Time),
@@ -1541,6 +1546,7 @@ impl Game {
                 }
             }
             renderer.meshes(&camera, workers);
+            self.drift(renderer, scene, &camera);
             return;
         }
         self.bomb_draw(renderer, scene, &camera);
@@ -1561,15 +1567,29 @@ impl Game {
             renderer.turn();
         }
         renderer.meshes(&camera, workers);
-        for actor in self.actors.iter().enumerate().filter(|(i, actor)| *i != self.watched && actor.flash > 0.0).map(|(_, actor)| actor) {
-            renderer.disc(&camera, actor.body.muzzle(), 0.16, v3(3.6, 2.2, 0.9), actor.flash / FLASH, true);
+        // 壁の向こうの明かりが、壁の明るさで分からないようにする
+        let seen = |at: Vec3| {
+            let way = at - camera.eye;
+            scene.trace(camera.eye, way.unit(), way.length()).is_none()
+        };
+        for (_, actor) in self.actors.iter().enumerate().filter(|(i, actor)| *i != self.watched && actor.flash > 0.0) {
+            let muzzle = actor.body.muzzle();
+            renderer.disc(&camera, muzzle, 0.16, v3(3.6, 2.2, 0.9), actor.flash / FLASH, true);
+            if seen(muzzle) {
+                renderer.lamp(muzzle, FIRE * (actor.flash / FLASH));
+            }
         }
         if let Bomb::Planted { at, left } = self.bomb {
             // 残りが少ないほど、速く光る
             if beep(left) {
-                renderer.disc(&camera, bomb_bone(at).place(v3(0.125, 0.175, 0.078)), 0.22, v3(3.8, 0.35, 0.12), 0.9, true);
+                let lamp = bomb_bone(at).place(v3(0.125, 0.175, 0.078));
+                renderer.disc(&camera, lamp, 0.22, v3(3.8, 0.35, 0.12), 0.9, true);
+                if seen(lamp) {
+                    renderer.lamp(lamp + v3(0.0, 0.1, 0.0), v3(0.16, 0.012, 0.005));
+                }
             }
         }
+        self.drift(renderer, scene, &camera);
         self.effects.draw(renderer, &camera);
         for grenade in &self.grenades {
             renderer.disc(&camera, grenade.at, 0.07, v3(0.05, 0.06, 0.05), 1.0, false);
@@ -1585,6 +1605,7 @@ impl Game {
         let (gun, actor) = (&art.guns[gun], &self.actors[self.watched]);
         let flash = actor.flash / FLASH;
         if flash > 0.0 {
+            renderer.lamp(camera.eye + camera.forward * 0.9 + camera.right * 0.11, FIRE * flash);
             let (unit, muzzle) = (gun.sprite.unit, gun.sprite.muzzle);
             renderer.flash((muzzle.0 / unit * zoom + shift.0, muzzle.1 / unit * zoom + shift.1), 0.17, self.flash_turn, flash);
         }
@@ -1601,6 +1622,15 @@ impl Game {
             let hand = (shift.0 - offset, shift.1 - offset * 0.65);
             renderer.held(&art.scratch, hand, zoom, &shine, 0);
         }
+    }
+
+    // 雪、埃、湯気
+    fn drift(&mut self, renderer: &mut impl Draw, scene: &Scene, camera: &Camera) {
+        for puff in motes::steam(&scene.air, camera, self.elapsed) {
+            renderer.disc(camera, puff.at, puff.radius, puff.color, puff.cover, false);
+        }
+        let wide = CORNER / self.zoom();
+        renderer.motes(camera, self.motes.gather(&scene.air, camera, wide, self.elapsed));
     }
 
     // 手に持った武器の番号と、画面の上でのずれと、大きさ。見えていなければ None

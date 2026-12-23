@@ -33,6 +33,11 @@ pub fn pack(color: Vec3) -> u32 {
     (encode(color.x) as u32) << 16 | (encode(color.y) as u32) << 8 | encode(color.z) as u32
 }
 
+pub fn unpack(color: u32) -> Vec3 {
+    let part = |shift: u32| decode((color >> shift) as u8);
+    v3(part(16), part(8), part(0))
+}
+
 // 空の色
 #[derive(Clone, Copy)]
 pub struct Sky {

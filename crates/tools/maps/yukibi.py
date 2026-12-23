@@ -561,7 +561,8 @@ put(None,42.64,31,3.66,4.55,.11,N,.09,"cedar")
 
 data = dict(
     sun=dict(direction=[-.61,.28,.61],color=[2.23,1.47,.89]),
-    sky=dict(horizon=[.48,.71,1.25],zenith=[.068,.165,.54],glow=[.84,.52,.29]),
+    sky=dict(horizon=[.48,.71,1.25],zenith=[.068,.165,.54],glow=[.84,.52,.29],snow=.7),
+    steam=[dict(min=[8.2,1.74,32],max=[10.6,3.8,34.7],haze=.10)],  # 湯槽
     areas=[dict(name="valley",min=[-.15,-1.45,-.15],max=[66.15,13,48.15]),
            dict(name="skyline",min=[-9,2.7,-9.6],max=[76.2,18,57])],
     spawns=dict(attack=[dict(at=[x,0,z],yaw=y) for x,z,y in

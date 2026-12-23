@@ -19,7 +19,7 @@ DOOR = 2.4         # 扉の高さ
 SLAB = 0.3         # 天井の厚さ
 
 m = Map("house")
-m.light(sun=None, horizon=(0.05, 0.05, 0.09), zenith=(0.02, 0.02, 0.05))
+m.light(sun=None, horizon=(0.05, 0.05, 0.09), zenith=(0.02, 0.02, 0.05), dust=0.012)
 
 # 名前: (x0, x1, z0, z1, 天井の高さ（None は屋根なし）, 壁, 床, 平面図の名前)
 ROOMS = {

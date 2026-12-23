@@ -29,6 +29,8 @@ pub struct Level {
     pub cloud: f32, // 雲が空を覆う割合
     pub haze: f32,  // 1 m 進む間に、屋外の霞に当たって散る光の割合
     pub dust: f32,  // 屋内の埃の分
+    pub snow: f32,  // 降る雪の量。1 で本降り
+    pub steam: Vec<(Vec3, Vec3, f32)>, // 湯気の立つ箱と、そこに足す霞の濃さ
     pub attack: Vec<Spawn>,
     pub defend: Vec<Spawn>,
     pub sites: Vec<(Vec3, Vec3)>,
@@ -58,6 +60,8 @@ impl Level {
             cloud: 0.36,
             haze: 0.003,
             dust: 0.006,
+            snow: 0.0,
+            steam: vec![],
             attack: Vec::new(),
             defend: Vec::new(),
             sites: Vec::new(),
