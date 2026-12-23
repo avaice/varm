@@ -1,5 +1,5 @@
 // マップのファイル（maps/*.json）。書き方は maps/FORMAT.md
-use crate::level::Level;
+use crate::level::{self, Level, Strand};
 use varm::light::Sky;
 use varm::math::{Vec3, v3};
 use varm::scene::{Link, MAX_LENGTH, Skin};
@@ -26,9 +26,13 @@ struct File {
     links: Vec<Area>, // name は、となりのマップの名前
     #[serde(default)]
     steam: Vec<Steam>,
+    #[serde(default)]
+    strings: Vec<Bulbs>,
     wear: Option<f32>, // 汚れとむらの強さ
     #[serde(default)]
     gloss: BTreeMap<String, f32>, // このマップでだけ、つやを変える材質
+    #[serde(default)]
+    light: BTreeMap<String, f32>, // このマップでだけ、光る強さを変える材質
     solids: Vec<serde_json::Value>, // 何番目が間違っているかを言えるように、後で 1 つずつ読む
 }
 
@@ -68,6 +72,42 @@ struct Steam {
     min: Point,
     max: Point,
     haze: f32, // 1 m 進む間に、湯気に当たって散る光の割合
+    #[serde(default = "yes")]
+    puffs: bool, // false なら、湯気は立たず、霞だけが漂う
+}
+
+fn yes() -> bool {
+    true
+}
+
+// 飾りの電球の列。折れ線（along）に沿って、同じ間隔で並べる。点が 1 つなら、そこに 1 つだけ置く
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Bulbs {
+    along: Vec<Point>,
+    #[serde(default)]
+    sag: f32, // 点と点の間の、真ん中のたるみ（m）
+    #[serde(default = "third")]
+    gap: f32, // 電球の間隔
+    radius: f32,
+    colors: Vec<Point>, // 順に使う
+    #[serde(default)]
+    power: f32, // 電球 1 つが、1 m 離れた白い面を照らす明るさ
+    #[serde(default)]
+    wink: f32, // またたきの深さ。0 なら点いたまま、1 なら消えるまで暗くなる
+    wire: Option<Wire>,
+}
+
+// 電球を付ける線
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Wire {
+    material: String,
+    radius: f32,
+}
+
+fn third() -> f32 {
+    0.3
 }
 
 #[derive(Deserialize)]
@@ -124,8 +164,22 @@ enum Shape {
         #[serde(default = "sixteen")]
         sides: usize,
     },
+    Cone {
+        material: String,
+        from: Point,
+        to: Point,
+        radius: f32,
+        #[serde(default)]
+        top: f32, // to の側の半径。0 なら尖る
+        #[serde(default = "sixteen")]
+        sides: usize,
+        #[serde(default)]
+        turn: f32, // 軸のまわりに回す角度（度）
+    },
+    Convex { material: String, points: Vec<Point>, faces: Vec<Vec<usize>> }, // faces は、面ごとの、角の points の番号
     Girder { material: String, from: Point, to: Point, width: f32, height: f32 },
     Lamp { material: String, center: Point, size: [f32; 2], color: Point },
+    Spot { material: String, center: Point, aim: Point, radius: f32, depth: f32, beam: f32, color: Point },
 }
 
 fn sixteen() -> usize {
@@ -144,6 +198,9 @@ pub struct Material {
     pub grain: Grain, // 近くで見たときの細かい凹凸の種類
     #[serde(default)]
     pub gloss: f32, // つや（0〜1）。磨いた床や水は、まわりが映り込む
+    #[serde(default)]
+    pub light: f32, // 自分で光る強さ。模様の白い所の明るさ
+    pub picture: Option<String>, // ほかの材質の絵を使うときの、その名前。同じ絵を、光らせたり光らせなかったりできる
 }
 
 #[derive(Deserialize, Clone, Copy, Default)]
@@ -212,13 +269,16 @@ fn build(file: File, materials: &Materials) -> Result<Level, String> {
     for (name, gloss) in &file.gloss {
         materials.get_mut(name).ok_or_else(|| format!("gloss: 材質 {name} はありません"))?.gloss = *gloss;
     }
+    for (name, light) in &file.light {
+        materials.get_mut(name).ok_or_else(|| format!("light: 材質 {name} はありません"))?.light = *light;
+    }
     let mut level = Level::new(materials, sky);
     level.cloud = file.sky.cloud.unwrap_or(level.cloud);
     level.haze = file.sky.haze.unwrap_or(level.haze);
     level.dust = file.sky.dust.unwrap_or(level.dust);
     level.snow = file.sky.snow;
     level.wear = file.wear.unwrap_or(level.wear);
-    level.steam = file.steam.iter().map(|steam| (vec(steam.min), vec(steam.max), steam.haze)).collect();
+    level.steam = file.steam.iter().map(|steam| level::Steam { min: vec(steam.min), max: vec(steam.max), haze: steam.haze, puffs: steam.puffs }).collect();
     if let Some(sun) = file.sun {
         if vec(sun.direction).length() < 1e-3 || sun.direction[1] <= 0.0 {
             return Err("sun.direction は、上（y が正）にある太陽への向きで書きます".into());
@@ -235,6 +295,9 @@ fn build(file: File, materials: &Materials) -> Result<Level, String> {
     }
     if let Some(part) = level.parts.iter().find(|part| part.face.width.max(part.face.height) > MAX_LENGTH) {
         return Err(format!("solids の中に、{MAX_LENGTH} m を超える面があります: {:?}", part.face.points));
+    }
+    for (i, bulbs) in file.strings.into_iter().enumerate() {
+        string(&mut level, bulbs).map_err(|e| format!("strings[{i}]: {e}"))?;
     }
     for site in &file.sites {
         level.sites.push(ordered(site.min, site.max).map_err(|e| format!("sites の {}: {e}", site.name))?);
@@ -257,6 +320,22 @@ fn build(file: File, materials: &Materials) -> Result<Level, String> {
     let spawns = |list: Vec<Spawn>| list.into_iter().map(|s| varm::scene::Spawn { at: vec(s.at), yaw: s.yaw.to_radians() }).collect();
     (level.attack, level.defend) = (spawns(file.spawns.attack), spawns(file.spawns.defend));
     Ok(level)
+}
+
+fn string(level: &mut Level, bulbs: Bulbs) -> Result<(), String> {
+    let Bulbs { along, sag, gap, radius, colors, power, wink, wire } = bulbs;
+    let bright = colors.iter().all(|color| color.iter().all(|v| *v >= 0.0) && color.iter().any(|v| *v > 0.0));
+    if along.is_empty() || colors.is_empty() || !bright || gap < 0.05 || !(0.005..=0.25).contains(&radius) || sag < 0.0 || !(0.0..=1.0).contains(&wink) {
+        return Err("along と colors は 1 つ以上、gap は 0.05 以上、radius は 0.005〜0.25、sag は 0 以上、wink は 0〜1 で書きます".into());
+    }
+    let wire = match wire {
+        Some(wire) if wire.radius > 0.0 => Some((level.material(&wire.material)?, wire.radius)),
+        Some(_) => return Err("wire の radius は正の数で書きます".into()),
+        None => None,
+    };
+    let [along, colors] = [along, colors].map(|list| list.into_iter().map(vec).collect());
+    level.string(&Strand { along, sag, gap, radius, colors, power, wink, wire });
+    Ok(())
 }
 
 fn add(level: &mut Level, shape: Shape) -> Result<(), String> {
@@ -318,6 +397,30 @@ fn add(level: &mut Level, shape: Shape) -> Result<(), String> {
             }
             level.prism((vec(from) + vec(to)) * 0.5, (vec(to) - vec(from)) * 0.5, radius, sides, material);
         }
+        Shape::Cone { material, from, to, radius, top, sides, turn } => {
+            let material = level.material(&material)?;
+            if !(3..=32).contains(&sides) || radius <= 0.0 || top < 0.0 || (vec(to) - vec(from)).length() < 1e-3 {
+                return Err("sides は 3〜32、radius は正の数、top は 0 以上で、from と to は離して書きます".into());
+            }
+            level.cone(vec(from), vec(to), [radius, top], sides, turn.to_radians(), material);
+        }
+        Shape::Convex { material, points, faces } => {
+            let material = level.material(&material)?;
+            let points: Vec<Vec3> = points.into_iter().map(vec).collect();
+            if faces.len() < 4 || faces.iter().any(|face| face.len() < 3 || face.iter().any(|i| *i >= points.len())) {
+                return Err("faces は 4 面以上で、どの面も points の番号を 3 つ以上並べて書きます".into());
+            }
+            for face in &faces {
+                let [a, b, c] = [0, 1, 2].map(|i| points[face[i]]);
+                let normal = (b - a).cross(c - a).unit();
+                let far = |p: Vec3| normal.dot(p - a);
+                let (low, high) = points.iter().fold((0.0f32, 0.0f32), |(low, high), p| (low.min(far(*p)), high.max(far(*p))));
+                if low < -2e-3 && high > 2e-3 || face.iter().any(|i| far(points[*i]).abs() > 2e-3) {
+                    return Err(format!("へこんでいるか、角が 1 つの平面に乗っていません: 面 {face:?}"));
+                }
+            }
+            level.polyhedron(faces.iter().map(|face| face.iter().map(|i| points[*i]).collect()).collect(), material);
+        }
         Shape::Girder { material, from, to, width, height } => {
             let material = level.material(&material)?;
             if (vec(to) - vec(from)).length() < 1e-3 || width < 0.05 || height < 0.06 {
@@ -332,6 +435,13 @@ fn add(level: &mut Level, shape: Shape) -> Result<(), String> {
             }
             level.lamp(vec(center), v3(size[0] * 0.5, 0.0, size[1] * 0.5), vec(color), material);
         }
+        Shape::Spot { material, center, aim, radius, depth, beam, color } => {
+            let material = level.material(&material)?;
+            if radius <= 0.0 || depth <= 0.0 || !(1.0..=80.0).contains(&beam) || (vec(aim) - vec(center)).length() < 0.1 {
+                return Err("radius と depth は正の数、beam は 1〜80（度）、aim は center から離して書きます".into());
+            }
+            level.spot(vec(center), vec(aim), (radius, depth), beam.to_radians(), vec(color), material);
+        }
     }
     Ok(())
 }
@@ -345,6 +455,7 @@ mod tests {
     use varm::sunlit::Caster;
     use varm::player::{Input, Player};
     use crate::pack::pack;
+    use crate::shine::Coat;
     use crate::trace::{Grid, Tracer};
     use varm::baked::{CELLS, cells};
     use varm::math::Camera;
@@ -358,8 +469,8 @@ mod tests {
                 "spawns": {{"attack": [{{"at": [1, 0, 1], "yaw": 0}}], "defend": []}}, "solids": [{solids}]}}"#
         );
         let materials = [
-            ("wall".to_string(), Material { size: 256, meters: Some(2.0), bump: 1.0, edge_tile: None, grain: Grain::None, gloss: 0.0 }),
-            ("panel".to_string(), Material { size: 256, meters: None, bump: 0.0, edge_tile: None, grain: Grain::None, gloss: 0.0 }),
+            ("wall".to_string(), Material { size: 256, meters: Some(2.0), bump: 1.0, edge_tile: None, grain: Grain::None, gloss: 0.0, light: 0.0, picture: None }),
+            ("panel".to_string(), Material { size: 256, meters: None, bump: 0.0, edge_tile: None, grain: Grain::None, gloss: 0.0, light: 0.0, picture: None }),
         ].into();
         build(serde_json::from_str(&text).map_err(|e| e.to_string())?, &materials)
     }
@@ -456,7 +567,7 @@ mod tests {
             {"type": "box", "material": "wall", "min": [0, 0, -1], "max": [9, 3, 0]}, {"type": "box", "material": "wall", "min": [0, 0, 9], "max": [9, 3, 10]}"#).unwrap();
         (level.sun, level.sunlight) = (v3(0.0, 1.0, 0.0), v3(4.0, 4.0, 4.0));
         level.areas = vec![(v3(0.0, 0.0, 0.0), v3(9.0, 3.0, 9.0))];
-        let tracer = Tracer::new(&level, vec![v3(0.5, 0.5, 0.5); 2]);
+        let tracer = Tracer::new(&level, vec![Coat { mean: v3(0.5, 0.5, 0.5), shine: None }; 2]);
         let air = crate::air::bake(&tracer, &tracer.glow(), 8);
         let (size, texels) = &air.levels[0];
         let at = |p: Vec3| {
@@ -596,7 +707,7 @@ mod tests {
     // level を、材質の反射率 white で焼いたもの
     fn baked(level: Level, white: f32, samples: usize) -> Scene {
         let (grids, air) = {
-            let tracer = Tracer::new(&level, vec![v3(white, white, white); 2]);
+            let tracer = Tracer::new(&level, vec![Coat { mean: v3(white, white, white), shine: None }; 2]);
             let glow = tracer.glow();
             (tracer.bake(&glow, samples), crate::air::bake(&tracer, &glow, 1))
         };

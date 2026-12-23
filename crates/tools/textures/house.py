@@ -373,39 +373,158 @@ def oak():
     save("hs_oak", img, m, 0.8)
 
 
-# バックバーの棚。黒いアクリルの 3 段に、瓶（琥珀、緑、透明）。下は冷蔵庫の扉（#88）
+# バックバーの棚。3 段に、瓶（琥珀、緑、透明）。棚の奥の板と棚板のふちが光り、瓶は後ろから照らされて透ける。
+# 下は灯りの入った冷蔵庫（#88）。
+# 反射する色 paint と、自分で光る明るさ emit（どちらも線形）を別々に描き、模様の色と光る強さの絵（.glow.png）に分ける
 def backbar():
-    n, m = 512, 2.6
-    px = n / m
-    img = fill(n, "#121214")
-    img = shade(img, grain(n, 131, 0.15))
+    n, m, light = 1024, 2.6, 5.0
+    big = n * 2
+    px = big / m
     g = np.random.default_rng(132)
-    shelves = [0.9, 1.5, 2.1]
-    for s in shelves:
-        top = int(n - (s + 0.03) * px)
-        img[top:top + int(0.03 * px), :] = rgb("#3a3b3f")
-        x = 2
-        while x < n - 10:
-            w = int(g.integers(14, 22))
-            h = int(g.choice([0.28, 0.32, 0.36, 0.24]) * px)
-            col = rgb(g.choice(["#b06a1f", "#7a3d12", "#2f6b3a", "#c7d0c4", "#8e2a2a", "#d9a441", "#405a7a"]))
-            b0 = top
-            img[b0 - h:b0, x:x + w] = col
-            img[b0 - h - int(0.06 * px):b0 - h, x + w // 3:x + 2 * w // 3] = col * 0.8
-            img[b0 - h - int(0.08 * px):b0 - h - int(0.06 * px), x + w // 3:x + 2 * w // 3] = rgb("#202020")
-            # ラベル
-            img[b0 - int(h * 0.6):b0 - int(h * 0.3), x + 2:x + w - 2] = rgb(g.choice(["#e8e1cf", "#1d1d1d", "#d8c68a"]))
-            x += w + int(g.integers(3, 8))
-    # 冷蔵庫（下 0.9 m）。ガラス戸の中に缶とビール瓶
-    low = int(n - 0.85 * px)
-    img[low:, :] = rgb("#1a1d20")
-    for k in range(0, n, n // 4):
-        img[low:, k:k + 4] = rgb("#7a7d80")
-    for s in (0.25, 0.55):
-        t = int(n - s * px)
-        for xx in range(6, n - 6, 10):
-            img[t - 30:t, xx:xx + 7] = rgb(g.choice(["#3a6b2a", "#7a4a12", "#c8c8c8", "#b82a2a"]))
-    save("hs_backbar", img, m, 0.3)
+    paint, emit = np.zeros((big, big, 3)), np.zeros((big, big, 3))
+    line = lambda c: (rgb(c) / 255) ** 2.2
+    yy = m - (np.arange(big) + 0.5) / px          # 床からの高さ
+    paint[:] = line("#17120f")
+    amber = np.array([1.0, 0.50, 0.15])
+    shelves = [(0.92, 1.50), (1.53, 2.08), (2.11, 2.60)]
+    for low, high in shelves:                     # 奥の板。棚板の灯りが下から上へ薄れる
+        rows = (yy >= low) & (yy < high)
+        h = (yy[rows] - low)[:, None]
+        side = 1 + 0.10 * np.sin((np.arange(big) + 0.5) / big * 2 * math.pi * 4)[None, :, None]    # 灯りの粒ごとのむら
+        emit[rows] = (amber * (0.025 + 1.25 * np.exp(-h / 0.07) + 0.20 * np.exp(-h / 0.22)))[:, None, :] * side
+        paint[rows] = line("#3a2617")
+    back = emit.copy()
+
+    def glass(cx, low, shape, tint, label, cap, wide, tall):
+        # shape: 高さ（0〜1）ごとの半幅（0〜1）
+        top, bottom = int((m - low - tall) * px), int((m - low) * px)
+        if top < 0:
+            top = 0
+        ys = np.arange(top, bottom)
+        t = (m - (ys + 0.5) / px - low) / tall
+        half = np.interp(t, [q[0] for q in shape], [q[1] for q in shape]) * wide * 0.5 * px
+        x0, x1 = int(cx - wide * 0.55 * px), int(cx + wide * 0.55 * px) + 1
+        xs = np.arange(x0, x1)
+        u = (xs[None, :] + 0.5 - cx) / np.maximum(half[:, None], 0.5)
+        inside = np.abs(u) < 1
+        round_ = np.sqrt(np.clip(1 - u * u, 0, 1))
+        at = np.ix_(ys, xs % big)
+        behind = back[at]
+        full = g.uniform(0.55, 0.95)              # 酒の残り
+        depth = np.where(t[:, None] < full * 0.72, 1.0, 0.35) * (0.35 + 0.65 * round_)
+        through = tint[None, None, :] ** (depth[..., None] * 1.25)
+        lens = 1.25 - 0.95 * np.abs(u) ** 3 + 0.35 * np.exp(-(u / 0.3) ** 2)
+        e = behind * through * np.clip(lens, 0.05, 2)[..., None]
+        streak = np.exp(-((u + 0.58) / 0.07) ** 2) * 0.16 + np.exp(-((u - 0.72) / 0.05) ** 2) * 0.07
+        e = e + streak[..., None] * np.array([1.0, 0.86, 0.7])
+        p_ = np.broadcast_to(tint * 0.10 + 0.01, e.shape).copy()
+        if label:
+            color, ink, lo, hi = label
+            on = (t[:, None] > lo) & (t[:, None] < hi) & (np.abs(u) < 0.9)
+            v = (t[:, None] - lo) / (hi - lo)
+            band = ((np.abs(v - 0.62) < 0.10) & (np.abs(u) < 0.62)) | ((np.abs(v - 0.36) < 0.035) & (np.abs(u) < 0.48)) | ((np.abs(v - 0.24) < 0.03) & (np.abs(u) < 0.4)) \
+                | (np.abs(v - 0.05) < 0.022) | (np.abs(v - 0.95) < 0.022)
+            face = np.where(band[..., None], line(ink), line(color)) * (0.35 + 0.65 * round_)[..., None]
+            e = np.where(on[..., None], face * 0.34, e)
+            p_ = np.where(on[..., None], face, p_)
+        caps = t[:, None] > 0.915
+        e = np.where(caps[..., None], line(cap) * (0.05 + 0.45 * np.exp(-((u + 0.45) / 0.18) ** 2))[..., None], e)
+        p_ = np.where(caps[..., None], np.broadcast_to(line(cap), p_.shape), p_)
+        emit[at] = np.where(inside[..., None], e, emit[at])
+        paint[at] = np.where(inside[..., None], p_, paint[at])
+
+    whisky = [(0, 0.96), (0.04, 1), (0.55, 1), (0.66, 0.82), (0.72, 0.36), (0.9, 0.30), (0.915, 0.42), (1, 0.42)]
+    wine = [(0, 0.97), (0.03, 1), (0.52, 1), (0.64, 0.8), (0.74, 0.40), (0.93, 0.36), (1, 0.38)]
+    straight = [(0, 0.98), (0.03, 1), (0.66, 1), (0.74, 0.7), (0.78, 0.38), (0.9, 0.34), (0.915, 0.44), (1, 0.44)]
+    round_one = [(0, 0.6), (0.08, 0.86), (0.25, 1), (0.42, 0.94), (0.56, 0.6), (0.64, 0.28), (0.9, 0.24), (0.915, 0.4), (1, 0.4)]
+    papers = [("#e9dfc6", "#3a2416"), ("#17130f", "#c9a45a"), ("#d9c48a", "#4a1512"), ("#8e1f22", "#eadcb8"), ("#f0ece2", "#20385c"), ("#23402c", "#d8c58c")]
+    tints = [((0.86, 0.36, 0.07), 9), ((0.62, 0.17, 0.03), 5), ((0.90, 0.92, 0.90), 5), ((0.16, 0.48, 0.13), 3), ((0.12, 0.36, 0.85), 2), ((0.72, 0.05, 0.05), 2), ((0.92, 0.66, 0.20), 3)]
+    weight = np.array([w for _, w in tints], dtype=float)
+    for low, high in shelves:
+        x = g.uniform(0, 0.03)
+        while x < m - 0.05:
+            kind = int(g.integers(0, 4))
+            tint = np.array(tints[int(g.choice(len(tints), p=weight / weight.sum()))][0])
+            wide = float(g.uniform(0.078, 0.10) if kind == 0 else g.uniform(0.070, 0.080) if kind == 1 else g.uniform(0.068, 0.085) if kind == 2 else g.uniform(0.10, 0.125))
+            tall = min(float((0.27, 0.32, 0.30, 0.25)[kind] * g.uniform(0.92, 1.12)), high - low - 0.09)
+            same = int(g.choice([1, 1, 2, 2, 3]))      # 同じ銘柄を並べる
+            label = None if g.random() < 0.1 else (*papers[int(g.integers(0, len(papers)))], float(g.uniform(0.14, 0.2)), float(g.uniform(0.42, 0.52)))
+            if kind == 3 and label:
+                label = (label[0], label[1], 0.18, 0.40)
+            cap = str(g.choice(["#1b1a1a", "#b98f3c", "#8b1d1d", "#8f969c", "#2a2018"]))
+            for _ in range(same):
+                if x + wide > m - 0.005:
+                    break
+                glass((x + wide * 0.5) * px, low, (whisky, wine, straight, round_one)[kind], tint, label, cap, wide, tall)
+                x += wide + float(g.uniform(0.004, 0.014))
+            x += float(g.uniform(0.0, 0.03))
+            if x > m - 0.07:
+                break
+    for low, _ in shelves:                         # 光る棚板のふち
+        rows = (yy < low) & (yy >= low - 0.03)
+        emit[rows], paint[rows] = np.array([1.0, 0.62, 0.27]) * 3.4, line("#e8d2b0")
+        under = (yy < low - 0.03) & (yy >= low - 0.12)      # 棚板の下は陰
+        emit[under] *= (0.25 + 0.75 * np.clip((low - 0.03 - yy[under]) / 0.09, 0, 1))[:, None, None]
+    # 冷蔵庫。0.65 m ごとの扉。中は上の白い管で照らされる
+    rows = yy < 0.86
+    emit[rows], paint[rows] = 0, line("#1d2023")
+    cool = np.array([0.80, 0.94, 1.0])
+    xx = (np.arange(big) + 0.5) / px
+    door = 0.65
+    for d in range(4):
+        x0, x1 = d * door + 0.035, (d + 1) * door - 0.035
+        cols = np.where((xx >= x0) & (xx < x1))[0]
+        for deck, (low, high) in enumerate(((0.10, 0.44), (0.46, 0.80))):
+            r = np.where((yy >= low) & (yy < high))[0]
+            fall = 0.12 + 1.0 * np.exp(-(0.80 - yy[r]) / 0.17)
+            emit[np.ix_(r, cols)] = (fall[:, None] * 0.26)[..., None] * cool
+            paint[np.ix_(r, cols)] = line("#59646a")
+            x = x0 + 0.012
+            can = deck == 1
+            while x < x1 - 0.062:
+                wide, tall = (0.060, 0.155) if can else (0.058, 0.215)
+                color = line(str(g.choice(["#c23a2c", "#d8d9d6", "#2f6f45", "#d9a02c", "#24508e", "#7a4312"] if can else ["#5a2c0c", "#234f2b", "#5a2c0c", "#c9b36a"])))
+                for _ in range(int(g.integers(1, 4))):
+                    if x + wide > x1 - 0.006:
+                        break
+                    ys = np.where((yy >= low + 0.012) & (yy < low + 0.012 + tall))[0]
+                    xs = np.arange(int(x * px), int((x + wide) * px))
+                    t = (yy[ys] - low - 0.012) / tall
+                    half = np.ones_like(t) if can else np.interp(t, [0, 0.55, 0.72, 0.95, 1], [1, 1, 0.42, 0.36, 0.40])
+                    if can:
+                        half = np.where((t < 0.04) | (t > 0.95), 0.88, 1.0)
+                    u = ((xs + 0.5) / px - x - wide / 2)[None, :] / (wide / 2 * half[:, None])
+                    inside = np.abs(u) < 1
+                    k = 0.30 + 0.70 * np.sqrt(np.clip(1 - u * u, 0, 1)) + 0.5 * np.exp(-((u + 0.45) / 0.14) ** 2)
+                    skin = np.broadcast_to(color, (len(ys), len(xs), 3)).copy()
+                    if can:
+                        skin[(t < 0.05) | (t > 0.94)] = line("#c4c8ca")
+                        skin[(np.abs(t - 0.5) < 0.12)] = skin[(np.abs(t - 0.5) < 0.12)] * 0.4 + line("#f2efe6") * 0.6
+                    else:
+                        skin[(t > 0.16) & (t < 0.42)] = line("#e6dcc0")
+                        skin[t > 0.95] = line("#caa24a")
+                    lamp_ = (0.34 + 1.1 * np.exp(-(0.80 - yy[ys]) / 0.2))[:, None, None] * cool
+                    at = np.ix_(ys, xs)
+                    emit[at] = np.where(inside[..., None], skin * k[..., None] * lamp_, emit[at])
+                    paint[at] = np.where(inside[..., None], skin, paint[at])
+                    x += wide + 0.004
+                x += 0.006
+        r = np.where((yy >= 0.775) & (yy < 0.80))[0]        # 扉の上の管
+        emit[np.ix_(r, cols)] = cool * 2.4
+        paint[np.ix_(r, cols)] = 0.8
+        r = np.where((yy >= 0.30) & (yy < 0.62))[0]         # 取っ手
+        c = np.where(np.abs(xx - x1 - 0.012) < 0.008)[0]
+        paint[np.ix_(r, c)] = line("#b9bec2")
+    rows = (yy >= 0.86) & (yy < 0.89)                        # 天板
+    paint[rows], emit[rows] = line("#9aa1a6"), 0
+    small = lambda a: a.reshape(n, 2, n, 2, -1).mean(axis=(1, 3))
+    paint, emit = small(paint), small(emit)
+    room = 0.3                                               # バーの中の明るさの目安
+    mask = np.clip(emit.max(axis=2) / (light * 0.8), 0, 1)
+    color = (paint * room + emit) / (room + light * mask)[..., None]
+    save("hs_backbar", np.clip(color, 0, 1) ** (1 / 2.2) * 255, m, 0)
+    Image.fromarray((mask * 255 + 0.5).astype(np.uint8)).save(os.path.join(HERE, "hs_backbar.glow.png"), optimize=True)
+    MATERIALS["hs_backbar"]["light"] = light
 
 
 # ソファ。濃い赤のビロード（参考画像のメザニンのソファ席）
@@ -893,6 +1012,8 @@ def write_materials():
     body = [l for l in lines[1:-1] if l.strip()]
     names = {json.loads("{" + l.rstrip(",") + "}").popitem()[0]: i for i, l in enumerate(body)}
     for name, value in MATERIALS.items():
+        if name in names:  # 手で足した項目（光る強さなど）は残す
+            value = json.loads("{" + body[names[name]].rstrip(",") + "}")[name] | value
         line = f'  "{name}": {json.dumps(value, separators=(",", ":"))}'
         if name in names:
             body[names[name]] = line

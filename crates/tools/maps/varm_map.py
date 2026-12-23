@@ -38,7 +38,10 @@ class Map:
         self.sites = []
         self.links = []
         self.steam = []
+        self.strings = []  # 飾りの電球
         self.wear = None  # 汚れの濃さ
+        self.gloss = {}  # このマップでだけ変えるつや {材質: 値}
+        self.shine = {}  # このマップでだけ変える、材質が自分で光る強さ {材質: 値}
         self.solids = []
         self.notes = []  # 平面図に書く文字 (文字, x, z)
         self.routes = []  # 平面図に書く道 (側, [(x, z), ...])
@@ -102,11 +105,35 @@ class Map:
     def cylinder(self, material, start, end, radius, sides=12):
         self.solids.append({"type": "cylinder", "material": material, "from": [r(v) for v in start], "to": [r(v) for v in end], "radius": r(radius), "sides": sides})
 
+    # 角の立った円錐（木の枝の段、傘など）。top は end の側の半径で、0 なら尖る。turn は軸のまわりに回す角度
+    def cone(self, material, start, end, radius, top=0.0, sides=12, turn=0.0):
+        self.solids.append({"type": "cone", "material": material, "from": [r(v) for v in start], "to": [r(v) for v in end], "radius": r(radius), "top": r(top), "sides": sides, "turn": r(turn)})
+
+    # へこみのない立体。faces は、面ごとの、角の points の番号（回る向きはどちらでもよい）
+    def convex(self, material, points, faces):
+        self.solids.append({"type": "convex", "material": material, "points": [[r(v) for v in p] for p in points], "faces": [list(f) for f in faces]})
+
     def girder(self, material, start, end, width=0.2, height=0.3):
         self.solids.append({"type": "girder", "material": material, "from": [r(v) for v in start], "to": [r(v) for v in end], "width": r(width), "height": r(height)})
 
     def lamp(self, center, size=(1.2, 0.2), color=(15, 16, 17), material="steel"):
         self.solids.append({"type": "lamp", "material": material, "center": [r(v) for v in center], "size": [r(v) for v in size], "color": list(color)})
+
+    # 1 点（aim）をねらう丸い照明（舞台の灯り、天井に埋めた灯り）。center は光る面の中心、depth は後ろの筒の長さ、
+    # beam は光の筋の中心から端までの角度（度）
+    def spot(self, center, aim, color, radius=0.12, beam=14, depth=0.3, material="steel"):
+        self.solids.append({"type": "spot", "material": material, "center": [r(v) for v in center], "aim": [r(v) for v in aim],
+                            "radius": r(radius), "depth": r(depth), "beam": beam, "color": list(color)})
+
+    # 飾りの電球の列。points の折れ線に沿って gap おきに並べる（点が 1 つなら、そこに 1 つだけ）。当たり判定はない。
+    # sag は点と点の間の真ん中のたるみ、power は電球 1 つが 1 m 先の白い面を照らす明るさ（0 なら照らさない）、
+    # wink はまたたきの深さ（0〜1）、wire は電球を付ける線の (材質, 半径)
+    def string(self, points, colors, gap=0.3, radius=0.02, sag=0.0, power=0.0, wink=0.2, wire=None):
+        string = {"along": [[r(v) for v in p] for p in points], "gap": r(gap), "radius": radius, "colors": [list(c) for c in colors]}
+        string.update({k: v for k, v in (("sag", sag), ("power", power), ("wink", wink)) if v})
+        if wire:
+            string["wire"] = {"material": wire[0], "radius": wire[1]}
+        self.strings.append(string)
 
     # 絵を 1 面だけに貼る板（看板、ポスター、扉、自販機の顔など）。ほかの 5 面は frame。
     # at は板の正面の中心、facing は正面が向く方。壁に付けるときは back で壁から少し離す
@@ -145,11 +172,17 @@ class Map:
         data["sky"] = self.sky
         if self.wear is not None:
             data["wear"] = self.wear
+        if self.gloss:
+            data["gloss"] = self.gloss
+        if self.shine:
+            data["light"] = self.shine
         data.update({"areas": self.areas, "spawns": self.spawns, "sites": self.sites})
         if self.links:
             data["links"] = self.links
         if self.steam:
             data["steam"] = self.steam
+        if self.strings:
+            data["strings"] = self.strings
         data["solids"] = self.solids
         return data
 

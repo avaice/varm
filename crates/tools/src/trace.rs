@@ -1,6 +1,7 @@
 // 光を焼く。面の上の点ごとに、太陽・照明・空・照り返しの光を集める
 use crate::bvh::{Ray, Tree};
 use crate::level::{Level, Part};
+use crate::shine::{Coat, Pieces};
 use varm::baked::{CELLS, cells};
 use varm::light::{BASIS, SPREAD};
 use varm::math::{Vec3, v3};
@@ -43,7 +44,8 @@ fn tangents(n: Vec3) -> (Vec3, Vec3) {
 
 pub struct Tracer<'a> {
     pub(crate) level: &'a Level,
-    albedo: Vec<Vec3>, // 材質ごとの平均の反射率
+    pub(crate) coats: Vec<Coat>, // 材質ごとの色
+    pub(crate) pieces: Pieces, // 光る材質の面と、飾りの電球
     first: Vec<usize>, // 立体ごとの、最初の面の番号
     tree: Tree,
 }
@@ -70,12 +72,12 @@ fn enter(solid: &Solid, from: Vec3, dir: Vec3, limit: f32) -> Option<(f32, usize
 }
 
 impl<'a> Tracer<'a> {
-    pub fn new(level: &'a Level, albedo: Vec<Vec3>) -> Self {
+    pub fn new(level: &'a Level, coats: Vec<Coat>) -> Self {
         let mut first = vec![usize::MAX; level.solids.len()];
         for (i, part) in level.parts.iter().enumerate() {
             first[part.solid] = first[part.solid].min(i);
         }
-        Tracer { level, albedo, first, tree: Tree::new(&level.solids) }
+        Tracer { level, pieces: Pieces::new(level, &coats), coats, first, tree: Tree::new(&level.solids) }
     }
 
     // 一番近い面までの距離と、その番号
@@ -146,8 +148,7 @@ impl<'a> Tracer<'a> {
         let way = target - p;
         let distance = way.length();
         let dir = way * (1.0 / distance);
-        let area = lamp.a.length() * lamp.b.length() * 4.0;
-        let color = lamp.color * (dir.y * area / (distance * distance).max(0.05) / std::f32::consts::PI * 6.0);
+        let color = lamp.color * (lamp.spread(-dir) * lamp.area() / (distance * distance).max(0.05) / std::f32::consts::PI * 6.0);
         (color.x.max(color.y).max(color.z) > DIM && n.dot(dir) > 0.0).then_some((dir, color, distance - 0.01))
     }
 
@@ -157,9 +158,12 @@ impl<'a> Tracer<'a> {
         let lamps = self.level.lamps.iter().enumerate().filter(|(_, lamp)| {
             let (way, size) = (lamp.center - center, lamp.a.length() + lamp.b.length());
             let near = (way.length() - radius - size).max(0.0);
-            let area = lamp.a.length() * lamp.b.length() * 4.0;
-            let most = lamp.color.x.max(lamp.color.y).max(lamp.color.z) * area / (near * near).max(0.05) / std::f32::consts::PI * 6.0;
-            most > DIM && way.y + radius + size > 0.0 && normal.is_none_or(|n| n.dot(way) + radius + size > 0.0)
+            let most = lamp.color.x.max(lamp.color.y).max(lamp.color.z) * lamp.area() / (near * near).max(0.05) / std::f32::consts::PI * 6.0;
+            // 照明の前にあるか。筋の細い照明は、筋の近くだけ
+            let along = radius + size - way.dot(lamp.aim);
+            let aside = (way + lamp.aim * -way.dot(lamp.aim)).length();
+            let lit = along > 0.0 && (lamp.beam <= 0.0 || aside < along * lamp.beam.tan() + radius + size);
+            most > DIM && lit && normal.is_none_or(|n| n.dot(way) + radius + size > 0.0)
         });
         sun.then_some(0).into_iter().chain(lamps.map(|(i, _)| i + 1)).collect()
     }
@@ -209,6 +213,7 @@ impl<'a> Tracer<'a> {
             }
             let mut sum = Vec3::default();
             self.direct(&self.lights(p, 0.0, Some(n)), p, n, &mut seed(*spot), |dir, color| sum = sum + color * n.dot(dir));
+            self.beams(p, Some(n), |dir, color| sum = sum + color * n.dot(dir));
             Some(sum)
         });
         let places: Vec<Option<(Vec3, Vec3)>> = spots.iter().zip(&direct).map(|(spot, light)| light.map(|_| (place(*spot), self.level.parts[spot.0].face.normal))).collect();
@@ -248,12 +253,12 @@ impl<'a> Tracer<'a> {
         self.light(glows, p, dir, self.hit(p, dir))
     }
 
-    // p から dir の方の、hit の所の明るさ
+    // p から dir の方の、hit の所の明るさ。光る材質が自分で出す光は、beams が別に集める
     pub(crate) fn light(&self, glows: &[Glow], p: Vec3, dir: Vec3, hit: Option<(f32, usize)>) -> Vec3 {
         let Some((t, index)) = hit else { return self.level.sky.color(dir, v3(0.0, -1.0, 0.0)) };
         let face = &self.level.parts[index].face;
         let at = p + dir * t - face.origin;
-        self.albedo[face.texture] * glows[index].at(at.dot(face.s) / face.width, at.dot(face.t) / face.height)
+        self.coats[face.texture].mean * glows[index].at(at.dot(face.s) / face.width, at.dot(face.t) / face.height)
     }
 
     // 面の上の点。少し内側に寄せる
@@ -338,6 +343,7 @@ impl<'a> Tracer<'a> {
                 sum.add(n, &axes, dir, self.seen(glows, p, dir) * (1.0 / n.dot(dir).max(0.08) / count as f32));
             }
         });
+        self.beams(p, Some(n), |dir, color| sum.add(n, &axes, dir, color));
         sum.settle()
     }
 

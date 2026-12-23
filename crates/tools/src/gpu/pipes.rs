@@ -42,6 +42,7 @@ pub(super) struct Context {
     pub skies: [w::RenderPipeline; 2],
     pub people: [[w::RenderPipeline; 2]; 2], // 中の 2 つは、右回りの面が表のものと、左回りの面が表のもの
     pub strokes: [w::RenderPipeline; 5], // effects::Kind の順
+    pub glint: w::RenderPipeline, // 床に映る電球
     pub hand: w::RenderPipeline,
     pub washes: [w::RenderPipeline; 6], // Wash の順
     pub expose: w::ComputePipeline,
@@ -209,6 +210,11 @@ impl Context {
             skies: [sky_plan("sky", &both, SAMPLES), sky_plan("mirrored_sky", &one, 1)],
             people: [body_plan("painted", &both, SAMPLES), body_plan("mirrored", &one, 1)],
             strokes: [("stroke", "blot"), ("mote", "blot"), ("stroke", "trail"), ("stroke", "flash"), ("stroke", "smoke")].map(|(vertex, fragment)| stroke(vertex, fragment, &shared, keep)),
+            // 3 乗根の明るさどうしは足せないので、明るい方を取る
+            glint: {
+                let most = w::BlendComponent { src_factor: w::BlendFactor::One, dst_factor: w::BlendFactor::One, operation: w::BlendOperation::Max };
+                pipeline(&device, Plan { module: &effects, enter: ["glint", "sparkle"], groups: &shared, buffers: &[], targets: &[(COLOR, blend(most, most))], depth: Some((false, 1)), front: None })
+            },
             hand: stroke("hand", "held", &[&effect, &grip], hide),
             washes: [
                 wash("blur", &one),

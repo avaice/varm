@@ -1,5 +1,6 @@
 // 模様の画像（textures/<材質>.jpg か .png）を読む
 use crate::map::Material;
+use crate::shine::{Coat, SIDE, Shine};
 use varm::math::{Vec3, v3};
 use varm::scene::{Skin, Texture};
 use std::path::Path;
@@ -34,9 +35,9 @@ fn decode(path: &Path, (wide, tall): (usize, usize)) -> Result<Vec<Vec3>, String
     }).collect())
 }
 
-// 横と縦が (wide, tall) 画素の模様と、その平均の反射率（照り返しの計算に使う）
-pub fn load(folder: &Path, name: &str, material: &Material, (wide, tall): (usize, usize)) -> Result<(Texture, Vec3), String> {
-    let mut colors = read(folder, name, (wide, tall))?;
+// 横と縦が (wide, tall) 画素の模様と、光の計算に使う色
+pub fn load(folder: &Path, name: &str, material: &Material, (wide, tall): (usize, usize)) -> Result<(Texture, Coat), String> {
+    let mut colors = read(folder, material.picture.as_deref().unwrap_or(name), (wide, tall))?;
     // 世界座標で貼った床を隣の下地とつなぐ。凹凸と照り返しも合成後に計算する。
     if let Some(tile) = &material.edge_tile {
         let half = wide / 2;
@@ -52,14 +53,22 @@ pub fn load(folder: &Path, name: &str, material: &Material, (wide, tall): (usize
             *color = ground + (*color - ground) * weight;
         }
     }
+    let shine = if material.light > 0.0 {
+        // <名前>.glow.png があれば、その白い所だけが光る
+        let mask = folder.join(format!("{name}.glow.png"));
+        let mask = mask.exists().then(|| decode(&mask, (SIDE, SIDE)).map_err(|e| format!("{}: {e}", mask.display()))).transpose()?;
+        Some(Shine::new(material.light, &colors, (wide, tall), mask.map(|mask| mask.iter().map(|part| part.x).collect())))
+    } else {
+        None
+    };
     let sum = colors.iter().fold(Vec3::default(), |sum, c| sum + *c);
     let bytes = colors.iter().map(|c| [c.x, c.y, c.z].map(|v| (v.clamp(0.0, 1.0).cbrt() * 255.0 + 0.5) as u8));
-    Ok((Texture::new((wide, tall), material.bump, material.skin(), bytes), sum * (1.0 / (wide * tall) as f32)))
+    Ok((Texture::new((wide, tall), material.bump, material.skin(), bytes), Coat { mean: sum * (1.0 / (wide * tall) as f32), shine }))
 }
 
 // 光っている面に貼る、真っ白な模様
-pub fn white() -> (Texture, Vec3) {
-    (Texture::new((1, 1), 1.0, Skin::default(), [[255; 3]].into_iter()), v3(1.0, 1.0, 1.0))
+pub fn white() -> (Texture, Coat) {
+    (Texture::new((1, 1), 1.0, Skin::default(), [[255; 3]].into_iter()), Coat { mean: v3(1.0, 1.0, 1.0), shine: None })
 }
 
 // 模様の色を、JPEG と PNG の小さい方にする。文字や無地は PNG の方が小さくて、にじまない

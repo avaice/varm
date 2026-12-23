@@ -12,6 +12,7 @@ pub mod speaker;
 #[cfg(all(windows, feature = "desktop"))]
 #[path = "speaker_windows.rs"]
 pub mod speaker;
+pub mod shine;
 pub mod texture;
 pub mod threads;
 pub mod trace;

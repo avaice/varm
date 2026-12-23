@@ -27,28 +27,30 @@ fn bake() -> Result<(), String> {
         _ => return Err("bake <マップ.json> <出力.bin> [--samples 数]".into()),
     };
     let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("textures");
-    let level = map::load(Path::new(input), &map::materials(&folder.join("materials.json"))?)?;
-    let (textures, albedo) = (0..level.used.len()).map(|i| match level.settings(i) {
+    let mut level = map::load(Path::new(input), &map::materials(&folder.join("materials.json"))?)?;
+    let (textures, coats) = (0..level.used.len()).map(|i| match level.settings(i) {
         Some(material) => texture::load(&folder, &level.used[i], material, level.shape(i, material.size)),
         None => Ok(texture::white()),
     }).collect::<Result<Vec<_>, _>>()?.into_iter().unzip();
     if only {
         let old = std::fs::read(out).map_err(|e| format!("{out}: {e}"))?;
         let scene = Scene::read(&old).ok_or(format!("{out}: 読めません"))?;
-        let tracer = Tracer::new(&level, albedo);
+        let tracer = Tracer::new(&level, coats);
         let air = air::bake(&tracer, &tracer.glow(), samples);
         let data = [varm::air::cut(&old), &air.tail(), &dome::tail(&scene.dome)].concat();
         println!("{out}: 空気 {:?} 升（{:.2} m）、{} KB", air.levels[0].0, air.cell, air.tail().len() / 1024);
         return std::fs::write(out, data).map_err(|e| e.to_string());
     }
     let sky = clouds::picture(&clouds::weather(&level, Path::new(input)), samples < 24);
-    let tracer = Tracer::new(&level, albedo);
+    let tracer = Tracer::new(&level, coats);
 
     stage(0.0, GLOW_PART);
     let glows = tracer.glow();
     stage(GLOW_PART, LIGHT_PART);
-    let grids = tracer.bake(&glows, samples);
-    let worn = tracer.wear(&grids);
+    let mut grids = tracer.bake(&glows, samples);
+    let mut worn = tracer.wear(&grids);
+    tracer.kindle(&mut grids);
+    tracer.kindle(&mut worn);
     stage(LIGHT_PART, AIR_PART);
     let air = air::bake(&tracer, &glows, samples);
 
@@ -63,6 +65,7 @@ fn bake() -> Result<(), String> {
     if faces.len() > MAX_FACES {
         return Err(format!("面が多すぎます（{}。{MAX_FACES} まで）", faces.len()));
     }
+    level.solids.truncate(level.solids.len() - level.loose);
     let mut scene = Scene { sun: level.sun, sky: level.sky, attack: level.attack, defend: level.defend, sites: level.sites, links: level.links, textures, faces, solids: level.solids, blocks, points, vis: Vis::default(), index: Default::default(), sunlit: Default::default(), minimap: None, dome: vec![], air: air.into() };
     stage(AIR_PART, 1.0);
     scene.vis = vis::bake(&scene, &solids);

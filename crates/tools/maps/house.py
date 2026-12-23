@@ -7,6 +7,7 @@
 #
 # 部屋は長方形で並べ、壁は部屋ごとに内側へ 0.15 m の内張りとして立てる。隣どうしの内張りが背中合わせで 0.3 m の壁になり、
 # 両側がそれぞれの部屋の材質になる。部屋のない所は誰も見ないので、areas に入れず、面も残らない
+import math
 import os
 import sys
 
@@ -19,8 +20,10 @@ DOOR = 2.4         # 扉の高さ
 SLAB = 0.3         # 天井の厚さ
 
 m = Map("house")
-m.light(sun=None, horizon=(0.05, 0.05, 0.09), zenith=(0.02, 0.02, 0.05), dust=0.012)
+m.light(sun=None, horizon=(0.05, 0.05, 0.09), zenith=(0.02, 0.02, 0.05), haze=0.0008, dust=0.0025)
 m.wear = 0.6
+m.gloss = {"hs_asphalt": 0.32, "hs_paving": 0.24}   # 雨上がりの通り。ネオンと街灯が路面に映る
+m.steam = [dict(min=[-30, 0, 25], max=[-12, 8, 45], haze=0.009, puffs=False)]   # メインフロアの霞（フォグマシン）。灯りの筋が見える
 
 # 名前: (x0, x1, z0, z1, 天井の高さ（None は屋根なし）, 壁, 床, 平面図の名前)
 ROOMS = {
@@ -293,8 +296,9 @@ for xa, xb in ((-11, -7.4), (6.4, 10.0)):
     m.box("hl_glass", (xa + 0.1, xb - 0.1), (0.1, 2.3), (-1.0, -0.95))
     for x in (xa, xb - 0.12):
         m.box("hs_galv", (x, x + 0.12), (0, 2.5), (-3.9, -0.9))
-    m.sign("hs_poster_2", (xa - 0.005, 1.3, -2.4), 1.2, 1.8, "-x", 0.01, "hs_galv")
-    m.sign("hs_poster_5", (xb + 0.005, 1.3, -2.4), 1.2, 1.8, "+x", 0.01, "hs_galv")
+    m.lamp(((xa + xb) / 2, 2.46, -2.4), (1.6, 0.1), (28, 32, 34), "hs_galv")
+    m.sign("hs_ad_0", (xa - 0.005, 1.3, -2.4), 1.2, 1.8, "-x", 0.01, "hs_galv")    # 中に灯りの入った広告
+    m.sign("hs_ad_1", (xb + 0.005, 1.3, -2.4), 1.2, 1.8, "+x", 0.01, "hs_galv")
 crate((-23.85, -21.85), (-6.3, -5.0), 1.3, "hs_galv")                  # ごみの大箱
 crate((21.85, 23.85), (-12.85, -11.55), 1.3, "hs_galv")
 for x0 in (-7, 3):                                                     # 入場待ちの柵
@@ -316,6 +320,16 @@ crate((-25, -16), (41, 44.85), 1.0, "hs_checker")                      # DJ ブ�
 m.stairs("hs_checker", (-26.5, -25), (0, 1.0), (41, 44.85), "+x", 3)
 m.stairs("hs_checker", (-16, -14.5), (0, 1.0), (41, 44.85), "-x", 3)
 m.box("hs_laminate", (-23, -18), (1.0, 2.0), (41.6, 42.6))            # DJ 卓
+for x in (-21.55, -19.85):                                             # 卓の上のデッキ 2 台、ミキサー、ノートパソコン、モニターのスピーカー
+    m.box("hs_laminate", (x, x + 0.4), (2.0, 2.11), (41.85, 42.3))
+    m.cylinder("hs_galv", (x + 0.2, 2.11, 42.08), (x + 0.2, 2.125, 42.08), 0.13, 12)
+    m.box("glow_cyan", (x + 0.05, x + 0.35), (2.045, 2.06), (41.842, 41.85))
+m.box("hs_laminate", (-21.05, -20.0), (2.0, 2.1), (41.8, 42.3))
+m.box("glow_amber", (-20.95, -20.1), (2.05, 2.06), (41.792, 41.8))
+m.box("hs_laminate", (-22.5, -22.1), (2.0, 2.02), (42.0, 42.3))
+m.box("hs_galv", (-22.5, -22.1), (2.02, 2.29), (41.98, 42.0))
+for x in (-22.98, -18.32):
+    m.box("hs_cabinet", (x, x + 0.3), (2.0, 2.46), (41.75, 42.1), panel=("-z", "hs_grille"))
 m.box("hs_laminate", (-25, -16), (2.5, 7.0), (44.7, 44.85), panel=("-z", "hs_led"))   # LED の壁
 for x in (-26.6, -15.8):                                               # スピーカーの塔
     m.box("hs_cabinet", (x, x + 1.4), (0, 3.2), (38.4, 39.8), panel=("-z", "hs_grille"))
@@ -469,34 +483,178 @@ for i, z in enumerate((3, 6.5)):
 for i, x in enumerate((-3.2, -1.6)):                                                  # 目隠しの壁のポスター
     m.sign(f"hs_poster_{(i + 1) % 6}", (x, 1.7, 5.0 - 0.005), 0.8, 1.2, "-z", 0.01, "hs_galv")
 
-# ---- 光（仮。グレーボックスで歩くための白い灯り） ----
-CLUB = ((22, 5, 17), (5, 13, 22), (16, 11, 8))
-WARM = ((22, 15, 8),)
-DIM = ((16, 14, 11),)
+# ---- 光。夜のクラブ：通りは濡れた路面にネオン、入口とホワイエは電球色、メインフロアは霞の中の色の筋、バーは吊り下げの灯り、裏方は蛍光灯 ----
+WARM, AMBER, COOL = (1.0, 0.66, 0.34), (1.0, 0.52, 0.19), (0.86, 0.96, 1.0)
+PINK, VIOLET, BLUE, CYAN, RED = (1.0, 0.10, 0.52), (0.48, 0.15, 1.0), (0.10, 0.34, 1.0), (0.06, 0.66, 1.0), (1.0, 0.13, 0.08)
 
 
-def lamps(name, step=5.0, colors=DIM, y=None):
-    x0, x1, z0, z1, ceil = ROOMS[name][:5]
-    y = y or ceil - 0.05
-    nx, nz = max(1, round((x1 - x0) / step)), max(1, round((z1 - z0) / step))
-    k = 0
-    for i in range(nx):
-        for j in range(nz):
-            m.lamp((x0 + (i + 0.5) * (x1 - x0) / nx, y, z0 + (j + 0.5) * (z1 - z0) / nz), (0.8, 0.8), colors[k % len(colors)])
-            k += 1
+# 照明の色。広さ area の光る面から h だけ離れた正面で、明るさが e になる強さ
+def power(color, e, h, area):
+    k = e * math.pi * h * h / (6 * area)
+    return tuple(round(c * k, 1) for c in color)
 
 
-for name in ROOMS:
-    if name in ("street", "terrace"):
-        continue
-    lamps(name, colors=CLUB if name == "a" else WARM if name in ("b", "foyer", "lobby", "cloak") else DIM, y=7.6 if name == "a" else None)
-for x in (-21, -7, 7, 21):                                             # 通りの街灯
-    for z in (-11.5, -4.5):
-        m.lamp((x, 6, z), (0.6, 0.6), (40, 36, 28))
-        m.cylinder("hs_galv", (x, 0, z), (x, 6.05, z), 0.08, 8)
-for x, z in ((15, 3), (22, 3), (28, 3), (15, 8), (22, 8), (28, 8)):  # テラスの灯り
-    m.lamp((x, 3.0, z), (0.5, 0.5), (30, 26, 20))
-    m.cylinder("hs_galv", (x, 0, z), (x, 3.05, z), 0.06, 8)
+# 天井に埋めた丸い灯り。見えるのは丸い面だけ
+def down(room, x, z, color=WARM, e=1.2, beam=38, radius=0.07):
+    y = ROOMS[room][4]
+    m.spot((x, y - 0.012, z), (x, 0, z), power(color, e, y, math.pi * radius ** 2), radius, beam, 0.1, "hs_galv")
+
+
+# 壁ぎわに並べた埋め込みの灯り。れんがの壁に、扇の形の光が並ぶ。places は壁に沿った位置
+def wash(room, wall, places, color=WARM, e=1.5, beam=40):
+    x0, x1, z0, z1 = ROOMS[room][:4]
+    at = {"-x": x0 + H + 0.42, "+x": x1 - H - 0.42, "-z": z0 + H + 0.42, "+z": z1 - H - 0.42}[wall]
+    for p in places:
+        down(room, *((at, p) if wall[1] == "x" else (p, at)), color, e, beam)
+
+
+# 天井の蛍光灯
+def tube(room, x, z, along="z", color=COOL, e=0.9, length=1.3):
+    y = ROOMS[room][4] - 0.05
+    m.lamp((x, y, z), (length, 0.14) if along == "x" else (0.14, length), power(color, e, y, length * 0.14), "hs_galv")
+
+
+# 口を縁取るネオン管。room から見える側に付ける
+def neon(room, wall, a, b, h, color):
+    x0, x1, z0, z1 = ROOMS[room][:4]
+    face = {"-x": x0 + H, "+x": x1 - H, "-z": z0 + H, "+z": z1 - H}[wall]
+    out = 1 if wall[0] == "-" else -1
+    deep = tuple(sorted((face + out * 0.02, face + out * 0.05)))
+    for p, q, ya, yb in ((a - 0.12, a - 0.09, 0.0, h + 0.12), (b + 0.09, b + 0.12, 0.0, h + 0.12), (a - 0.09, b + 0.09, h + 0.09, h + 0.12)):
+        m.box("glow_" + color, *((deep, (ya, yb), (p, q)) if wall[1] == "x" else ((p, q), (ya, yb), deep)))
+
+
+# 吊り下げの灯り。金属の傘と、細いコード
+def pendant(room, x, z, y, color=AMBER, e=2.6, target=1.1, beam=64):
+    m.cone("hs_zinc", (x, y, z), (x, y + 0.2, z), 0.17, 0.045, 10)
+    m.spot((x, y - 0.004, z), (x, 0, z), power(color, e, y - target, math.pi * 0.01), 0.1, beam, 0.1, "hs_zinc")
+    m.box("hs_galv", (x - 0.008, x + 0.008), (y + 0.2, ROOMS[room][4]), (z - 0.008, z + 0.008))
+
+
+# 通り
+for x in (-21, -7, 7, 21):                                             # 街灯。灯りは車道の側へ張り出す
+    for z, out in ((-11.5, 1), (-4.5, -1)):
+        m.cylinder("hs_galv", (x, 0, z), (x, 6.1, z), 0.08, 8)
+        m.box("hs_galv", (x - 0.04, x + 0.04), (6.0, 6.08), sorted((z, z + out * 1.0)))
+        m.spot((x, 5.95, z + out * 0.8), (x, 0, z + out * 0.8), power((1.0, 0.72, 0.40), 1.15, 6, math.pi * 0.2 ** 2), 0.2, 66, 0.12, "hs_galv")
+neon("street", "+z", -2, 2, 3.0, "pink")                               # 正面の入口
+# 搬入口と機材の通路
+for x in (-26, -21, -16):
+    for z in (3, 9):
+        tube("dock", x, z, "x", e=0.8, length=1.5)
+for z in (14, 18):
+    tube("gear1", -16.1, z)
+for x in (-28, -23.5, -19, -14.6):
+    tube("gear2", x, 21.4, "x")
+neon("gear2", "+z", -29.7, -25.7, 3.0, "cyan")                          # A メインの口
+# エントランス
+wash("lobby", "-x", (1.4, 3.8, 6.2, 8.6))
+wash("lobby", "+x", (1.4, 3.8, 6.2, 8.6))
+wash("lobby", "+z", (0.5, 4.0))
+for x in (-3.6, -1.75, 0.1):                                           # 目隠しの壁のポスターを照らす
+    down("lobby", x, 4.55, e=1.7)
+down("lobby", 3.6, 3.0, e=0.9, beam=48)
+down("lobby", -6.0, 5.0, e=0.9, beam=48)
+# チケットの通路。天井の両わきの、紫の線
+for x in (-7.72, -4.28):
+    m.lamp((x, 3.45, 13), (0.08, 5.4), power(VIOLET, 0.55, 3.45, 0.08 * 5.4 * 0.5), "hs_galv")
+down("ticket", -6, 13, PINK, 0.7, 30)
+# ホワイエ
+wash("foyer", "-x", (17.0, 21.4, 23.8, 26.2, 28.6))
+wash("foyer", "+x", (17.0, 21.4, 23.8, 26.2, 28.6))
+wash("foyer", "+z", (-7.2, -4.6, -2.0, 0.6, 3.4))
+wash("foyer", "-z", (-2.6, 0.0, 2.6, 5.2))
+for x, z in ((-2, 20), (3.8, 20), (-1.8, 27.6), (3.4, 26.4)):
+    down("foyer", x, z, e=0.8, beam=46)
+neon("foyer", "-x", 17.5, 20.5, DOOR, "pink")                          # A への口
+neon("foyer", "+x", 17.5, 20.5, DOOR, "amber")                         # B への口
+# クローク裏、スタッフの通路、事務所、楽屋の廊下、厨房
+for z in (19, 24.6, 30.2, 34.4):
+    tube("cloakback", -10.5, z)
+for z in (38, 42):
+    tube("staff", 0, z)
+for x in (0.6, 5.6):
+    tube("office", x, 33.5, "x")
+for x in (-27.8, -22, -17.9, -11.3):
+    tube("back", x, 47, "x")
+for x in (11.5, 16.5, 22.5, 27.5):
+    tube("kitchen", x, 46.4, "x")
+for x in (11.5, 16.5, 25.0):
+    tube("kitchen", x, 50.2, "x")
+# 楽屋。電球色の埋め込みと、鏡の上の灯り
+for x in (-3.6, 0, 3.6):
+    for z in (47.4, 51.4):
+        down("green", x, z, e=0.75, beam=50)
+wash("green", "-x", (46.4, 48.6, 50.8, 53.0, 55.2), e=1.2, beam=46)
+wash("green", "+x", (45.6, 47.8, 53.0), e=1.2, beam=46)
+wash("green", "-z", (-5.6, -3.2, 3.2, 5.6), e=1.2, beam=46)
+wash("green", "+z", (-7.0, -4.8, -2.6, 2.5), e=1.3, beam=46)
+for a, b in ((-1.8, 1.8), (3.2, 7.65)):
+    m.box("glow_white", (a, b), (2.04, 2.09), (55.79, 55.85))
+# メインフロア。2 本の梁から、色の筋が霞の中を降りる
+for z in (31.0, 38.0):
+    m.girder("hs_galv", (-29.85, 7.25, z), (-12.15, 7.25, z), 0.24, 0.3)
+BEAMS = [(-28.2, 31.0, -24.5, 36.5, PINK), (-24.6, 31.0, -28.0, 38.2, CYAN), (-21.0, 31.0, -21.0, 38.8, VIOLET), (-17.4, 31.0, -14.0, 36.2, CYAN), (-13.8, 31.0, -17.8, 37.6, PINK),
+         (-28.2, 38.0, -27.6, 33.2, CYAN), (-24.6, 38.0, -23.0, 33.0, PINK), (-21.0, 38.0, -20.5, 42.1, AMBER), (-17.4, 38.0, -19.0, 32.6, VIOLET), (-13.8, 38.0, -14.4, 33.4, PINK)]
+for x, z, tx, tz, color in BEAMS:
+    y = 1.0 if tz > 41 else 0.0
+    far = math.dist((x, 6.95, z), (tx, y, tz))
+    m.spot((x, 6.95, z), (tx, y, tz), power(color, 2.8, far, math.pi * 0.1 ** 2), 0.1, 11, 0.32, "hs_grille")
+for x in (-27, -21, -15):                                              # 全体の薄い明かり。舞台の側は赤紫、後ろは青
+    for z, color in ((27.6, BLUE), (34.4, VIOLET), (41.0, PINK)):
+        m.lamp((x, 7.9, z), (0.4, 0.4), power(color, 0.42 if color != BLUE else 0.6, 7.9, 0.16), "hs_galv")
+m.box("glow_cyan", (-25, -16), (0.92, 0.95), (40.965, 40.995))         # 舞台のふち
+m.box("glow_pink", (-23, -18), (1.88, 1.91), (41.565, 41.595))         # DJ 卓の前
+for x in (-25.5 + 0.425, -16.5 - 0.425):                               # 太い柱の管
+    z = 35 if x < -21 else 33
+    m.box("glow_violet", (x - 0.02, x + 0.02), (0.3, 3.4), (z - 0.02, z + 0.02))
+# クロークとトイレ
+for z in (15.8, 18.2, 20.6):
+    down("cloak", 14.4, z, e=1.3)
+for x, z in ((11, 16.4), (11, 21.6)):
+    down("cloak", x, z, e=0.9, beam=46)
+for x, z in ((18.0, 14.2), (22.2, 14.2), (20.2, 17.4), (20.2, 20.5), (20.2, 22.8)):
+    tube("toilet", x, z, "x", (0.80, 1.0, 0.95), 0.75)
+# B の通路。足もとの赤い線と、電球色の灯り
+for x, runs in ((24.165, ((10.3, 11.88), (14.62, 23.7))), (28.835, ((10.3, 23.7),))):
+    for a, b in runs:
+        m.box("glow_red", (x - 0.015, x + 0.015), (0.10, 0.13), (a, b))
+wash("bpass", "-x", (11.0, 16.0, 18.4, 21.2), e=1.3, beam=46)
+wash("bpass", "+x", (11.6, 14.2, 16.8, 19.4, 22.4), e=1.3, beam=46)
+neon("bpass", "+z", 26, 28.6, 3.0, "amber")                            # B の口
+# バーラウンジ
+for z in (31.6, 33.5, 35.4, 37.3, 39.2, 41.1):                         # カウンターの上
+    pendant("b", 26.0, z, 2.3)
+m.box("glow_amber", (25.465, 25.495), (0.10, 0.13), (30, 42))          # カウンターの足もと
+pendant("b", 20, 28.2, 2.0, target=0.75)                               # ボックス席
+for x, z in ((15, 31), (22, 35.5)):                                    # ハイテーブルだけを照らす筋
+    down("b", x, z, AMBER, 2.4, 11)
+down("b", 22.2, 32.2, WARM, 1.0, 26)
+for x, z in ((10.8, 38.6), (10.8, 41.2), (12.6, 43.2), (15.0, 43.2)):  # VIP 席は赤
+    down("b", x, z, (1.0, 0.12, 0.26), 1.9, 34)
+down("b", 13.3, 40.5, WARM, 1.5, 16)
+wash("b", "-x", (25.2, 27.4, 29.6), AMBER)
+wash("b", "+z", (18.2, 20.4, 22.6, 24.8), AMBER)
+wash("b", "-z", (12.8, 16.2, 18.4, 21.6, 24.0), AMBER)
+wash("b", "+x", (25.4, 27.6), AMBER)
+for x, z in ((13.5, 27.6), (18.5, 31.6), (24.0, 28.6), (13.2, 34.2), (18.8, 37.6), (23.4, 39.4), (28.0, 36.5)):   # 全体の薄い明かり
+    down("b", x, z, AMBER, 0.55, 56)
+# テラス。柱の灯りと、柱の間に張った電球
+for x, z in ((15, 3), (22, 3), (28, 3), (15, 8), (22, 8), (28, 8)):
+    out = 0.35 if z == 3 else -0.35
+    m.cylinder("hs_galv", (x, 0, z), (x, 3.12, z), 0.05, 8)
+    m.box("hs_galv", (x - 0.02, x + 0.02), (3.04, 3.08), sorted((z, z + out)))
+    m.spot((x, 3.0, z + out), (x, 0, z + out), power(WARM, 0.95, 3.0, math.pi * 0.01), 0.1, 68, 0.08, "hs_galv")
+for z in (3, 8):
+    for a, b in ((12.15, 15), (15, 22), (22, 28), (28, 29.85)):
+        n = max(2, round((b - a) / 0.9))
+        for i in range(1, n):
+            t = i / n
+            y = 3.02 - 0.42 * 4 * t * (1 - t) * (b - a) / 7
+            m.cone("glow_white", (a + (b - a) * t, y, z), (a + (b - a) * t, y - 0.1, z), 0.045, 0.0, 5)
+        at = [(a + (b - a) * i / n, 3.02 - 0.42 * 4 * (i / n) * (1 - i / n) * (b - a) / 7) for i in range(n + 1)]
+        for (xa, ya), (xb, yb) in zip(at, at[1:]):                     # 電球をつなぐ線
+            m.cylinder("hs_rubber", (xa, ya + 0.01, z), (xb, yb + 0.01, z), 0.011, 3)
 
 # ---- 開始位置と爆弾の場所 ----
 for i in range(5):

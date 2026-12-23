@@ -52,6 +52,19 @@ fn added(light: vec3f) -> Light {
     return Spot(select(corner(own.rect, i), vec4f(0.0, 0.0, 0.0, 1.0), hidden), id);
 }
 
+// 床に映る電球。映る側の絵を描く間に重ねるので、隠れるかは奥行きの絵で決まる
+@vertex fn glint(@builtin(vertex_index) i: u32, @builtin(instance_index) id: u32) -> Spot {
+    let at = corner(strokes[id].rect, i);
+    return Spot(vec4f(at.xy, NEAR * strokes[id].a.w, 1.0), id);
+}
+
+@fragment fn sparkle(in: Spot) -> @location(0) vec4f {
+    let own = strokes[in.id];
+    let d = (in.at.xy - own.a.xy) / own.a.z;
+    let part = max(1.0 - dot(d, d), 0.0);
+    return vec4f(root(own.c.rgb * (part * part * own.b.y / MAX)), 1.0);
+}
+
 // ふちのぼけた丸。a は真ん中の位置、半径、1/z。b は、面との奥行きの差に掛ける割合（0 なら比べない）、濃さ、光なら 1
 @fragment fn blot(in: Spot) -> Light {
     let own = strokes[in.id];

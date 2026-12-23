@@ -4,6 +4,7 @@
 # 東が +x、北が +z、上が +y。長さは m
 import math
 import os
+import random
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -18,6 +19,48 @@ m.light(sun=(-0.55, 0.3, -0.6), color=(4.6, 3.0, 1.9), horizon=(1.3, 0.85, 0.7),
 m.wear = 0.5
 WARM = (16, 11, 6)        # 電球の連なり
 LAMP = (40, 30, 18)       # 街灯
+WHITE, GOLD, RED = (4, 2.7, 1.2), (4, 1.9, 0.4), (3.4, 0.3, 0.16)    # 飾りの電球の色
+WIRE = ("xm_steel", 0.007)
+BOUGH = ("xm_fir", 0.075)  # もみの枝を編んだ飾り
+rng = random.Random(24)
+
+
+# とげの多い、立体の星（ヘルンフートの星）。中から光る
+def star(center, radius, power=0.0):
+    axes = [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)]
+    corners = [(x * 0.577, y * 0.577, z * 0.577) for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)]
+    for material, long, spikes in (("glow_gold", 1.0, axes), ("glow_white", 0.86, corners)):
+        for d in spikes:
+            start, end = ([c + v * radius * far for c, v in zip(center, d)] for far in (0.16, long))
+            m.cone(material, start, end, radius * 0.25, sides=4, turn=45)
+    m.string([center], [GOLD], radius=min(0.25, radius * 0.4), power=power, wink=0)
+
+
+# もみの枝の 1 段。先の尖った枝を、まわりに tips 本並べる。y は枝先の高さ、top は軸の上の頂点の高さ。枝先の場所を返す
+def boughs(x, z, y, top, radius, tips, rough=0.06, valley=0.8):
+    turn = rng.random()
+    at = lambda i, r, h: (x + r * math.sin((i + turn) * math.tau / tips), h, z + r * math.cos((i + turn) * math.tau / tips))
+    ends = []
+    for i in range(tips):
+        tip = at(i, radius * rng.uniform(1 - rough, 1 + rough), y + rng.uniform(0, 0.8) * rough * radius)
+        left, right = (at(i + side, radius * valley, y + (1 - valley) * radius * 0.8) for side in (-0.5, 0.5))
+        # 枝の下の面が平らになるように、軸の側の高さを決める
+        a, b = ([p - q for p, q in zip(end, tip)] for end in (left, right))
+        n = (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
+        under = tip[1] - (n[0] * (x - tip[0]) + n[2] * (z - tip[2])) / n[1]
+        assert under < top - 0.05, (under, top)
+        m.convex("xm_bough", [(x, top, z), left, tip, right, (x, under, z)], [(0, 1, 2), (0, 2, 3), (1, 2, 3, 4), (0, 4, 1), (0, 3, 4)])
+        ends.append(tip)
+    return ends
+
+
+# もみの木に電球を付ける。枝の背に沿って、枝先から up の割合の所まで
+def candles(x, z, top, ends, up, gap, radius, power):
+    for tip in ends:
+        far = math.hypot(tip[0] - x, tip[2] - z)
+        out = [(tip[0] - x) / far * radius * 2.5, 0, (tip[2] - z) / far * radius * 2.5]
+        high = [t + (a - t) * up + o for t, a, o in zip(tip, (x, top, z), out)]
+        m.string([[t + o for t, o in zip(tip, out)], high], [GOLD, WHITE, WHITE, WHITE], gap=gap, radius=radius, power=power, wink=0.45)
 
 
 FACADES = ["xm_facade_a", "xm_facade_b", "xm_facade_c"]
@@ -61,8 +104,11 @@ def huts(x, z, front, width=3.0):
     axis = "z" if along_x else "x"
     up0 = ("+" if r0 < mid else "-") + axis
     up1 = ("+" if r1 < mid else "-") + axis
-    put("xm_hut_roof", (a0 - 0.1, a1 + 0.1), (r0, mid), (EAVE, RIDGE), "ramp", up0)
-    put("xm_hut_roof", (a0 - 0.1, a1 + 0.1), (mid, r1), (EAVE, RIDGE), "ramp", up1)
+    put("xm_snow_roof", (a0 - 0.1, a1 + 0.1), (r0, mid), (EAVE, RIDGE), "ramp", up0)
+    put("xm_snow_roof", (a0 - 0.1, a1 + 0.1), (mid, r1), (EAVE, RIDGE), "ramp", up1)
+    # 庇の先に並ぶ、小さな電球
+    ends = [(along, EAVE - 0.03, r1 + out * 0.025) for along in (a0 - 0.08, a1 + 0.08)]
+    m.string([p if along_x else p[::-1] for p in ends], [WHITE], gap=0.2, radius=0.016, wink=0.25)
     # 庇の下の電球の連なり（列の端から端まで 1 本）
     am, cm = (a0 + a1) / 2, face + out * 0.5
     size = (a1 - a0 - 0.4, 0.15)
@@ -158,8 +204,17 @@ huts((9.3, 12), (-17.3, -11), "+x")
 GX, GZ = 0, -9.5
 m.cylinder("xm_hut_wood", (GX, 0, GZ), (GX, 2.45, GZ), 3.0, 8)
 m.cylinder("xm_counter", (GX, 0, GZ), (GX, 1.1, GZ), 3.6, 8)       # カウンター
-m.cylinder("xm_hut_roof", (GX, 2.4, GZ), (GX, 2.7, GZ), 4.2, 8)     # 屋根の庇
-m.cylinder("xm_hut_roof", (GX, 2.65, GZ), (GX, 3.8, GZ), 2.2, 8)    # 屋根の上
+m.cylinder("xm_hut_roof", (GX, 2.4, GZ), (GX, 2.5, GZ), 4.2, 8)     # 屋根の庇
+m.cone("xm_snow_roof", (GX, 2.5, GZ), (GX, 4.3, GZ), 4.2, sides=8)   # 屋根の上
+rim = lambda r, y, sides, turn=0.0: [(r * math.cos((i + turn) * math.tau / sides), y, r * math.sin((i + turn) * math.tau / sides)) for i in range(sides + 1)]
+m.string([(GX + x, y, GZ + z) for x, y, z in rim(4.24, 2.38, 8)], [WHITE], gap=0.2, radius=0.018, wink=0.25)
+# 広場の空に張った電球。屋台の屋根の柱から、まわりの屋台の棟へ
+MAST = 6.4
+m.cylinder("xm_steel", (GX, 4.1, GZ), (GX, MAST, GZ), 0.05, 6)
+star((GX, MAST + 0.42, GZ), 0.42, power=0.8)
+for ex, ez in ((-13.18, -11.6), (-13.18, -4.8), (-13.18, 2.2), (-8.6, 6.4), (-7, -18.8), (13.18, -11.6), (13.18, -4.8), (13.18, 2.2), (8.6, 6.4), (7, -18.8), (-1.5, 1.6), (1.5, 1.6)):
+    m.cylinder("xm_steel", (ex, 2.7, ez), (ex, 3.55, ez), 0.025, 4)
+    m.string([(GX, MAST - 0.1, GZ), (ex, 3.5, ez)], [WHITE], gap=0.42, radius=0.024, sag=0.7, power=0.07, wink=0.25, wire=WIRE)
 # 立ち飲みテーブル（樽の台に直径 1 m の天板。refs のシェーンブルン）
 for tx, tz in ((-7.1, -1), (7.1, -1)):
     m.cylinder("xm_barrel", (tx, 0, tz), (tx, 0.95, tz), 0.3, 10)
@@ -199,9 +254,13 @@ TREE = (20.5, 13.5)
 tx, tz = TREE
 # ツリー（高さ 22 m。refs のミュンヘン）。根元は木の囲い、枝は 5 段の八角柱で円錐に近づける
 m.cylinder("xm_hut_wood", (tx, 0, tz), (tx, 0.95, tz), 4.2, 8)
-for y0, y1, rad in ((0.9, 5.0, 4.0), (4.95, 9.0, 2.9), (8.95, 13.0, 2.2), (12.95, 17.0, 1.5), (16.95, 20.5, 0.8)):
-    m.cylinder("xm_tree", (tx, y0, tz), (tx, y1, tz), rad, 12)
-m.cylinder("steel", (tx, 20.45, tz), (tx, 22.0, tz), 0.35, 6)   # 星
+m.cylinder("xm_bough", (tx, 0.9, tz), (tx, 2.1, tz), 4.0, 12)
+m.cone("xm_bough", (tx, 2.1, tz), (tx, 3.4, tz), 4.0, top=3.1, sides=12)
+for y0, rad, tips in ((2.0, 4.2, 22), (4.1, 3.7, 20), (6.3, 3.15, 18), (8.5, 2.65, 16), (10.6, 2.2, 14), (12.6, 1.75, 12), (14.5, 1.35, 10), (16.3, 0.98, 9), (18.0, 0.62, 7)):
+    top = y0 + rad * 1.95 + 0.2
+    candles(tx, tz, top, boughs(tx, tz, y0, top, rad, tips), 0.36, 0.72, 0.028, 0.03)
+m.cylinder("steel", (tx, 19.3, tz), (tx, 20.6, tz), 0.04, 6)
+star((tx, 21.3, tz), 1.0, power=3.0)
 m.note("ツリー", tx, tz - 5)
 # ステージ（6×4 m、高さ 1 m、屋根付き。refs の屋根付きステージ）。東は建物、奥は柱廊に付けて、裏に隠れる所を作らない
 m.box("xm_counter", (26, 32), (0, 1.0), (17.7, 21.7))
@@ -215,6 +274,7 @@ m.box("xm_steel", (31.2, 31.9), (1.0, 2.8), (17.85, 18.55))     # スピーカ�
 m.note("ステージ", 29, 19.5)
 # 薪の山（設置した後に攻撃が身を隠す。柱廊と通り抜けから来る守りに向ける）
 m.box("xm_firewood", (11.5, 14), (0, 1.25), (16.5, 17.7))
+m.box("xm_snow", (11.46, 14.04), (1.25, 1.31), (16.46, 17.74))
 m.site("A", (10, 24), (0, 3), (8, 21))
 
 # ---- B：教会前の回転木馬 ----
@@ -224,7 +284,8 @@ cx, cz = CAROUSEL
 m.cylinder("xm_counter", (cx, 0, cz), (cx, 0.3, cz), 4.1, 16)
 m.cylinder("xm_carousel", (cx, 0.25, cz), (cx, 3.45, cz), 1.2, 12)      # 真ん中の機械の囲い
 m.cylinder("xm_carousel", (cx, 3.4, cz), (cx, 3.9, cz), 4.3, 16)        # 天蓋
-m.cylinder("xm_carousel", (cx, 3.85, cz), (cx, 4.8, cz), 2.0, 16)
+m.cone("xm_carousel", (cx, 3.88, cz), (cx, 5.5, cz), 4.2, top=0.2, sides=16)
+star((cx, 5.95, cz), 0.45, power=0.6)
 # 木馬は 4 頭。柱と木馬の組のあいだは 4 m あり、台の上をまっすぐ通り抜けられる
 for i in range(4):
     a = math.radians(i * 90)
@@ -287,12 +348,47 @@ for lx, lz in ((-31.85, -22.15), (-6, -23), (9.55, -22.95), (31.85, -22.15), (-4
 for ax, az in ((-43.3, -23.5), (-8.32, 49.3)):
     m.cylinder("xm_poster", (ax, 0, az), (ax, 3.0, az), 0.6, 12)
     m.cylinder("xm_steel", (ax, 2.95, az), (ax, 3.3, az), 0.7, 12)
+# 通りの空に張った、もみの飾りと星
+def garland(a, b, y, sag=0.75, hang=0.45):
+    m.string([(a[0], y, a[1]), (b[0], y, b[1])], [WHITE, WHITE, GOLD], gap=0.33, radius=0.026, sag=sag, power=0.09, wink=0.3, wire=BOUGH)
+    x, z = (a[0] + b[0]) / 2, (a[1] + b[1]) / 2
+    low = y - sag - hang
+    m.cylinder("xm_steel", (x, low, z), (x, y - sag, z), 0.008, 3)
+    star((x, low - 0.3, z), 0.34, power=0.5)
+
+
+for z in (-49.4, -45.2, -41.4, -38.3):
+    garland((-5, z), (5, z), 5.9)                             # 駅前通り
+for z in (-20, -15.6, -11.2):
+    garland((-44, z), (-36, z), 5.5)                          # 西と東の路地
+    garland((36, z), (44, z), 5.5)
+for z in (24, 31, 38):
+    garland((-38, z), (-32, z), 5.2, sag=0.6)                 # 教会の西の路地
+for z in (32, 40.4):
+    garland((-4, z), (6, z), 5.6)                             # 教会と市庁舎のあいだ
+for x in (-26, -16.5, -7, 11):
+    garland((x, 42), (x, 50), 5.6)                            # 裏の通り
+# 屋台の通路の空を、左右の棟のあいだで行き来する電球
+for side in (-1, 1):
+    posts = [(side * (24.48 if i % 2 == 0 else 16.22), z) for i, z in enumerate((-16.2, -12, -8.2, -4.6, -1.6, 1.4, 4.3, 7.1, 9.8))]
+    for x, z in posts:
+        m.cylinder("xm_steel", (x, 2.7, z), (x, 3.65, z), 0.025, 4)
+    m.string([(x, 3.6, z) for x, z in posts], [WHITE, WHITE, WHITE, GOLD], gap=0.42, radius=0.024, sag=0.4, power=0.06, wink=0.25, wire=WIRE)
+# 柱廊の柱から柱へ
+m.string([(x + 0.4, 4.42, 21.9) for x in (6, 10, 14, 18, 22)] + [(25.8, 4.42, 21.9)], [WHITE, GOLD, WHITE, RED], gap=0.3, radius=0.024, sag=0.5, power=0.06, wink=0.3, wire=BOUGH)
+# ステージの屋根のふち
+m.string([(25.76, 4.92, 21.9), (25.76, 4.92, 17.46), (32, 4.92, 17.46)], [RED, GOLD, WHITE, GOLD], gap=0.3, radius=0.03, power=0.04, wink=0.7)
+# 回転木馬の天蓋のふち
+for y in (3.36, 3.94):
+    m.string([(cx + x, y, cz + z) for x, _, z in rim(4.34, 0, 16)], [GOLD, WHITE, RED, WHITE], gap=0.28, radius=0.028, power=0.03, wink=0.7)
 # 樽と鉢植えのもみの木（屋台の列の端）
 for bx, bz in ((-3.6, -16.99), (21.37, -16.99), (-23.04, 4.6), (23.04, -4.4)):
     m.cylinder("xm_barrel", (bx, 0, bz), (bx, 0.88, bz), 0.29, 10)
 for fx, fz in ((-26.62, 4.8), (26.62, 2.3), (22.28, -16.68)):
     m.cylinder("xm_hut_wood", (fx, 0, fz), (fx, 0.6, fz), 0.45, 8)
-    m.cylinder("xm_fir", (fx, 0.55, fz), (fx, 2.2, fz), 0.6, 8)
+    for y0, rad, tips in ((0.62, 0.58, 9), (1.05, 0.46, 8), (1.45, 0.32, 7)):
+        top = y0 + rad * 1.7
+        candles(fx, fz, top, boughs(fx, fz, y0, top, rad, tips, 0.04, 0.84), 0.3, 0.3, 0.014, 0.0)
 # 教会の控え壁（階段の両わき）
 m.box("xm_sandstone", (-23.4, -22), (0, 8), (20.5, 22))
 m.box("xm_sandstone", (-10, -6.9), (0, 8), (20.5, 22))

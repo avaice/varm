@@ -530,8 +530,10 @@ func windowAt(_ dx: Double, _ ly: Double, hw: Double, y0: Double, y1: Double, fr
         return frame * wood * (ex < fw * 0.25 || ey < fw * 0.25 ? 0.8 : 1.0)
     }
     let gw = (2 * hw - 2 * fw) / Double(cols), gh = (y1 - y0 - 2 * fw) / Double(rows)
-    for k in 1..<max(cols, 1) where abs(dx - (-hw + fw + gw * Double(k))) < 0.02 { return frame * wood }
-    for k in 1..<max(rows, 1) where abs(ly - (y0 + fw + gh * Double(k))) < 0.02 { return frame * wood }
+    // 灯りの窓の桟は、中の光を背にして暗く見える
+    let bar = frame * wood * (state == 0 && frame.r > 150 ? 0.34 : 1.0)
+    for k in 1..<max(cols, 1) where abs(dx - (-hw + fw + gw * Double(k))) < 0.02 { return bar }
+    for k in 1..<max(rows, 1) where abs(ly - (y0 + fw + gh * Double(k))) < 0.02 { return bar }
     let ny = (ly - y0) / (y1 - y0)
     let nx = (dx + hw) / (2 * hw)
     // ガラスの汚れとゆがみ

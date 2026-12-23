@@ -1,4 +1,5 @@
 // 空気の明るさを焼く。空間の升ごとに、まわりから届く光の平均と、日の当たる割合を求める
+use crate::level::Steam;
 use crate::trace::{Glow, Random, Tracer, spread_work};
 use varm::air::{Air, ROOF, SHAFT};
 use varm::light::encode;
@@ -82,7 +83,9 @@ pub fn bake(tracer: &Tracer, glows: &[Glow], samples: usize) -> Air {
             open += (hit.is_none() && y > 0.0) as usize;
             around = around + tracer.light(glows, p, dir, hit);
         }
-        Some(Cell { around: around * (1.0 / count as f32), lamps, sunny, open: open as f32 * 2.0 / count as f32 })
+        around = around * (1.0 / count as f32);
+        tracer.beams(p, None, |_, color| around = around + color * 0.25); // どの向きにも同じだけ散る光の、見える明るさ
+        Some(Cell { around, lamps, sunny, open: open as f32 * 2.0 / count as f32 })
     });
 
     // 照り返しは滑らかなので、となりとならして、ざらつきを消す
@@ -100,15 +103,16 @@ pub fn bake(tracer: &Tracer, glows: &[Glow], samples: usize) -> Air {
     let open: Vec<Option<f32>> = cells.iter().map(|cell| cell.map(|cell| cell.open)).collect();
     let reach = (AREA / cell).round() as usize;
     let open = [(0, reach), (2, reach), (1, 1), (0, reach), (2, reach)].into_iter().fold(open, |open, (axis, reach)| spread(&open, size, axis, reach));
-    // 湯気は、箱の横の端と上へ向かって薄くなる
+    // 湯気は、箱の横の端と上へ向かって薄くなる。漂う霞は、上まで同じ濃さ
     let steam = |p: Vec3| -> f32 {
-        level.steam.iter().map(|(min, max, haze)| {
+        level.steam.iter().map(|Steam { min, max, haze, puffs }| {
             let edge = |v: f32, min: f32, max: f32| ((v - min).min(max - v) / 1.0).clamp(0.0, 1.0);
             let rise = ((max.y - p.y) / (max.y - min.y)).clamp(0.0, 1.0);
-            haze * edge(p.x, min.x, max.x) * edge(p.z, min.z, max.z) * if p.y < min.y - cell { 0.0 } else { rise * rise }
+            let tall = if p.y < min.y - cell || p.y > max.y + cell { 0.0 } else if *puffs { rise * rise } else { 1.0 };
+            haze * edge(p.x, min.x, max.x) * edge(p.z, min.z, max.z) * tall
         }).sum()
     };
-    let thick = level.steam.iter().map(|(_, _, haze)| *haze).fold(level.haze.max(level.dust).max(1e-6), f32::max);
+    let thick = level.steam.iter().map(|steam| steam.haze).fold(level.haze.max(level.dust).max(1e-6), f32::max);
     let known: Vec<Option<Mote>> = cells.into_iter().zip(open).enumerate().map(|(i, (cell, open))| cell.map(|cell| {
         let outside = ((open.unwrap_or(1.0) - 0.05) / 0.12).clamp(0.0, 1.0);
         let steam = steam(center(i));
@@ -139,7 +143,7 @@ pub fn bake(tracer: &Tracer, glows: &[Glow], samples: usize) -> Air {
         });
         (high.into_iter().fold(0.0, f32::max) / ROOF).ceil().min(255.0) as u8
     });
-    Air { corner, cell, haze: thick, fade: level.haze, sun: level.sunlight * (0.25 * SHAFT), snow: level.snow, roof, steam: level.steam.iter().map(|(min, max, _)| (*min, *max)).collect(), levels }
+    Air { corner, cell, haze: thick, fade: level.haze, sun: level.sunlight * (0.25 * SHAFT), snow: level.snow, roof, steam: level.steam.iter().filter(|steam| steam.puffs).map(|steam| (steam.min, steam.max)).collect(), bulbs: level.bulbs.clone(), levels }
 }
 
 // 分かっている升だけを、軸の向きに前後 reach 個まで平均する

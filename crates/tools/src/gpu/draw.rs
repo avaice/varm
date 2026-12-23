@@ -193,7 +193,7 @@ impl Draw for Gpu {
     }
 
     fn motes(&mut self, camera: &Camera, motes: &[Mote]) {
-        let [width, height, ..] = self.view.size;
+        let [width, height, ..] = self.side().size;
         for mote in motes {
             let Some((x, y, near)) = self.project(camera, mote.at) else { continue };
             // 1 画素ほどより小さい粒は、大きさの代わりに薄くする
@@ -201,7 +201,8 @@ impl Draw for Gpu {
             let cover = mote.cover * (size * size / (LEAST * LEAST)).min(1.0);
             let size = size.max(LEAST);
             if cover > 0.01 && x > 0.0 && y > 0.0 && x < width && y < height {
-                self.effects.push(Kind::Mote, Stroke { rect: square((x, y), size), a: [x, y, size, near], b: [0.0, cover, mote.light as u8 as f32, 0.0], c: ink(mote.color, mote.light) });
+                let stroke = Stroke { rect: square((x, y), size), a: [x, y, size, near], b: [0.0, cover, mote.light as u8 as f32, 0.0], c: ink(mote.color, mote.light) };
+                if self.turned { self.effects.glints.push(stroke) } else { self.effects.push(Kind::Mote, stroke) }
             }
         }
     }

@@ -39,11 +39,13 @@ struct Gun {
 }
 
 pub(super) struct Effects {
+    pub glints: Vec<Stroke>, // 床に映る電球
     strokes: Vec<Stroke>,
     runs: Vec<(Kind, Range<u32>)>, // 続けて描ける strokes の範囲
     grips: Vec<(usize, Grip)>, // どの絵かと、置き方
     guns: HashMap<usize, Gun>,
     table: Table,
+    lower: Table, // glints
     grip: Table,
     label: Vec<u32>,
 }
@@ -51,18 +53,20 @@ pub(super) struct Effects {
 impl Effects {
     pub fn new(ctx: &Context) -> Effects {
         Effects {
+            glints: Vec::new(),
             strokes: Vec::new(),
             runs: Vec::new(),
             grips: Vec::new(),
             guns: HashMap::new(),
             table: Table::new(ctx, w::BufferUsages::STORAGE, 1 << 16),
+            lower: Table::new(ctx, w::BufferUsages::STORAGE, 1 << 12),
             grip: Table::new(ctx, w::BufferUsages::STORAGE, size_of::<Grip>() * GRIPS),
             label: Vec::new(),
         }
     }
 
     pub fn clear(&mut self) {
-        (self.strokes.clear(), self.runs.clear(), self.grips.clear());
+        (self.glints.clear(), self.strokes.clear(), self.runs.clear(), self.grips.clear());
     }
 
     pub fn push(&mut self, kind: Kind, stroke: Stroke) {
@@ -94,18 +98,33 @@ impl Effects {
         self.grips.push((key, grip));
     }
 
-    pub fn draw(&mut self, ctx: &Context, encoder: &mut w::CommandEncoder, targets: &Targets) {
-        self.table.write(ctx, &self.strokes);
-        self.grip.write(ctx, &self.grips.iter().map(|(_, grip)| *grip).collect::<Vec<_>>());
-        let group = ctx.bind(&ctx.effect, &[
-            ctx.views[0].as_entire_binding(),
+    // シェーダーに渡すものの束。side は、画面なら 0、床に映る側なら 1
+    fn group(&self, ctx: &Context, targets: &Targets, side: usize) -> w::BindGroup {
+        ctx.bind(&ctx.effect, &[
+            ctx.views[side].as_entire_binding(),
             w::BindingResource::Sampler(&ctx.soft),
-            self.table.buffer.as_entire_binding(),
+            [&self.table, &self.lower][side].buffer.as_entire_binding(),
             w::BindingResource::TextureView(&targets.near),
             w::BindingResource::Sampler(&ctx.wrap),
             w::BindingResource::TextureView(&ctx.cloud),
             w::BindingResource::TextureView(&ctx.flare),
-        ]);
+        ])
+    }
+
+    // 床に映る電球を、映る側の絵に描く
+    pub fn reflect(&mut self, ctx: &Context, pass: &mut w::RenderPass, targets: &Targets) {
+        if !self.glints.is_empty() {
+            self.lower.write(ctx, &self.glints);
+            pass.set_pipeline(&ctx.glint);
+            pass.set_bind_group(0, &self.group(ctx, targets, 1), &[]);
+            pass.draw(0..4, 0..self.glints.len() as u32);
+        }
+    }
+
+    pub fn draw(&mut self, ctx: &Context, encoder: &mut w::CommandEncoder, targets: &Targets) {
+        self.table.write(ctx, &self.strokes);
+        self.grip.write(ctx, &self.grips.iter().map(|(_, grip)| *grip).collect::<Vec<_>>());
+        let group = self.group(ctx, targets, 0);
         // 足す光はなく、霞は全部に掛かる所から始める
         let glow = w::LoadOp::Clear(w::Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 });
         let mut pass = pass(encoder, &[(&targets.scene, None, w::LoadOp::Load), (&targets.glow, None, glow), (&targets.veil, None, CLEAR)], None);

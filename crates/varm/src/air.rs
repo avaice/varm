@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 use compression::deflate::Deflate;
 use compression::inflate::Format;
 
-const MAGIC: u32 = 0x3352_4941; // "AIR3"
+const MAGIC: u32 = 0x3452_4941; // "AIR4"
 pub const ROOF: f32 = 0.1;
 
 pub const COLUMNS: (usize, usize) = (33, 25); // 視線の格子の、横と縦の点の数。端の点は画面の端に当たる
@@ -33,9 +33,19 @@ pub struct Air {
     pub snow: f32, // 降る雪の量。1 で本降り。0 なら降らない
     pub roof: Vec<u8>, // 横と奥行きの升ごとの、空から見て一番高い所の、corner からの高さ（ROOF m を 1 とする）。雪は、これより下には降らない
     pub steam: Vec<(Vec3, Vec3)>, // 湯気の立つ箱
+    pub bulbs: Vec<Bulb>,
     // 横、縦、奥行きの升の数と、升ごとの 日の当たる割合 << 24 | 赤 << 16 | 緑 << 8 | 青。色は、まわりから届く光の平均（light::encode した値）。
     // 2 つ目からは、升の一辺を倍にしたもの
     pub levels: Vec<([usize; 3], Vec<u32>)>,
+}
+
+// 飾りの電球 1 つ。小さくて形は見えないので、面ではなく光の粒として描く
+#[derive(Clone, Copy)]
+pub struct Bulb {
+    pub at: Vec3,
+    pub radius: f32,
+    pub color: Vec3,
+    pub wink: f32, // またたきの深さ。0 なら点いたまま、1 なら消えるまで暗くなる
 }
 
 impl Air {
@@ -63,6 +73,12 @@ impl Air {
         data.extend(&self.roof);
         data.push(self.steam.len() as u8);
         self.steam.iter().flat_map(|(min, max)| [min.x, min.y, min.z, max.x, max.y, max.z]).for_each(|v| data.extend(v.to_le_bytes()));
+        data.extend((self.bulbs.len() as u16).to_le_bytes());
+        for bulb in &self.bulbs {
+            [bulb.at.x, bulb.at.y, bulb.at.z].into_iter().for_each(|v| data.extend(v.to_le_bytes()));
+            let color = crate::light::pack(bulb.color).to_le_bytes();
+            data.extend([(bulb.radius * 1000.0 + 0.5) as u8, color[0], color[1], color[2], (bulb.wink * 255.0 + 0.5) as u8]);
+        }
         let mut deflate = Deflate::new(Format::Zlib);
         deflate.feed(&data);
         let mut tail = deflate.finish();
@@ -99,6 +115,14 @@ impl Air {
         air.roof = take(air.levels.first().map_or(0, |(size, _)| size[0] * size[2]))?.to_vec();
         let count = take(1)?[0] as usize;
         air.steam = reals(take(count * 24)?).chunks_exact(6).map(|v| (vec(v), vec(&v[3..]))).collect();
+        let count = take(2)?;
+        let bulbs = take(u16::from_le_bytes([count[0], count[1]]) as usize * 17)?.as_chunks::<17>().0;
+        air.bulbs = bulbs.iter().map(|data| Bulb {
+            at: vec(&reals(&data[..12])),
+            radius: data[12] as f32 * 0.001,
+            color: crate::light::unpack(u32::from_le_bytes([data[13], data[14], data[15], 0])),
+            wink: data[16] as f32 * (1.0 / 255.0),
+        }).collect();
         (air.cell > 0.0).then_some(air)
     }
 
@@ -448,7 +472,7 @@ mod tests {
     fn air() -> Air {
         let level = |size: [usize; 3]| (size, (0..size[0] * size[1] * size[2]).map(|i| if i % size[0] >= size[0] / 2 { 0xFF40_4040 } else { 0x0040_4040 }).collect());
         let roof = (0..16 * 12).map(|i| if i % 16 < 8 { 30 } else { 0 }).collect();
-        Air { corner: v3(-2.0, 0.0, -2.0), cell: 0.5, haze: 0.05, fade: 0.02, sun: v3(1.0, 0.8, 0.6), snow: 1.0, roof, steam: vec![(v3(1.0, 2.0, 3.0), v3(4.0, 5.0, 6.0))], levels: vec![level([16, 8, 12]), level([8, 4, 6])] }
+        Air { corner: v3(-2.0, 0.0, -2.0), cell: 0.5, haze: 0.05, fade: 0.02, sun: v3(1.0, 0.8, 0.6), snow: 1.0, roof, steam: vec![(v3(1.0, 2.0, 3.0), v3(4.0, 5.0, 6.0))], bulbs: vec![Bulb { at: v3(0.5, 2.0, 1.0), radius: 0.02, color: v3(4.0, 1.0, 0.0), wink: 1.0 }; 300], levels: vec![level([16, 8, 12]), level([8, 4, 6])] }
     }
 
     #[test]
@@ -458,6 +482,8 @@ mod tests {
         let (rest, read) = split(&data);
         assert_eq!(rest, [1, 2, 3]);
         assert!(read.levels == air.levels && read.roof == air.roof && read.steam == air.steam && read.snow == air.snow && read.haze == air.haze && read.fade == air.fade && read.cell == air.cell);
+        let (bulb, last) = (air.bulbs[0], read.bulbs[299]);
+        assert!(read.bulbs.len() == 300 && last.at == bulb.at && last.wink == bulb.wink && (last.radius - bulb.radius).abs() < 1e-4 && (last.color - bulb.color).length() < 0.02);
         assert_eq!(split(&[5; 40]).0, [5; 40]);
     }
 

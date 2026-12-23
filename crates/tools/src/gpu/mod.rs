@@ -317,7 +317,10 @@ impl Gpu {
             };
             if self.mirror.is_some() {
                 ctx.queue.write_buffer(&ctx.views[1], 0, cast_slice(&[self.low]));
-                world(&mut pass(&mut encoder, &[(&targets.mirror[0], None, CLEAR)], Some(&targets.mirror[1])), 1);
+                let mut pass = pass(&mut encoder, &[(&targets.mirror[0], None, CLEAR)], Some(&targets.mirror[1]));
+                world(&mut pass, 1);
+                effects.reflect(ctx, &mut pass, targets);
+                drop(pass);
                 wash(&mut encoder, &targets.blur);
             }
             let [color, near, depth] = &targets.many;

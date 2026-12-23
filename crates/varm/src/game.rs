@@ -1544,6 +1544,11 @@ impl Game {
             let others = (1..self.actors.len()).filter(|i| self.actors[*i].alive());
             others.clone().for_each(|i| self.actors[i].body.shade(renderer, &camera, scene, &art.models, self.appearance(i), false));
             others.for_each(|i| self.actors[i].body.draw(renderer, &camera, &art.models, self.appearance(i)));
+            if let Some(below) = renderer.mirror(&camera) {
+                renderer.turn();
+                renderer.motes(&below, self.motes.bulbs(&scene.air, &below, CORNER / self.zoom(), self.elapsed));
+                renderer.turn();
+            }
             renderer.meshes(&camera, workers);
             self.drift(renderer, scene, &camera);
             return;
@@ -1564,9 +1569,10 @@ impl Game {
         for i in &order {
             self.actors[*i].body.draw(renderer, &camera, &art.models, self.appearance(*i));
         }
-        // 床に映る人物
+        // 床に映る電球と人物
         if let Some(below) = renderer.mirror(&camera) {
             renderer.turn();
+            renderer.motes(&below, self.motes.bulbs(&scene.air, &below, CORNER / self.zoom(), self.elapsed));
             for i in &order {
                 self.actors[*i].body.draw(renderer, &below, &art.models, self.appearance(*i));
             }
@@ -1630,12 +1636,13 @@ impl Game {
         }
     }
 
-    // 雪、埃、湯気
+    // 飾りの電球、雪、埃、湯気
     fn drift(&mut self, renderer: &mut impl Draw, scene: &Scene, camera: &Camera) {
+        let wide = CORNER / self.zoom();
+        renderer.motes(camera, self.motes.bulbs(&scene.air, camera, wide, self.elapsed));
         for puff in motes::steam(&scene.air, camera, self.elapsed) {
             renderer.disc(camera, puff.at, puff.radius, puff.color, puff.cover, false);
         }
-        let wide = CORNER / self.zoom();
         renderer.motes(camera, self.motes.gather(&scene.air, camera, wide, self.elapsed));
     }
 

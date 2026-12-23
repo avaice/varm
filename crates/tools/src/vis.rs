@@ -43,7 +43,7 @@ pub fn bake(scene: &Scene, solids: &[usize]) -> Vis {
     let views = [(v3(0.0, 0.0, 1.0), v3(0.0, 1.0, 0.0)), (v3(0.0, 0.0, -1.0), v3(0.0, 1.0, 0.0)), (v3(1.0, 0.0, 0.0), v3(0.0, 1.0, 0.0)), (v3(-1.0, 0.0, 0.0), v3(0.0, 1.0, 0.0)), (v3(0.0, 1.0, 0.0), v3(0.0, 0.0, 1.0)), (v3(0.0, -1.0, 0.0), v3(0.0, 0.0, 1.0))];
     let words = Vis::words(scene.faces.len());
     // 立体ごとの面の印
-    let mut groups = vec![vec![0u32; words]; scene.solids.len()];
+    let mut groups = vec![vec![0u32; words]; solids.iter().max().map_or(0, |last| last + 1)];
     solids.iter().enumerate().for_each(|(face, solid)| groups[*solid][face / 32] |= 1 << (face % 32));
     let spare: Mutex<Vec<Renderer>> = Mutex::new(Vec::new());
     let seen: Vec<Vec<u32>> = spread_work(&rooms, |(_, eyes)| {

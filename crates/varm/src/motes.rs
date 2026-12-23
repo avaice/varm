@@ -37,6 +37,7 @@ const SNOW: usize = 2; // 初めのこの数は雪で、残りは埃
 const AHEAD: f32 = 0.53;
 const REACH: f32 = 0.85;
 const NEAR: f32 = 0.35; // これより近いものは出さない
+const HALO: (f32, f32) = (4.5, 0.07); // 電球のまわりのにじみの、電球と比べた半径と明るさ
 
 // i 番目の粒の、決まった乱れ（0〜1 を 4 つ）
 fn hash(i: usize) -> [f32; 4] {
@@ -96,6 +97,25 @@ impl Motes {
                 } else if let Some(light) = air.seen(at) {
                     self.list.push(Mote { at, radius: layer.radius * (0.7 + d), color: light * (6.0 * fade), cover: layer.cover, light: true });
                 }
+            }
+        }
+        &self.list
+    }
+
+    // 飾りの電球。明るい芯と、そのまわりのにじみの 2 粒で描く。またたく速さは、電球ごとに違う
+    pub fn bulbs(&mut self, air: &Air, camera: &Camera, wide: f32, time: f32) -> &[Mote] {
+        self.list.clear();
+        for (i, bulb) in air.bulbs.iter().enumerate() {
+            let gap = bulb.at - camera.eye;
+            let z = gap.dot(camera.forward);
+            if z < NEAR || gap.dot(gap) > z * z * (1.1 + wide * wide) {
+                continue;
+            }
+            let [turn, fast, ..] = hash(70_000 + i);
+            let dim = 0.5 + 0.5 * libm::sinf(time * (1.2 + 2.6 * fast) + turn * 40.0);
+            let power = 1.0 - bulb.wink * dim * dim * dim;
+            for (radius, power) in [(bulb.radius * HALO.0, power * HALO.1), (bulb.radius, power)] {
+                self.list.push(Mote { at: bulb.at, radius, color: bulb.color * power, cover: 1.0, light: true });
             }
         }
         &self.list
