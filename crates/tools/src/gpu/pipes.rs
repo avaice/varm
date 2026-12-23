@@ -10,7 +10,8 @@ pub(super) const PICTURE: w::TextureFormat = w::TextureFormat::Bgra8Unorm; // 0x
 pub(super) const SAMPLES: u32 = 4; // 1 画素を何点で描くか。形のふちをなめらかにする
 pub(super) const NEAR: f32 = 0.05;
 pub(super) const LAMPS: usize = 24; // 一度に点く明かりの数
-pub(super) const SHADES: usize = 32; // 一度に落とす床の影の数
+pub(super) const SHADES: usize = 256; // 一度に影を落とす面の数。同じ面に 2 つ落ちれば 2 と数える
+pub(super) const SHEETS: usize = 96; // 影の絵の数。平らにつながった床では、1 枚を何枚もの面に使う
 pub(super) const GRIPS: usize = 4; // 一度に手に持つ物の数
 
 // 画面全体を塗る、仕上げの段。finish.wgsl の関数と同じ名前
@@ -76,6 +77,7 @@ fn constants() -> String {
         ("CLOUD", f(own::CLOUD as f32)),
         ("LUMPS", list("vec4f", lumps)),
         ("LAYERS", format!("{}u", sprite::LAYERS)),
+        ("SIDE", f(SIDE as f32)),
         ("FAR", f(own::FAR)),
         ("SKY", f(own::SKY)),
         ("SHIFT", f(own::SHIFT)),
@@ -231,8 +233,8 @@ impl Context {
                 view_formats: &[],
             }),
             views: std::array::from_fn(|_| buffer(&device, w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST, &[0; size_of::<View>()])),
-            shades: buffer(&device, w::BufferUsages::STORAGE | w::BufferUsages::COPY_DST, &[0; SHADES * 48]),
-            shadows: picture(&device, &queue, (SIDE, SIDE), SHADES, 1, w::TextureFormat::R8Unorm, &[255; SIDE * SIDE * SHADES]),
+            shades: buffer(&device, w::BufferUsages::STORAGE | w::BufferUsages::COPY_DST, &[0; SHADES * size_of::<Shadow>()]),
+            shadows: picture(&device, &queue, (SIDE, SIDE), SHEETS, 1, PICTURE, &vec![255; SIDE * SIDE * SHEETS * 4]),
             frame,
             ground,
             figure,

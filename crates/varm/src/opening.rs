@@ -6,7 +6,7 @@
 use crate::body::{Body, Pose};
 use crate::cast::{self, Appearance, CAST, FACES};
 use crate::effects::Effects;
-use crate::game::Art;
+use crate::game::{Art, bomb_shade};
 use crate::math::{Camera, Vec3, v3};
 use crate::model::{Bone, Glow, Models};
 use crate::player::Player;
@@ -274,7 +274,9 @@ impl Show {
             let who = CAST[LOOKS[id % LOOKS.len()]];
             let sniper = (id == SCOPED).then_some(&opening.sniper.0[0]);
             let expression = FACES[(m[15] as usize).min(FACES.len() - 1)];
-            body.draw_posed(r, &c, models, Appearance { who, side: id / CAST.len(), expression }, Some((pose, sniper)));
+            let (looks, staged) = (Appearance { who, side: id / CAST.len(), expression }, Some((pose, sniper)));
+            body.shade_posed(r, &c, scene, models, looks, staged, false);
+            body.draw_posed(r, &c, models, looks, staged);
             if m[8] > 0. {
                 lights.push((body.muzzle_posed(pose, sniper.is_some()), m[8]));
                 flashes = flashes.max(m[8]);
@@ -283,6 +285,7 @@ impl Show {
         let b = Bone::new(spot, 0.6, 0.);
         if shown {
             let glow = Glow { soft: v3(0.21, 0.24, 0.33), hard: v3(0.54, 0.4, 0.32), dir: v3(-0.42, 0.78, -0.47) };
+            bomb_shade(r, scene, &c, &models.0[cast::BOMB], &b);
             r.mesh(&c, &models.0[cast::BOMB][0], &b, &cast::colors(CAST[0], 0), &glow);
         }
         r.meshes(&c, workers);

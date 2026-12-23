@@ -97,6 +97,7 @@ pub struct Mesh {
     pub(crate) texel: f32,         // 模様の 1 画素の大きさ（m）
     pub(crate) fours: Vec<Four>,   // corners を、まとめて計算できるように並べ直したもの
     pub(crate) sides: Vec<[u16; 3]>, // 面の辺 (a, b)、(b, c)、(c, a) の向こう側の面。なければ EDGE
+    pub(crate) loose: Vec<(u16, u8)>, // 向こう側の面が、別の面と組になっている辺（面の番号と、何番目の辺か）。3 枚以上の面が集まる所にある
 }
 
 pub(crate) const EDGE: u16 = u16::MAX;
@@ -164,8 +165,8 @@ impl Mesh {
                 stuff: four.map(|c| c.stuff),
             }
         }).collect();
-        let sides = sides(&corners, &faces);
-        Mesh { total: corners.len(), corners, faces, middle, reach, atlas: None, texel: 0.0, fours, sides }
+        let (sides, loose) = sides(&corners, &faces);
+        Mesh { total: corners.len(), corners, faces, middle, reach, atlas: None, texel: 0.0, fours, sides, loose }
     }
 }
 
@@ -186,8 +187,8 @@ impl Mesh {
     }
 }
 
-// 面ごとに、辺の向こう側の面を探す。模様の継ぎ目で分かれた頂点も、位置が同じなら同じ点とみなす
-fn sides(corners: &[Corner], faces: &[[u16; 3]]) -> Vec<[u16; 3]> {
+// 面ごとに、辺の向こう側の面を探す（Mesh の sides と loose）。模様の継ぎ目で分かれた頂点も、位置が同じなら同じ点とみなす
+fn sides(corners: &[Corner], faces: &[[u16; 3]]) -> (Vec<[u16; 3]>, Vec<(u16, u8)>) {
     const NONE: u32 = u32::MAX;
     let hash = |v: u64, bits: u32| (v.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - bits)) as usize;
     // 位置ごとの、最初の頂点の番号
@@ -213,17 +214,23 @@ fn sides(corners: &[Corner], faces: &[[u16; 3]]) -> Vec<[u16; 3]> {
     let mut edges: Vec<(u32, u32, u32)> = vec![(NONE, NONE, NONE); 1 << bits];
     let ends = |face: &[u16; 3], k: usize| (same[face[k] as usize], same[face[(k + 1) % 3] as usize]);
     let start = |(a, b): (u32, u32)| hash((a as u64) << 32 | b as u64, bits);
+    let mut loose = Vec::new();
     for (i, face) in faces.iter().enumerate() {
         for k in 0..3 {
             let edge = ends(face, k);
-            let mut at = start(edge);
+            let (mut at, mut first) = (start(edge), true);
             while edges[at].2 != NONE {
+                first &= (edges[at].0, edges[at].1) != edge;
                 at = (at + 1) & ((1 << bits) - 1);
             }
             edges[at] = (edge.0, edge.1, i as u32);
+            // 組になるのは、それぞれの向きの最初の面どうし
+            if !first {
+                loose.push((i as u16, k as u8));
+            }
         }
     }
-    faces.iter().map(|face| core::array::from_fn(|k| {
+    let sides = faces.iter().map(|face| core::array::from_fn(|k| {
         let (a, b) = ends(face, k);
         let mut at = start((b, a));
         loop {
@@ -233,7 +240,8 @@ fn sides(corners: &[Corner], faces: &[[u16; 3]]) -> Vec<[u16; 3]> {
                 _ => at = (at + 1) & ((1 << bits) - 1),
             }
         }
-    })).collect()
+    })).collect();
+    (sides, loose)
 }
 
 pub const LEVELS: usize = 8; // 描く形の段階の数。細かい形から粗い形まで。最後の段は、床に映る景色だけに使う

@@ -85,6 +85,7 @@ pub trait Draw {
     fn mirror(&self, _camera: &Camera) -> Option<Camera> { None }
     fn turn(&mut self) {}
     fn hidden(&self, camera: &Camera, min: Vec3, max: Vec3) -> bool;
+    fn shows(&self, camera: &Camera, face: usize, min: Vec3, max: Vec3) -> bool; // 面の、箱に入る所が見えているか
     fn shade(&mut self, camera: &Camera, shade: &Shade);
     fn disc(&mut self, camera: &Camera, at: Vec3, radius: f32, color: Vec3, cover: f32, light: bool);
     fn smoke(&mut self, camera: &Camera, at: Vec3, radius: f32, color: Vec3, cover: f32, age: f32, workers: &impl Workers);
@@ -111,6 +112,7 @@ impl Draw for Renderer {
     fn mirror(&self, camera: &Camera) -> Option<Camera> { Renderer::mirror(self, camera) }
     fn turn(&mut self) { Renderer::turn(self) }
     fn hidden(&self, camera: &Camera, min: Vec3, max: Vec3) -> bool { Renderer::hidden(self, camera, min, max) }
+    fn shows(&self, camera: &Camera, face: usize, min: Vec3, max: Vec3) -> bool { Renderer::shows(self, camera, face, min, max) }
     fn shade(&mut self, camera: &Camera, shade: &Shade) { Renderer::shade(self, camera, shade) }
     fn disc(&mut self, camera: &Camera, at: Vec3, radius: f32, color: Vec3, cover: f32, light: bool) { Renderer::disc(self, camera, at, radius, color, cover, light) }
     fn smoke(&mut self, camera: &Camera, at: Vec3, radius: f32, color: Vec3, cover: f32, age: f32, workers: &impl Workers) { Renderer::smoke(self, camera, at, radius, color, cover, age, workers) }

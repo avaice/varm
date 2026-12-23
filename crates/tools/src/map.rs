@@ -27,6 +27,8 @@ struct File {
     #[serde(default)]
     steam: Vec<Steam>,
     wear: Option<f32>, // 汚れとむらの強さ
+    #[serde(default)]
+    gloss: BTreeMap<String, f32>, // このマップでだけ、つやを変える材質
     solids: Vec<serde_json::Value>, // 何番目が間違っているかを言えるように、後で 1 つずつ読む
 }
 
@@ -206,7 +208,11 @@ pub fn load(path: &Path, materials: &Materials) -> Result<Level, String> {
 
 fn build(file: File, materials: &Materials) -> Result<Level, String> {
     let sky = Sky { horizon: vec(file.sky.horizon), zenith: vec(file.sky.zenith), glow: vec(file.sky.glow) };
-    let mut level = Level::new(materials.clone(), sky);
+    let mut materials = materials.clone();
+    for (name, gloss) in &file.gloss {
+        materials.get_mut(name).ok_or_else(|| format!("gloss: 材質 {name} はありません"))?.gloss = *gloss;
+    }
+    let mut level = Level::new(materials, sky);
     level.cloud = file.sky.cloud.unwrap_or(level.cloud);
     level.haze = file.sky.haze.unwrap_or(level.haze);
     level.dust = file.sky.dust.unwrap_or(level.dust);
@@ -335,7 +341,8 @@ mod tests {
     use super::*;
     use varm::body::{Body, Place};
     use varm::cast::{CAST, Character};
-    use varm::model::Models;
+    use varm::model::{Bone, Corner, Mesh, Models};
+    use varm::sunlit::Caster;
     use varm::player::{Input, Player};
     use crate::pack::pack;
     use crate::trace::{Grid, Tracer};
@@ -399,7 +406,7 @@ mod tests {
     fn walk(solids: &str) -> Vec3 {
         let floor = r#"{"type": "box", "material": "wall", "min": [0, -1, 0], "max": [9, 0, 9]}"#;
         let level = level(&format!("{floor}, {solids}")).unwrap();
-        let scene = Scene { sun: level.sun, sky: level.sky, attack: level.attack, defend: vec![], sites: vec![], links: vec![], textures: vec![], faces: vec![], solids: level.solids, blocks: vec![], points: vec![], vis: Default::default(), index: Default::default(), minimap: None, dome: vec![], air: Default::default() };
+        let scene = Scene { sun: level.sun, sky: level.sky, attack: level.attack, defend: vec![], sites: vec![], links: vec![], textures: vec![], faces: vec![], solids: level.solids, blocks: vec![], points: vec![], vis: Default::default(), index: Default::default(), sunlit: Default::default(), minimap: None, dome: vec![], air: Default::default() };
         let mut player = Player::new(scene.attack[0].at, scene.attack[0].yaw);
         for _ in 0..90 {
             player.step(&scene, Input { forward: 1.0, ..Input::default() }, 1.0, 1.0 / 60.0);
@@ -422,7 +429,7 @@ mod tests {
     #[test]
     fn shots_hit_the_part_they_point_at() {
         let level = level(r#"{"type": "box", "material": "wall", "min": [0, -1, 0], "max": [9, 0, 9]}"#).unwrap();
-        let scene = Scene { sun: level.sun, sky: level.sky, attack: level.attack, defend: vec![], sites: vec![], links: vec![], textures: vec![], faces: vec![], solids: level.solids, blocks: vec![], points: vec![], vis: Default::default(), index: Default::default(), minimap: None, dome: vec![], air: Default::default() };
+        let scene = Scene { sun: level.sun, sky: level.sky, attack: level.attack, defend: vec![], sites: vec![], links: vec![], textures: vec![], faces: vec![], solids: level.solids, blocks: vec![], points: vec![], vis: Default::default(), index: Default::default(), sunlit: Default::default(), minimap: None, dome: vec![], air: Default::default() };
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../build/fps/models.bin");
         let models = Models::read(&std::fs::read(path).expect("./dev.sh で build/fps/models.bin を作る")).unwrap();
         let mut body = Body::new(&scene, &Player::new(v3(4.0, 0.0, 6.0), std::f32::consts::PI));
@@ -493,17 +500,7 @@ mod tests {
     #[test]
     fn little_memory_draws_the_same_picture() {
         let level = level(r#"{"type": "box", "material": "wall", "min": [0, -1, 0], "max": [9, 0, 9]}, {"type": "box", "material": "wall", "min": [2, 0, 3], "max": [5, 1.3, 4.1], "rotate": [0, 30, 0]}"#).unwrap();
-        let tracer = Tracer::new(&level, vec![v3(1.0, 1.0, 1.0); 2]);
-        let grids = tracer.bake(&tracer.glow(), 1);
-        let (mut faces, mut blocks, mut points) = (vec![], vec![], vec![]);
-        for (part, grid) in level.parts.into_iter().zip(grids) {
-            let Some(grid) = grid else { continue };
-            faces.push(Face { light: blocks.len(), ..part.face });
-            pack(grid, None, &mut blocks, &mut points);
-        }
-        let texture = || Texture::new((4, 4), 1.0, Skin::default(), (0..16u8).map(|i| [i * 15, i * 9, i * 3]));
-        let scene = Scene { sun: level.sun, sky: level.sky, attack: level.attack, defend: vec![], sites: vec![], links: vec![], textures: vec![texture(), texture()], faces, solids: level.solids, blocks, points, vis: Default::default(), index: Default::default(), minimap: None, dome: vec![], air: Default::default() };
-        let scene = Scene::read(&scene.write(crate::texture::pack)).unwrap();
+        let scene = baked(level, 1.0, 1);
         let mut renderers = [0, 64 << 20].map(|limit| Renderer::new(&scene, 160, 120, limit));
         for i in 0..24 {
             let camera = Camera::new(v3(1.0, 1.6, 1.0), i as f32 * 0.5, -0.4);
@@ -516,6 +513,102 @@ mod tests {
             assert!(renderers[0].pixels[..] == renderers[1].pixels[..], "{i}");
         }
         assert!(renderers[0].memory() < renderers[1].memory());
+    }
+
+    // 日なたに落ちる影は、同じ形の箱を置いて焼いた影と同じ所に、同じ濃さで落ちる。建物の影の中では、二重に暗くならない
+    #[test]
+    fn shadows_of_people_match_baked_ones() {
+        let (low, high) = ([v3(3.6, 0.0, 4.0), v3(2.0, 0.0, 6.6)], [v3(4.0, 1.7, 4.5), v3(2.3, 0.8, 7.2)]); // 日なたの物と、塀の影の中の物
+        let map = |more: &str| {
+            let mut level = level(&(r#"{"type": "box", "material": "wall", "min": [0, -1, 0], "max": [9, 0, 9]}, {"type": "box", "material": "wall", "min": [1, 0, 5.5], "max": [1.4, 3, 9]}"#.to_string() + more)).unwrap();
+            (level.sun, level.sunlight) = (v3(-0.5, 0.8, -0.2).unit(), v3(6.0, 5.0, 4.0));
+            baked(level, 0.5, 24)
+        };
+        let solid = |i: usize| format!(r#", {{"type": "box", "material": "wall", "min": [{}, 0, {}], "max": [{}, {}, {}]}}"#, low[i].x, low[i].z, high[i].x, high[i].y, high[i].z);
+        let (empty, full) = (map(""), map(&solid(0)));
+        let (wide, tall) = (640, 480);
+        let camera = Camera::new(v3(5.0, 2.6, 0.6), -0.1, -0.5);
+        let draw = |scene: &Scene| {
+            let mut renderer = Renderer::new(scene, wide, tall, 64 << 20);
+            renderer.draw(scene, &camera, &Alone);
+            while !renderer.settled() {
+                renderer.draw(scene, &camera, &Alone);
+            }
+            renderer
+        };
+        let (mut renderer, baked) = (draw(&empty), draw(&full));
+        let clear = renderer.pixels.to_vec();
+        let shapes = [0, 1].map(|i| cuboid(low[i], high[i]));
+        for i in [0, 1] {
+            let foot = v3((low[i].x + high[i].x) * 0.5, 0.0, (low[i].z + high[i].z) * 0.5);
+            let caster = Caster::new(&empty, &renderer, &camera, foot, low[i], high[i]);
+            assert_eq!(caster.is_some(), i == 0, "{i}"); // 日陰に立つ物の影は、調べる前にやめる
+            if let Some(mut caster) = caster {
+                caster.add(&shapes[i], &Bone::new(Vec3::default(), 0.0, 0.0), None);
+                caster.cast(&mut renderer, &camera);
+            }
+        }
+        // 床の点 p から向き dir に、箱 i を広げたり縮めたりしたものがあるか
+        let hits = |p: Vec3, dir: Vec3, i: usize, more: f32| {
+            let ends = [(p.x, dir.x, low[i].x, high[i].x), (p.y, dir.y, low[i].y, high[i].y), (p.z, dir.z, low[i].z, high[i].z)].map(|(p, d, low, high)| {
+                let (a, b) = ((low - more - p) / d, (high + more - p) / d);
+                (a.min(b), a.max(b))
+            });
+            ends.iter().map(|e| e.0).fold(0.0, f32::max) < ends.iter().map(|e| e.1).fold(f32::MAX, f32::min)
+        };
+        let bright = |pixel: u32| (pixel & 255) + (pixel >> 8 & 255) + (pixel >> 16 & 255);
+        let half = varm::render::HALF_WIDTH;
+        let (mut dark, mut plain) = (vec![], vec![]);
+        for (x, y) in (0..tall).flat_map(|y| (0..wide).map(move |x| (x, y))) {
+            let at = |v: usize, count: usize| (v as f32 + 0.5 - count as f32 * 0.5) / (wide as f32 * 0.5) * half;
+            let ray = camera.forward + camera.right * at(x, wide) - camera.up * at(y, tall);
+            let p = camera.eye + ray * (camera.eye.y / -ray.y);
+            // 箱と塀に隠れない、床の見える所だけを比べる
+            if ray.y > -0.05 || !(0.1..8.9).contains(&p.x) || !(0.1..8.9).contains(&p.z) || hits(p, camera.eye - p, 0, 0.05) || (0.9..1.5).contains(&p.x) || p.x < 0.9 && p.z > 5.0 {
+                continue;
+            }
+            let i = y * renderer.stride() + x;
+            let (before, after, want) = (bright(clear[i]), bright(renderer.pixels[i]), bright(baked.pixels[i]));
+            let sun = empty.sun;
+            if hits(p + v3(0.0, 0.001, 0.0), sun, 0, -0.06) {
+                dark.push((before, after, want));
+            } else if !hits(p + v3(0.0, 0.001, 0.0), sun, 0, 0.10) {
+                plain.push((before, after, want));
+            }
+        }
+        assert!(dark.len() > 500 && plain.len() > 100_000, "{} {}", dark.len(), plain.len());
+        let mean = |list: &[(u32, u32, u32)], pick: fn(&(u32, u32, u32)) -> u32| list.iter().map(pick).sum::<u32>() as f32 / list.len() as f32 / 3.0;
+        let (before, after, want) = (mean(&dark, |v| v.0), mean(&dark, |v| v.1), mean(&dark, |v| v.2));
+        assert!(after < before * 0.75 && (after - want).abs() < 3.0, "{before} {after} {want}");
+        assert!(plain.iter().all(|(before, after, _)| before.abs_diff(*after) <= 6)); // ふちのぼけの分だけは変わる
+    }
+
+    // 向かい合う 2 つの角が low と high の箱
+    fn cuboid(low: Vec3, high: Vec3) -> Mesh {
+        let corners = (0..8).map(|i| {
+            let pick = |bit: usize, a: f32, b: f32| if i >> bit & 1 == 0 { a } else { b };
+            Corner { at: v3(pick(0, low.x, high.x), pick(1, low.y, high.y), pick(2, low.z, high.z)), normal: v3(0.0, 1.0, 0.0), stuff: 0, shade: 1.0, uv: [0; 2] }
+        }).collect();
+        let sides: [[u16; 4]; 6] = [[0, 1, 3, 2], [4, 6, 7, 5], [0, 4, 5, 1], [2, 3, 7, 6], [0, 2, 6, 4], [1, 5, 7, 3]];
+        Mesh::new(corners, sides.iter().flat_map(|[a, b, c, d]| [[*a, *b, *c], [*a, *c, *d]]).collect())
+    }
+
+    // level を、材質の反射率 white で焼いたもの
+    fn baked(level: Level, white: f32, samples: usize) -> Scene {
+        let (grids, air) = {
+            let tracer = Tracer::new(&level, vec![v3(white, white, white); 2]);
+            let glow = tracer.glow();
+            (tracer.bake(&glow, samples), crate::air::bake(&tracer, &glow, 1))
+        };
+        let (mut faces, mut blocks, mut points) = (vec![], vec![], vec![]);
+        for (part, grid) in level.parts.into_iter().zip(grids) {
+            let Some(grid) = grid else { continue };
+            faces.push(Face { light: blocks.len(), ..part.face });
+            pack(grid, None, &mut blocks, &mut points);
+        }
+        let texture = || Texture::new((4, 4), 1.0, Skin::default(), (0..16u8).map(|i| [i * 15, i * 9, i * 3]));
+        let scene = Scene { sun: level.sun, sky: level.sky, attack: level.attack, defend: vec![], sites: vec![], links: vec![], textures: vec![texture(), texture()], faces, solids: level.solids, blocks, points, vis: Default::default(), index: Default::default(), sunlit: Default::default(), minimap: None, dome: vec![], air: Default::default() };
+        Scene::read(&[scene.write(crate::texture::pack), air.tail()].concat()).unwrap()
     }
 
     #[test]

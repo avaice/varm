@@ -146,6 +146,11 @@ impl Shapes {
         };
         Shapes { slabs: scene.faces.iter().zip(&balls).map(slab).collect(), groups, grouped }
     }
+
+    // 面の向きと、向き · 点
+    pub fn plane(&self, face: usize) -> Option<(Vec3, f32)> {
+        self.slabs.get(face).map(|slab| (slab.normal, slab.distance))
+    }
 }
 
 // 画面の端の向き
@@ -217,6 +222,11 @@ impl Sight {
         for span in self.rows.iter().flatten().filter(|span| span.face() < WALL) {
             bits[span.face() as usize / 32] |= 1 << (span.face() % 32);
         }
+    }
+
+    // 面が、今の絵のどこかに見えているか
+    pub fn shows(&self, face: usize) -> bool {
+        self.seen.get(face / 32).is_some_and(|word| word >> (face % 32) & 1 != 0)
     }
 
     // 奥行きの表の行を、まだなら作る

@@ -1,7 +1,7 @@
 // 対戦の進行。5 対 5 で、爆弾を置く側と守る側に分かれてラウンドを重ねる。TDM では倒されても生き返り、倒した数を競う
 use crate::around::Around;
 use crate::actor::{Actor, FLASH};
-use crate::body::{Body, Fit, Place};
+use crate::body::{Body, Fit, Place, SKYLIGHT, lit, near, rough};
 use crate::cast::{self, Appearance, CAST, Expression};
 use crate::bot::{Brain, Post, flat};
 use crate::chat::{Chat, Tone, Topic};
@@ -10,7 +10,7 @@ use crate::held::{Held, Shine};
 use crate::grenade::{self, Grenade, Smoke, Toss, Tossed};
 use crate::math::{Camera, Vec3, v3};
 use crate::mind::Mind;
-use crate::model::{Bone, Glow, Models};
+use crate::model::{Bone, Models, Part};
 use crate::motes::{self, Motes};
 use crate::nav::{Nav, covered, sees, walled};
 use crate::player::{Input, Player, SPEED};
@@ -21,6 +21,7 @@ use crate::scene::Scene;
 use crate::shade::{Limb, Shade};
 use crate::sound::{Noise, Sound};
 use crate::sprite::Sprite;
+use crate::sunlit::Caster;
 use crate::surface::Mark;
 use crate::sweep::Sweep;
 use crate::tactics::Tactics;
@@ -1540,11 +1541,9 @@ impl Game {
         }
         renderer.begin(scene, &camera, self.zoom(), workers);
         if self.mode == Mode::Walk {
-            for i in 1..self.actors.len() {
-                if self.actors[i].alive() {
-                    self.actors[i].body.draw(renderer, &camera, &art.models, self.appearance(i));
-                }
-            }
+            let others = (1..self.actors.len()).filter(|i| self.actors[*i].alive());
+            others.clone().for_each(|i| self.actors[i].body.shade(renderer, &camera, scene, &art.models, self.appearance(i), false));
+            others.for_each(|i| self.actors[i].body.draw(renderer, &camera, &art.models, self.appearance(i)));
             renderer.meshes(&camera, workers);
             self.drift(renderer, scene, &camera);
             return;
@@ -1555,6 +1554,13 @@ impl Game {
         let mut order: Vec<usize> = (0..self.actors.len()).filter(|i| *i != self.watched || !self.actors[*i].alive() && self.dead > 0.9).collect();
         let gap = |i: usize| (self.actors[i].player.at - camera.eye).length();
         order.sort_by(|a, b| gap(*a).total_cmp(&gap(*b)));
+        // 自分の影も落とす。体は見えない
+        for (i, actor) in self.actors.iter().enumerate() {
+            let own = i == self.watched && !order.contains(&i);
+            if !own || actor.alive() {
+                actor.body.shade(renderer, &camera, scene, &art.models, self.appearance(i), own);
+            }
+        }
         for i in &order {
             self.actors[*i].body.draw(renderer, &camera, &art.models, self.appearance(*i));
         }
@@ -1654,20 +1660,31 @@ impl Game {
         if renderer.size_at(camera, at, 0.4).is_none() {
             return;
         }
-        let above = at + v3(0.0, 0.4, 0.0);
-        let light = scene.light_at(above);
-        let sunny = scene.sun.y > 0.0 && scene.trace(above, scene.sun, 200.0).is_none();
-        let glow = Glow { soft: light * 0.9, hard: light * 0.6, dir: if sunny { scene.sun } else { v3(0.35, 0.80, 0.48) } };
+        let (glow, _) = lit(scene, at + v3(0.0, 0.4, 0.0));
         let bone = bomb_bone(at);
-        let across = |y: f32, z: f32| Limb { from: bone.place(v3(-0.13, y, z)), to: bone.place(v3(0.13, y, z)), thick: (0.06, 0.06) };
-        renderer.shade(camera, &Shade::new(&[across(0.05, -0.05), across(0.05, 0.05), across(0.15, -0.04), across(0.15, 0.04)], at.y, glow.dir, sunny));
         let bomb = &self.art.models.0[cast::BOMB];
+        bomb_shade(renderer, scene, camera, bomb, &bone);
         renderer.mesh(camera, &bomb[Fit::new(renderer, camera).level(&bomb[0], &bone)], &bone, &cast::colors(CAST[0], ATTACK), &glow);
     }
 }
 
 fn bomb_bone(at: Vec3) -> Bone {
     Bone::new(at, 0.6, 0.0)
+}
+
+// 床に置いた爆弾の影
+pub fn bomb_shade(renderer: &mut impl Draw, scene: &Scene, camera: &Camera, bomb: &Part, bone: &Bone) {
+    let (at, wide) = (bone.at, v3(0.25, 0.0, 0.25));
+    if let Some(mut caster) = Caster::new(scene, renderer, camera, at, at - wide, at + wide + v3(0.0, 0.3, 0.0)) {
+        caster.add(&bomb[rough(caster.slack())], bone, None);
+        caster.cast(renderer, camera);
+    }
+    let floors = scene.floors(at, 0.4);
+    let power = scene.sunlit.dim(scene, &floors, at);
+    if power > 0.0 {
+        let across = |y: f32, z: f32| Limb { from: bone.place(v3(-0.13, y, z)), to: bone.place(v3(0.13, y, z)), thick: (0.06, 0.06) };
+        renderer.shade(camera, &Shade::new(&[across(0.05, -0.05), across(0.05, 0.05), across(0.15, -0.04), across(0.15, 0.04)], at.y, SKYLIGHT, power, floors, near(renderer, camera, at)));
+    }
 }
 
 // 爆弾が光っている間か。残りが少ないほど間隔が短い

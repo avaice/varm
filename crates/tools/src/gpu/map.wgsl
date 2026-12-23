@@ -1,4 +1,4 @@
-// マップの面と空。varm の surface（模様 × 焼いた光 × 凹凸）、shade（床の影）、mirror（床の映り込み）と同じ計算
+// マップの面と空。varm の surface（模様 × 焼いた光 × 凹凸）、shade（人物の影）、mirror（床の映り込み）と同じ計算
 
 struct Slab {
     plane: vec4f, // 法線と、法線 · 点
@@ -9,15 +9,16 @@ struct Slab {
 }
 
 struct Shade {
-    corner: vec4f,
-    s: vec4f, // 辺の向きを、長さの 2 乗で割ったもの
-    t: vec4f,
+    corner: vec4f, // 絵の左上に当たる点と、影の落ちる面の番号
+    across: vec4f, // corner からの位置との内積が、絵の上の横の割合になる向きと、絵の番号
+    down: vec4f,
+    size: vec4f, // 絵の大きさ（画素）。shadows の 1 枚の、左上の一部を使う
 }
 
 @group(0) @binding(1) var soft: sampler;
 @group(0) @binding(2) var glass: texture_2d<f32>; // 床に映る景色
-@group(0) @binding(3) var<storage, read> shades: array<Shade>;
-@group(0) @binding(4) var shadows: texture_2d_array<f32>;
+@group(0) @binding(3) var<storage, read> shades: array<Shade>; // 面の番号の順
+@group(0) @binding(4) var shadows: texture_2d_array<f32>; // 残る光の 3 乗根
 
 @group(1) @binding(0) var<storage, read> slabs: array<Slab>;
 @group(1) @binding(1) var<storage, read> blocks: array<u32>; // 光の点のまとまりの、lights の上の位置（横 12 ビット、縦 14 ビット）と粗さ
@@ -42,6 +43,7 @@ struct Spot {
     @location(0) place: vec3f,
     @location(1) st: vec2f, // 面の上の位置（m）
     @location(2) @interpolate(flat) face: u32,
+    @location(3) @interpolate(flat) list: vec2u, // 面に落ちる影の、shades の中の範囲
 }
 
 struct Paint {
@@ -53,7 +55,13 @@ struct Paint {
     // 裏から見る面は描かない
     let plane = slabs[in.face].plane;
     let front = dot(plane.xyz, view.eye.xyz) > plane.w;
-    return Spot(select(vec4f(0.0, 0.0, 0.0, 1.0), seen(in.at), front), in.at, in.st, in.face);
+    var list = vec2u(0u);
+    for (var i = 0u; i < u32(view.floor.z); i++) {
+        if (u32(shades[i].corner.w) == in.face) {
+            list = vec2u(select(i, list.x, list.y > 0u), i + 1u);
+        }
+    }
+    return Spot(select(vec4f(0.0, 0.0, 0.0, 1.0), seen(in.at), front), in.at, in.st, in.face, list);
 }
 
 // 面の上の st に届く光。3 方向ごと
@@ -98,20 +106,15 @@ fn struck(face: u32, st: vec2f, pixel: f32) -> vec2f {
     return keep;
 }
 
-// 床の影。色に掛ける割合
-fn shaded(place: vec3f) -> f32 {
-    var keep = 1.0;
-    for (var i = 0u; i < u32(view.floor.z); i++) {
-        let corner = shades[i].corner.xyz;
-        // 視線が床を通るまでの割合。床とほぼ同じ奥行きの所だけに落とす
-        let far = (corner.y - view.eye.y) / (place.y - view.eye.y);
-        if (view.eye.y <= corner.y || !(far > 0.97 && far < 1.012)) {
-            continue;
-        }
-        let p = view.eye.xyz + (place - view.eye.xyz) * far - corner;
-        let at = vec2f(dot(p, shades[i].s.xyz), dot(p, shades[i].t.xyz));
+// 人物などの影。色に掛ける割合
+fn shaded(list: vec2u, place: vec3f) -> vec3f {
+    var keep = vec3f(1.0);
+    for (var i = list.x; i < list.y; i++) {
+        let p = place - shades[i].corner.xyz;
+        let at = vec2f(dot(p, shades[i].across.xyz), dot(p, shades[i].down.xyz));
         if (all(at >= vec2f(0.0)) && all(at <= vec2f(1.0))) {
-            keep *= textureSampleLevel(shadows, soft, at, i, 0.0).r;
+            let size = shades[i].size.xy;
+            keep *= textureSampleLevel(shadows, soft, clamp(at * size, vec2f(0.5), size - 0.5) / SIDE, i32(shades[i].across.w), 0.0).rgb;
         }
     }
     return keep;
@@ -159,7 +162,7 @@ fn tile(in: Spot) -> vec3f {
     }
     let light = arriving * (faces * faces * ((1.0 + grain.z) / (1.0 + dot(slope, slope)) / count));
     let keep = struck(in.face, in.st, pixel);
-    let color = texel.rgb * root(light * (1.0 / MAX)) * (keep.x * shaded(in.place));
+    let color = texel.rgb * root(light * (1.0 / MAX)) * keep.x * shaded(in.list, in.place);
     if (slab.light.w == 0u || f32(slab.light.w) != view.floor.x) {
         return color;
     }

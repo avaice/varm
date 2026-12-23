@@ -14,7 +14,7 @@ use varm::{
     post::Look,
     render::{Draw, HALF_WIDTH},
     held::Shine,
-    shade::{SIDE, Shade},
+    shade::Shade,
     work::Workers,
 };
 
@@ -160,21 +160,28 @@ impl Draw for Gpu {
         false
     }
 
+    fn shows(&self, camera: &Camera, _: usize, min: Vec3, max: Vec3) -> bool {
+        self.sees(camera, (min + max) * 0.5, (max - min).length() * 0.5)
+    }
+
     fn shade(&mut self, _: &Camera, shade: &Shade) {
-        let i = self.view.floor[2] as usize;
-        if i == SHADES {
+        let (sheet, (wide, tall)) = (self.sheets, shade.size);
+        if sheet == SHEETS || self.shades.len() + shade.faces.len() > SHADES {
             return;
         }
-        let edge = |v: Vec3| rgba(v * (1.0 / v.dot(v)), 0.0);
-        self.shades[i] = [rgba(shade.corner, 0.0), edge(shade.s), edge(shade.t)];
-        let keep: Vec<u8> = shade.keep.iter().map(|v| *v as u8).collect();
         self.ctx.queue.write_texture(
-            w::TexelCopyTextureInfo { origin: w::Origin3d { x: 0, y: 0, z: i as u32 }, ..self.ctx.shadows.as_image_copy() },
-            &keep,
-            w::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(SIDE as u32), rows_per_image: None },
-            w::Extent3d { width: SIDE as u32, height: SIDE as u32, depth_or_array_layers: 1 },
+            w::TexelCopyTextureInfo { origin: w::Origin3d { x: 0, y: 0, z: sheet as u32 }, ..self.ctx.shadows.as_image_copy() },
+            cast_slice(&shade.keep[..]),
+            w::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(wide as u32 * 4), rows_per_image: None },
+            extent(wide, tall),
         );
-        self.view.floor[2] += 1.0;
+        self.sheets += 1;
+        self.shades.extend(shade.faces.iter().map(|face| Shadow {
+            corner: rgba(shade.corner, *face as f32),
+            across: rgba(shade.across, sheet as f32),
+            down: rgba(shade.down, 0.0),
+            size: [wide as f32, tall as f32, 0.0, 0.0],
+        }));
     }
 
     fn disc(&mut self, camera: &Camera, at: Vec3, radius: f32, color: Vec3, cover: f32, light: bool) {

@@ -480,16 +480,30 @@ pub const LUMPS: [(Vec3, f32, f32); 5] = [
 ];
 
 impl Renderer {
-    // min と max を角とする箱が、マップの面に全部隠れているか。draw の後に呼ぶ
-    pub fn hidden(&self, camera: &Camera, min: Vec3, max: Vec3) -> bool {
+    // min と max を角とする箱が収まる、画面の上の範囲（左、右、上、下）と、一番手前の 1/z。目の近くか後ろまであれば None
+    fn frame(&self, camera: &Camera, min: Vec3, max: Vec3) -> Option<([usize; 4], f32)> {
         let (mut left, mut right, mut top, mut bottom, mut near) = (f32::MAX, f32::MIN, f32::MAX, f32::MIN, 0.0f32);
         for i in 0..8 {
             let pick = |bit: usize, a: f32, b: f32| if i >> bit & 1 == 0 { a } else { b };
-            let Some((x, y, w)) = self.project(camera, v3(pick(0, min.x, max.x), pick(1, min.y, max.y), pick(2, min.z, max.z))) else { return false };
+            let (x, y, w) = self.project(camera, v3(pick(0, min.x, max.x), pick(1, min.y, max.y), pick(2, min.z, max.z)))?;
             (left, right, top, bottom, near) = (left.min(x), right.max(x), top.min(y), bottom.max(y), near.max(w));
         }
-        let (from, to) = (first(left, self.width), first(right, self.width));
-        (first(top, self.height)..first(bottom, self.height)).all(|y| {
+        Some(([first(left, self.width), first(right, self.width), first(top, self.height), first(bottom, self.height)], near))
+    }
+
+    // 面 face の、min と max を角とする箱に入る所が、見えているか。draw の後に呼ぶ
+    pub fn shows(&self, camera: &Camera, face: usize, min: Vec3, max: Vec3) -> bool {
+        if !self.sight.shows(face) {
+            return false;
+        }
+        let [from, to, top, bottom] = self.frame(camera, min, max).map_or([0, self.width, 0, self.height], |(sides, _)| sides);
+        (top..bottom).any(|y| stretches(&self.sight.rows[y]).any(|(start, end, other)| other == face && start < to && end > from))
+    }
+
+    // min と max を角とする箱が、マップの面に全部隠れているか。draw の後に呼ぶ
+    pub fn hidden(&self, camera: &Camera, min: Vec3, max: Vec3) -> bool {
+        let Some(([from, to, top, bottom], near)) = self.frame(camera, min, max) else { return false };
+        (top..bottom).all(|y| {
             stretches(&self.sight.rows[y]).all(|(start, end, face)| {
                 let (a, b) = (start.max(from), end.min(to));
                 let (at, step) = self.sight.setups[face].w.row(y);

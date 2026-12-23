@@ -260,6 +260,7 @@ fn look(scene: &Scene, args: &[String]) -> Result<(), String> {
     // 近い人の細かい絵は、見えてから何枚かかけて読む
     loop {
         renderer.draw(scene, &camera, &workers);
+        bodies.iter().for_each(|(body, looks)| body.shade(&mut renderer, &camera, scene, &art.models, *looks, false));
         bodies.iter().for_each(|(body, looks)| body.draw(&mut renderer, &camera, &art.models, *looks));
         renderer.meshes(&camera, &workers);
         if renderer.settled() {

@@ -55,6 +55,16 @@ struct View {
     lamps: [[f32; 4]; LAMPS * 2],
 }
 
+// map.wgsl の Shade
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Shadow {
+    corner: [f32; 4],
+    across: [f32; 4],
+    down: [f32; 4],
+    size: [f32; 4],
+}
+
 // 仕上げの 1 段。画面全体を塗る。targets が空なら、出す絵に塗る
 struct Step {
     wash: Wash,
@@ -184,7 +194,8 @@ pub struct Gpu {
     filter: bool,
     fine: bool,
     glow: bool,
-    shades: [[[f32; 4]; 3]; SHADES],
+    shades: Vec<Shadow>,
+    sheets: usize, // 使った影の絵の数
     seed: u32, // 粒子の模様を、1 枚ごとにずらす
 }
 
@@ -248,7 +259,8 @@ impl Gpu {
             filter: true,
             fine: true,
             glow: true,
-            shades: [[[0.0; 4]; 3]; SHADES],
+            shades: Vec::new(),
+            sheets: 0,
             seed: 1,
         };
         Ok((gpu, config))
@@ -258,7 +270,8 @@ impl Gpu {
     fn reset(&mut self, width: usize, height: usize) {
         self.active = false;
         self.view = View::zeroed();
-        (self.people.clear(), self.effects.clear());
+        (self.people.clear(), self.effects.clear(), self.shades.clear());
+        self.sheets = 0;
         if self.targets.size != (width, height, self.fine) {
             self.targets = Targets::new(&self.ctx, width, height, self.fine);
         }
@@ -278,6 +291,9 @@ impl Gpu {
             targets.hud.size(),
         );
         self.view.eye[3] = (seconds * 1.8).clamp(0.0, 1.0);
+        // 面ごとの範囲をシェーダーで探せるように、面の番号の順に並べる
+        self.shades.sort_by(|a, b| a.corner[3].total_cmp(&b.corner[3]));
+        self.view.floor[2] = self.shades.len() as f32;
         ctx.queue.write_buffer(&ctx.views[0], 0, cast_slice(&[self.view]));
         ctx.queue.write_buffer(&ctx.shades, 0, cast_slice(&self.shades[..]));
         let mut encoder = ctx.device.create_command_encoder(&Default::default());

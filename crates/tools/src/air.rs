@@ -1,6 +1,6 @@
 // 空気の明るさを焼く。空間の升ごとに、まわりから届く光の平均と、日の当たる割合を求める
 use crate::trace::{Glow, Random, Tracer, spread_work};
-use varm::air::{Air, ROOF};
+use varm::air::{Air, ROOF, SHAFT};
 use varm::light::encode;
 use varm::math::{Vec3, v3};
 
@@ -12,7 +12,6 @@ const HIGH: f32 = 22.0; // 一番低い所から、この高さまで
 // 屋内の埃に散る光は、日の筋と照明の明るみを強め、照り返しと空の光を弱めて、筋を目立たせる
 const AROUND: f32 = 0.4;
 const LAMPS: f32 = 1.5;
-const SHAFT: f32 = 5.0;
 const AREA: f32 = 3.0; // 屋内か屋外かを決めるときに、空の見え方を平均する範囲（m）
 const LEVELS: usize = 4; // 半分ずつ縮めたものも含めた段の数
 

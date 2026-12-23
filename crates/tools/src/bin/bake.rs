@@ -63,7 +63,7 @@ fn bake() -> Result<(), String> {
     if faces.len() > MAX_FACES {
         return Err(format!("面が多すぎます（{}。{MAX_FACES} まで）", faces.len()));
     }
-    let mut scene = Scene { sun: level.sun, sky: level.sky, attack: level.attack, defend: level.defend, sites: level.sites, links: level.links, textures, faces, solids: level.solids, blocks, points, vis: Vis::default(), index: Default::default(), minimap: None, dome: vec![], air: air.into() };
+    let mut scene = Scene { sun: level.sun, sky: level.sky, attack: level.attack, defend: level.defend, sites: level.sites, links: level.links, textures, faces, solids: level.solids, blocks, points, vis: Vis::default(), index: Default::default(), sunlit: Default::default(), minimap: None, dome: vec![], air: air.into() };
     stage(AIR_PART, 1.0);
     scene.vis = vis::bake(&scene, &solids);
     eprintln!();

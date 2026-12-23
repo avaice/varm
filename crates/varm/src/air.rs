@@ -18,6 +18,7 @@ pub const SLICES: usize = 16; // 奥行きの区切りの数
 pub const FAR: f32 = 80.0; // これより遠くの霞は足さない（m）
 pub const SKY: f32 = 25.0; // 空には、この奥行きまでの分を足す。空の絵には、その奥の霞がもう描いてある
 pub const SHIFT: f32 = 1.5; // 奥行きの区切りは、この分を足した値の対数で等間隔に置く
+pub const SHAFT: f32 = 5.0; // 日なたの升に加わる光は、日の光を 4 で割った散り方の、この倍にして、日の筋を目立たせる
 const FINE: u32 = 88; // code で、log の値の 1 段を何段に分けるかを決める倍率。FAR が 255 に収まる一番細かいもの
 const FORWARD: f32 = 0.3; // 散る光の半分が、来た向きのまま前へ散る偏り。残りの半分は、どの向きにも同じだけ散る
 
@@ -38,6 +39,11 @@ pub struct Air {
 }
 
 impl Air {
+    // 日の光の強さ
+    pub fn sunlight(&self) -> Vec3 {
+        self.sun * (4.0 / SHAFT)
+    }
+
     // マップのデータの後ろに付ける
     pub fn tail(&self) -> Vec<u8> {
         let mut data = Vec::new();

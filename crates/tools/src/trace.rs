@@ -2,13 +2,12 @@
 use crate::bvh::{Ray, Tree};
 use crate::level::{Level, Part};
 use varm::baked::{CELLS, cells};
-use varm::light::BASIS;
+use varm::light::{BASIS, SPREAD};
 use varm::math::{Vec3, v3};
 use varm::scene::{Face, Solid};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
-const SUN_SPREAD: f32 = 0.012; // 影のふちをぼかす
 const BOUNCES: usize = 5;
 const ROUGH: f32 = 0.5; // 照り返しの元になる明るさを求めておく間隔（m）
 const ROUGH_RAYS: usize = 96;
@@ -139,7 +138,7 @@ impl<'a> Tracer<'a> {
     pub(crate) fn shine(&self, light: usize, p: Vec3, n: Vec3, u: f32, v: f32) -> Option<(Vec3, Vec3, f32)> {
         if light == 0 {
             let (a, b) = tangents(self.level.sun);
-            let dir = (self.level.sun + a * ((u - 0.5) * 2.0 * SUN_SPREAD) + b * ((v - 0.5) * 2.0 * SUN_SPREAD)).unit();
+            let dir = (self.level.sun + a * ((u - 0.5) * 2.0 * SPREAD) + b * ((v - 0.5) * 2.0 * SPREAD)).unit();
             return (n.dot(dir) > 0.0).then_some((dir, self.level.sunlight, 1000.0));
         }
         let lamp = &self.level.lamps[light - 1];
@@ -154,7 +153,7 @@ impl<'a> Tracer<'a> {
 
     // center から radius までの点に届きそうな光の番号。normal は平らな面の向き
     pub(crate) fn lights(&self, center: Vec3, radius: f32, normal: Option<Vec3>) -> Vec<usize> {
-        let sun = self.level.sunlight != Vec3::default() && normal.is_none_or(|n| n.dot(self.level.sun) > -SUN_SPREAD * 2.0);
+        let sun = self.level.sunlight != Vec3::default() && normal.is_none_or(|n| n.dot(self.level.sun) > -SPREAD * 2.0);
         let lamps = self.level.lamps.iter().enumerate().filter(|(_, lamp)| {
             let (way, size) = (lamp.center - center, lamp.a.length() + lamp.b.length());
             let near = (way.length() - radius - size).max(0.0);

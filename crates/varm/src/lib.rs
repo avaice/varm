@@ -56,6 +56,7 @@ mod squash;
 mod store;
 pub mod sweep;
 mod tempo;
+pub mod sunlit;
 pub mod surface;
 pub mod tactics;
 pub mod weapon;

@@ -8,6 +8,7 @@ use crate::math::{Vec3, v3};
 use crate::minimap::Minimap;
 use crate::simd::Cpu;
 use crate::squash;
+use crate::sunlit::Sunlit;
 use crate::surface::fineness;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -402,6 +403,7 @@ pub struct Scene {
     pub points: Vec<u32>, // 1 点は 3 方向で、light::squeeze した色
     pub vis: Vis,
     pub index: Index,
+    pub sunlit: Sunlit, // 日の光の当たる面。影を落とすときに使う
     pub minimap: Option<Minimap>, // 手書きのミニマップ。なければ None
     pub dome: Vec<u8>, // 空の絵の JPEG（dome）。なければ空
     pub air: Arc<Air>, // 空気の明るさ
@@ -525,6 +527,7 @@ impl Scene {
                 bits: r.list(Reader::u32)?,
             },
             index: Index::default(),
+            sunlit: Sunlit::default(),
             minimap,
             dome: dome.to_vec(),
             air: Arc::new(air),
@@ -548,15 +551,18 @@ impl Scene {
             }
             scene.textures.push(texture.thin());
         }
-        let words = Vis::words(scene.faces.len());
         let vis = &scene.vis;
         let valid = !scene.attack.is_empty()
             && vis.size.iter().try_fold(1usize, |all, size| all.checked_mul(*size)) == Some(vis.rooms.len())
-            && vis.rooms.iter().all(|room| *room == NONE || (*room as usize + 1) * words <= vis.bits.len())
+            && vis.rooms.iter().all(|room| *room == NONE || (*room as usize + 1) * Vis::words(scene.faces.len()) <= vis.bits.len())
             && scene.faces.len() <= MAX_FACES
             && scene.textures.iter().all(|t| t.wide.is_power_of_two() && t.tall.is_power_of_two())
             && scene.faces.iter().all(|f| f.texture < scene.textures.len() && f.points.len() >= 3 && scene.lit(f));
-        valid.then_some(scene)
+        if !valid {
+            return None;
+        }
+        scene.sunlit = Sunlit::new(&scene, scene.air.sunlight());
+        Some(scene)
     }
 
     // dir の向きで最初に当たる立体。dir の長さは 1
@@ -606,6 +612,27 @@ impl Scene {
             found.sort_unstable();
             found.dedup();
         }
+        found
+    }
+
+    // 点 p から横に reach の中にある、p とだいたい同じ高さの床
+    pub fn floors(&self, p: Vec3, reach: f32) -> Vec<u16> {
+        const STAIR: f32 = 0.30; // 階段の 1 段より少し大きい高さの違い
+        let fits = |i: &u16| {
+            let face = &self.faces[*i as usize];
+            // 傾いた床は、p の真下での高さで比べる
+            face.normal.y > 0.5 && ((face.distance - face.normal.dot(p)) / face.normal.y).abs() < STAIR && [|p: &Vec3| p.x, |p: &Vec3| p.z].iter().all(|axis| {
+                let (low, high) = face.points.iter().map(axis).fold((f32::MAX, f32::MIN), |(low, high), v| (low.min(v), high.max(v)));
+                axis(&p) + reach > low && axis(&p) - reach < high
+            })
+        };
+        if self.index.faces.is_empty() {
+            return (0..self.faces.len() as u16).filter(fits).collect();
+        }
+        let ((left, top), (right, bottom)) = (self.index.cell(p.x - reach, p.z - reach), self.index.cell(p.x + reach, p.z + reach));
+        let mut found: Vec<u16> = (top..=bottom).flat_map(|z| (left..=right).map(move |x| z * self.index.wide + x)).flat_map(|cell| self.index.faces[cell].iter().copied()).filter(fits).collect();
+        found.sort_unstable();
+        found.dedup();
         found
     }
 
