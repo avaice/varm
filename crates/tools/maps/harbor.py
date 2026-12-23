@@ -728,6 +728,7 @@ for i in range(4):
 level = {
     "sun": {"direction": [-0.25, 0.8, -0.55], "color": [7.2, 6.0, 4.6]},
     "sky": {"horizon": [1.7, 1.75, 1.8], "zenith": [0.55, 0.9, 1.6], "glow": [1.6, 1.2, 0.7]},
+    "wear": 1.0,
     "areas": areas,
     "spawns": {
         "attack": [{"at": [x, 0, -27.3], "yaw": 0} for x in (0, -2.2, 2.2, -4.4, 4.4)],
@@ -742,7 +743,7 @@ level = {
 
 with open(os.path.join(HERE, "harbor.json"), "w") as f:
     f.write("{\n")
-    for key in ("sun", "sky"):
+    for key in ("sun", "sky", "wear"):
         f.write(f'  "{key}": {json.dumps(level[key])},\n')
     f.write('  "areas": [\n' + ",\n".join("    " + json.dumps(a) for a in areas) + "\n  ],\n")
     f.write('  "spawns": {\n' + ",\n".join(f'    "{team}": {json.dumps(level["spawns"][team])}' for team in ("attack", "defend")) + "\n  },\n")

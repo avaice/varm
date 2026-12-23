@@ -4,7 +4,7 @@ use crate::cast::{ACCENT, ROSE, SHINE, SKIN};
 use crate::lanes::{Job, Lanes};
 use crate::light::{MAX, cbrt};
 use crate::math::{Camera, Vec3, v3};
-use crate::model::{Atlas, Bone, EDGE, Four, Glow, Mesh, UNIT};
+use crate::model::{Atlas, Bone, EDGE, Four, Glow, Mesh, Moved, Shape, UNIT};
 use crate::render::Renderer;
 use crate::sight::{DEPTH, NEAR, TILE};
 use crate::simd::soon;
@@ -59,7 +59,7 @@ pub(crate) struct Batch {
     bands: Vec<Vec<Face>>, // TALL 行ごとの、掛かっている三角形
     lines: Vec<Vec<[u32; 3]>>, // TALL 行ごとの、輪郭になる辺と、その面の残りの頂点
     front: Vec<bool>, // 今の形の面が、表を向いているか
-    moved: Vec<[[f32; 4]; 3]>, // 動かした頂点
+    moved: Vec<Moved>, // 動かした頂点
     spare: Vec<Face>, // 並べ直すときに使う
 }
 
@@ -125,7 +125,7 @@ impl Renderer {
     }
 
     // shape があれば、頂点を形の座標で動かしてから足す。動かす距離は slack m まで
-    pub fn bent(&mut self, camera: &Camera, mesh: &Mesh, bone: &Bone, colors: &[Vec3], glow: &Glow, shape: Option<(&dyn Fn(Vec3) -> Vec3, f32)>) {
+    pub fn bent(&mut self, camera: &Camera, mesh: &Mesh, bone: &Bone, colors: &[Vec3], glow: &Glow, shape: Option<(&dyn Shape, f32)>) {
         let reach = mesh.reach + shape.map_or(0.0, |(_, slack)| slack);
         let scale = 1.0 / self.pitch();
         let (cx, cy) = (self.width as f32 * 0.5, self.height as f32 * 0.5);
@@ -175,10 +175,8 @@ impl Renderer {
         pieces.push(Piece { atlas, code });
         if let Some((shape, _)) = shape {
             moved.clear();
-            moved.extend(mesh.fours.iter().map(|Four { at: [x, y, z], .. }| {
-                let four: [Vec3; 4] = core::array::from_fn(|i| shape(v3(x[i] as f32, y[i] as f32, z[i] as f32) * UNIT));
-                [four.map(|p| p.x), four.map(|p| p.y), four.map(|p| p.z)]
-            }));
+            moved.extend(mesh.fours.iter().map(|four| Moved(four.at.map(|v| v.map(|v| v as f32 * UNIT)))));
+            shape.bend(moved, self.cpu);
         }
         // 向きは、形の座標で計る
         let turn = |v: Vec3| v3(right.dot(v), bone.up.dot(v), bone.forward.dot(v)) * (1.0 / 127.0);
@@ -311,7 +309,7 @@ impl Renderer {
 // 頂点を画面に写して、光を当てる
 struct Throw<'a> {
     fours: &'a [Four],
-    moved: Option<&'a [[[f32; 4]; 3]]>, // あれば、Four::at の代わりに使う位置（m）
+    moved: Option<&'a [Moved]>, // あれば、Four::at の代わりに使う位置
     base: Vec3,
     axes: [Vec3; 3],
     center: (f32, f32), // 画面の中心（1/16 画素）
@@ -351,7 +349,7 @@ impl Job for Throw<'_> {
         let out = dots.as_mut_ptr().cast::<u8>();
         for (i, four) in fours.iter().enumerate() {
             let at = match moved {
-                Some(moved) => moved[i].each_ref().map(|v| unsafe { L::load(v.as_ptr().cast()) }),
+                Some(moved) => moved[i].0.each_ref().map(|v| unsafe { L::load_a(v.as_ptr().cast()) }),
                 None => four.at.each_ref().map(half),
             };
             let [x, y, z]: [L::V; 3] = core::array::from_fn(|k| L::addf(base[k], dot3(&at, &columns[k])));

@@ -1,11 +1,13 @@
 // 兵士の体。歩く、構える、倒れる形を決めて描き、弾が当たったかを調べる
 use crate::cast::{self, Appearance, Character, Expression};
+use crate::lanes::{Job, Lanes};
 use crate::math::{Camera, Vec3, v3};
-use crate::model::{Bone, Glow, HIT, LEVELS, Mesh, Models, Part};
+use crate::model::{Bone, Glow, HIT, LEVELS, Mesh, Models, Moved, Part, Shape};
 use crate::player::Player;
 use crate::render::Draw;
 use crate::scene::Scene;
 use crate::shade::{Limb, Shade};
+use crate::simd::Cpu;
 use alloc::vec::Vec;
 
 // 形の、関節の位置（右足）。bin/models.rs と共有する
@@ -287,46 +289,71 @@ impl Hem {
         Hem { legs, up, floor: floor + 0.012 - skirt.at.y }
     }
 
-    fn shape(&self, mut p: Vec3) -> Vec3 {
-        let flat = libm::sqrtf(p.x * p.x + p.z * p.z);
-        if flat > 1e-3 {
-            let (ux, uz) = (p.x / flat, p.z / flat);
-            // 軸からこの頂点の向きへ伸ばした線が、太さ r の脚を出る所。
-            // 脚の円の端で押し出しが急に途切れると、走るたびに裾が折り返すので、
-            // 接する放物線まで広げ、離れた頂点へも連続的に力を逃がす
-            let out = |c: Vec3, r: f32| {
-                let (along, side) = (c.x * ux + c.z * uz, c.x * uz - c.z * ux);
-                along + r - side * side / (2.0 * (r + HEM_SIDE))
-            };
-            // 脚のうち、この頂点より上（太さの分だけ下も）にある所。布はそこからまっすぐ垂れる
-            let need = self.legs.iter().fold(0.0f32, |need, &(a, b, r)| {
-                let top = p.y - r;
-                let (from, to) = match (a.y >= top, b.y >= top) {
-                    (false, false) => return need,
-                    (true, true) => (0.0, 1.0),
-                    (true, false) => (0.0, (top - a.y) / (b.y - a.y)),
-                    (false, true) => ((top - a.y) / (b.y - a.y), 1.0),
-                };
-                (0..4).map(|i| out(a + (b - a) * (from + (to - from) * i as f32 / 3.0), r)).fold(need, f32::max)
-            });
-            // 同じ半径に押しつぶすと、表地と裏地が交互に見えてしまう。
-            // 脚の周囲でも元のひだの厚みを残す。
-            let gap = need + 0.32 * (flat - 0.14).max(0.0) - flat;
-            let grow = if gap >= HEM_SOFT {
-                gap
-            } else if gap > -HEM_SOFT {
-                (gap + HEM_SOFT) * (gap + HEM_SOFT) / (4.0 * HEM_SOFT)
-            } else {
-                0.0
-            };
-            let scale = (flat + grow.min(HEM_SLACK)) / flat;
-            (p.x, p.z) = (p.x * scale, p.z * scale);
+}
+
+impl Shape for Hem {
+    fn bend(&self, points: &mut [Moved], cpu: Cpu) {
+        cpu.run(Drape(self, points));
+    }
+}
+
+// Hem の形に、頂点を 4 つずつ動かす
+struct Drape<'a>(&'a Hem, &'a mut [Moved]);
+
+impl Job for Drape<'_> {
+    type Out = ();
+    #[inline(always)]
+    fn run<L: Lanes>(self) {
+        let Drape(hem, points) = self;
+        let all = L::allf;
+        let (zero, one) = (L::zero(), all(1.0));
+        for Moved([x, y, z]) in points {
+            let [px, py, pz] = [&*x, &*y, &*z].map(|v| unsafe { L::load_a(v.as_ptr().cast()) });
+            // 軸からこの頂点への向き
+            let flat = L::sqrtf(L::addf(L::mulf(px, px), L::mulf(pz, pz)));
+            let inverse = L::divf(one, L::maxf(flat, all(1e-3)));
+            let (ux, uz) = (L::mulf(px, inverse), L::mulf(pz, inverse));
+            let mut need = zero;
+            for (a, b, r) in &hem.legs {
+                // 脚のうち、この頂点より上（太さの分だけ下も）にある所。布はそこからまっすぐ垂れる
+                let top = L::subf(py, all(*r));
+                let (low_a, low_b) = (L::moref(top, all(a.y)), L::moref(top, all(b.y)));
+                let out = L::and(low_a, low_b);
+                if L::signs(out) == 15 {
+                    continue;
+                }
+                let cut = L::mulf(L::subf(top, all(a.y)), all(1.0 / (b.y - a.y)));
+                let (from, to) = (L::and(cut, low_a), L::pick(low_b, cut, one));
+                let step = L::mulf(L::subf(to, from), all(1.0 / 3.0));
+                // 軸からこの頂点の向きへ伸ばした線に沿った位置と、横へずれた長さ
+                let along = |v: Vec3| L::addf(L::mulf(all(v.x), ux), L::mulf(all(v.z), uz));
+                let side = |v: Vec3| L::subf(L::mulf(all(v.x), uz), L::mulf(all(v.z), ux));
+                let (far, wide) = (along(*b - *a), side(*b - *a));
+                let mut at = (L::addf(L::addf(along(*a), all(*r)), L::mulf(far, from)), L::addf(side(*a), L::mulf(wide, from)));
+                let by = (L::mulf(far, step), L::mulf(wide, step));
+                let mut most = zero;
+                for _ in 0..4 {
+                    // その線が、太さ r の脚を出る所。脚の円の端で押し出しが急に途切れると、走るたびに裾が折り返すので、
+                    // 接する放物線まで広げ、離れた頂点へも連続的に力を逃がす
+                    most = L::maxf(most, L::subf(at.0, L::mulf(L::mulf(at.1, at.1), all(0.5 / (r + HEM_SIDE)))));
+                    at = (L::addf(at.0, by.0), L::addf(at.1, by.1));
+                }
+                need = L::maxf(need, L::without(most, out));
+            }
+            // 同じ半径に押しつぶすと、表地と裏地が交互に見えてしまう。脚の周囲でも元のひだの厚みを残す
+            let gap = L::subf(L::addf(need, L::mulf(L::maxf(L::subf(flat, all(0.14)), zero), all(0.32))), flat);
+            // gap が -HEM_SOFT から HEM_SOFT までの間は、放物線でなだらかにつなぐ
+            let soft = L::minf(L::maxf(L::addf(gap, all(HEM_SOFT)), zero), all(HEM_SOFT * 2.0));
+            let grow = L::addf(L::mulf(L::mulf(soft, soft), all(0.25 / HEM_SOFT)), L::maxf(L::subf(gap, all(HEM_SOFT)), zero));
+            let grow = L::and(L::minf(grow, all(HEM_SLACK)), L::moref(flat, all(1e-3)));
+            let (px, pz) = (L::addf(px, L::mulf(ux, grow)), L::addf(pz, L::mulf(uz, grow)));
+            let up = [hem.up.x, hem.up.y, hem.up.z].map(all);
+            let above = L::subf(L::addf(L::addf(L::mulf(px, up[0]), L::mulf(py, up[1])), L::mulf(pz, up[2])), all(hem.floor));
+            let below = L::minf(above, zero);
+            for (to, (v, up)) in [x, y, z].into_iter().zip([px, py, pz].into_iter().zip(up)) {
+                unsafe { L::store_a(to.as_mut_ptr().cast(), L::subf(v, L::mulf(up, below))) };
+            }
         }
-        let above = p.dot(self.up) - self.floor;
-        if above < 0.0 {
-            p = p - self.up * above;
-        }
-        p
     }
 }
 
@@ -744,11 +771,9 @@ impl Body {
             Some([from, to]) => between(from, to, (self.fall * 1.25).min(1.0)),
             None => self.held(&bones),
         };
-        // 日なたでは、日の光がほとんどを占める。日陰では、足元のまわりに柔らかく濃い影を置いて、床に立っているように見せる
-        let (hard, soft) = if self.sunny { (0.72, 0.50) } else { (0.60, 0.92) };
         if !camera.flipped() {
             let limbs = self.limbs(&bones, who, (!empty).then_some(&held));
-            renderer.shade(camera, &Shade::new(&limbs, self.ground, self.glow.dir, hard, soft));
+            renderer.shade(camera, &Shade::new(&limbs, self.ground, self.glow.dir, self.sunny));
         }
         let colors = cast::colors(who, side);
         // 逆光でも目と前髪が潰れないよう、頭には環境光を回す。
@@ -844,8 +869,7 @@ impl Body {
         // 長いスカートは傾けずに、脚に当たる所だけ広げる
         if who.gown() {
             let hem = Hem::new(&bones.pelvis, &bones, self.at.y);
-            let shape = |p: Vec3| hem.shape(p);
-            renderer.bent(camera, model(start + cast::SKIRT, &bones.pelvis), &bones.pelvis, &colors, &self.glow, Some((&shape, HEM_SLACK)));
+            renderer.bent(camera, model(start + cast::SKIRT, &bones.pelvis), &bones.pelvis, &colors, &self.glow, Some((&hem, HEM_SLACK)));
         }
         if reaching > 0.0 && !loose && !joined {
             let arms = Reach::new(reaching);
@@ -904,12 +928,38 @@ impl Bones {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // 1 点だけ動かす
+    fn bend(hem: &Hem, p: Vec3, cpu: Cpu) -> Vec3 {
+        let mut points = [Moved([p.x, p.y, p.z].map(|v| [9.0, 9.0, v, 9.0]))];
+        hem.bend(&mut points, cpu);
+        let [x, y, z] = points[0].0;
+        v3(x[2], y[2], z[2])
+    }
+
     #[test]
     fn running_hem_preserves_layer_order() {
         let leg = (v3(0.0, 0.0, -0.35), v3(0.0, -0.7, -0.35), 0.075);
         let hem = Hem { legs: [leg; 4], up: v3(0.0, 1.0, 0.0), floor: -1.0 };
-        let radius = |r: f32| -hem.shape(v3(0.0, -0.6, -r)).z;
-        assert!(radius(0.31) - radius(0.30) > 0.003);
-        assert!(radius(0.30) >= 0.425);
+        for cpu in Cpu::every() {
+            let radius = |r: f32| -bend(&hem, v3(0.0, -0.6, -r), cpu).z;
+            assert!(radius(0.31) - radius(0.30) > 0.003);
+            assert!(radius(0.30) >= 0.425);
+        }
+    }
+
+    // 脚に当たらない所は動かさず、床より下は床の上へ上げる
+    #[test]
+    fn hem_moves_only_what_legs_or_floor_push() {
+        let leg = (v3(0.1, 0.0, 0.0), v3(0.1, -0.4, 0.0), 0.09);
+        let hem = Hem { legs: [leg; 4], up: v3(0.0, 1.0, 0.0), floor: -0.8 };
+        for cpu in Cpu::every() {
+            for p in [v3(0.3, -0.2, 0.1), v3(-0.2, -0.3, 0.25), v3(0.0, 0.3, 0.0), v3(0.0, -0.3, 0.0)] {
+                assert!((bend(&hem, p, cpu) - p).length() < 1e-5, "{p:?} {:?}", bend(&hem, p, cpu));
+            }
+            let p = bend(&hem, v3(0.3, -0.9, 0.1), cpu);
+            assert!((p.y + 0.8).abs() < 1e-5 && p.x > 0.29, "{p:?}");
+            assert!(bend(&hem, v3(0.12, -0.3, 0.0), cpu).x > 0.16);
+        }
     }
 }

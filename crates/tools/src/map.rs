@@ -26,6 +26,7 @@ struct File {
     links: Vec<Area>, // name は、となりのマップの名前
     #[serde(default)]
     steam: Vec<Steam>,
+    wear: Option<f32>, // 汚れとむらの強さ
     solids: Vec<serde_json::Value>, // 何番目が間違っているかを言えるように、後で 1 つずつ読む
 }
 
@@ -210,6 +211,7 @@ fn build(file: File, materials: &Materials) -> Result<Level, String> {
     level.haze = file.sky.haze.unwrap_or(level.haze);
     level.dust = file.sky.dust.unwrap_or(level.dust);
     level.snow = file.sky.snow;
+    level.wear = file.wear.unwrap_or(level.wear);
     level.steam = file.steam.iter().map(|steam| (vec(steam.min), vec(steam.max), steam.haze)).collect();
     if let Some(sun) = file.sun {
         if vec(sun.direction).length() < 1e-3 || sun.direction[1] <= 0.0 {
@@ -336,7 +338,8 @@ mod tests {
     use varm::model::Models;
     use varm::player::{Input, Player};
     use crate::pack::pack;
-    use crate::trace::Tracer;
+    use crate::trace::{Grid, Tracer};
+    use varm::baked::{CELLS, cells};
     use varm::math::Camera;
     use varm::render::Renderer;
     use varm::scene::{Face, Scene, Texture};
@@ -459,6 +462,33 @@ mod tests {
         assert!(air.levels.len() > 1 && air.levels[1].1.iter().any(|texel| texel >> 24 > 50));
     }
 
+    // 汚れは壁ぎわの床に多く付き、光を消したり、明るくしすぎたりはしない
+    #[test]
+    fn dirt_gathers_beside_walls() {
+        let mut level = level(r#"{"type": "box", "material": "wall", "min": [0, -1, 0], "max": [9, 0, 9]}, {"type": "box", "material": "wall", "min": [6, 0, 0], "max": [9, 3, 9]}"#).unwrap();
+        let grids: Vec<Option<Grid>> = level.parts.iter().map(|part| {
+            let (width, height) = (cells(part.face.width) + 1, cells(part.face.height) + 1);
+            Some(Grid { width, height, light: vec![[v3(1.0, 1.0, 1.0); 3]; width * height] })
+        }).collect();
+        level.wear = 0.0;
+        assert!(Tracer::new(&level, vec![]).wear(&grids).iter().all(Option::is_none));
+        level.wear = 1.0;
+        let (mut beside, mut open) = ((0.0, 0), (0.0, 0));
+        for (part, grid) in level.parts.iter().zip(Tracer::new(&level, vec![]).wear(&grids)) {
+            let (face, grid) = (&part.face, grid.unwrap());
+            for (i, light) in grid.light.iter().enumerate() {
+                let v = light[0];
+                assert!([v.x, v.y, v.z].iter().all(|v| (0.1..1.6).contains(v)), "{v:?}");
+                let p = face.origin + face.s * ((i % grid.width) as f32 / CELLS as f32) + face.t * ((i / grid.width) as f32 / CELLS as f32);
+                if face.normal.y > 0.7 && p.y < 0.1 && p.x < 5.9 {
+                    let sum = if p.x > 5.75 { &mut beside } else { &mut open };
+                    *sum = (sum.0 + v.x, sum.1 + 1);
+                }
+            }
+        }
+        assert!(beside.0 / (beside.1 as f32) < open.0 / open.1 as f32 - 0.1, "{beside:?} {open:?}");
+    }
+
     // メモリが足りずにページを手放しながら描いても、できあがる絵は同じ
     #[test]
     fn little_memory_draws_the_same_picture() {
@@ -469,7 +499,7 @@ mod tests {
         for (part, grid) in level.parts.into_iter().zip(grids) {
             let Some(grid) = grid else { continue };
             faces.push(Face { light: blocks.len(), ..part.face });
-            pack(grid, &mut blocks, &mut points);
+            pack(grid, None, &mut blocks, &mut points);
         }
         let texture = || Texture::new((4, 4), 1.0, Skin::default(), (0..16u8).map(|i| [i * 15, i * 9, i * 3]));
         let scene = Scene { sun: level.sun, sky: level.sky, attack: level.attack, defend: vec![], sites: vec![], links: vec![], textures: vec![texture(), texture()], faces, solids: level.solids, blocks, points, vis: Default::default(), index: Default::default(), minimap: None, dome: vec![], air: Default::default() };

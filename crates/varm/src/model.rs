@@ -2,6 +2,7 @@
 use crate::cast::{Character, COUNT, PAINTED_COUNT, SHINE, TABLE_COUNT, THIGH};
 use crate::closeup::Strips;
 use crate::math::{Camera, Vec3, v3};
+use crate::simd::Cpu;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -109,6 +110,26 @@ pub(crate) struct Four {
     pub shade: [i16; 4], // 255 で 1
     pub uv: [[u16; 4]; 2],
     pub stuff: [u8; 4],
+}
+
+// 頂点 4 つの、動かした後の位置（形の座標、m）
+#[derive(Clone, Copy, Default)]
+#[repr(C, align(16))]
+pub struct Moved(pub [[f32; 4]; 3]);
+
+// 描く前に、形の頂点を動かすもの。1 点を動かす関数は、そのまま使える
+pub trait Shape {
+    fn bend(&self, points: &mut [Moved], cpu: Cpu);
+}
+
+impl<F: Fn(Vec3) -> Vec3> Shape for F {
+    fn bend(&self, points: &mut [Moved], _: Cpu) {
+        for Moved([x, y, z]) in points {
+            for i in 0..4 {
+                Vec3 { x: x[i], y: y[i], z: z[i] } = self(v3(x[i], y[i], z[i]));
+            }
+        }
+    }
 }
 
 impl Mesh {

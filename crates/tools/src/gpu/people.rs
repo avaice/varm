@@ -4,7 +4,8 @@ use super::{map::skin, pipes::*, *};
 use std::sync::{Arc, mpsc};
 use varm::{
     cast::{ACCENT, ROSE, SHINE, SKIN},
-    model::{self, Atlas},
+    model::{self, Atlas, Moved, Shape},
+    simd::Cpu,
 };
 
 #[repr(C)]
@@ -29,7 +30,8 @@ struct Record {
 }
 
 struct Form {
-    at: Vec<Vec3>, // 頂点の位置。形を変えるときに使う
+    at: Vec<Moved>, // 頂点の位置。形を変えるときに使う
+    count: usize,
     places: w::Buffer,
     looks: w::Buffer,
     indices: w::Buffer,
@@ -55,6 +57,7 @@ pub(super) struct People {
     pictures: HashMap<usize, Picture>, // 模様の番地ごと。0 は、模様のない形に貼る白
     records: Vec<Record>,
     paints: Vec<[f32; 4]>, // 材質ごとの色とつや。形によって違う分だけ並べる
+    bent: Vec<Moved>, // 形を変えている途中の頂点
     moved: Vec<[f32; 3]>,
     calls: [Vec<Call>; 2], // 画面と、床に映る側
     tables: [Table; 3], // records, paints, moved を送る先
@@ -69,6 +72,7 @@ impl People {
             pictures: HashMap::from([(0, white)]),
             records: Vec::new(),
             paints: Vec::new(),
+            bent: Vec::new(),
             moved: Vec::new(),
             calls: Default::default(),
             tables: [table(w::BufferUsages::STORAGE), table(w::BufferUsages::STORAGE), table(w::BufferUsages::VERTEX)],
@@ -103,7 +107,7 @@ impl People {
         self.pictures.values().any(|picture| matches!(picture, Picture::Reading(_)))
     }
 
-    pub fn add(&mut self, ctx: &Context, side: usize, flipped: bool, mesh: &Mesh, bone: &Bone, colors: &[Vec3], glow: &Glow, shape: Option<&dyn Fn(Vec3) -> Vec3>) {
+    pub fn add(&mut self, ctx: &Context, side: usize, flipped: bool, mesh: &Mesh, bone: &Bone, colors: &[Vec3], glow: &Glow, shape: Option<&dyn Shape>) {
         if mesh.atlas.as_ref().is_some_and(|atlas| !self.ready(ctx, atlas)) {
             return;
         }
@@ -111,7 +115,9 @@ impl People {
         let own = self.forms.entry(form).or_insert_with(|| Form::new(ctx, mesh));
         let moved = shape.map(|shape| {
             let start = self.moved.len() * size_of::<[f32; 3]>();
-            self.moved.extend(own.at.iter().map(|at| shape(*at)).map(|at| [at.x, at.y, at.z]));
+            self.bent.clone_from(&own.at);
+            shape.bend(&mut self.bent, Cpu::detect());
+            self.moved.extend(self.bent.iter().flat_map(|Moved([x, y, z])| (0..4).map(|i| [x[i], y[i], z[i]])).take(own.count));
             start as u64
         });
         // 模様のある形では、色は模様が持つ。人物の色を付ける所だけは、模様に掛ける
@@ -183,7 +189,8 @@ impl Form {
         let places: Vec<[f32; 3]> = corners.iter().map(|c| [c.at.x, c.at.y, c.at.z]).collect();
         let looks: Vec<Look> = corners.iter().map(|c| Look { normal: [c.normal.x, c.normal.y, c.normal.z], uv: c.uv, look: [c.stuff, (c.shade * 255.0).round() as u8, 0, 0] }).collect();
         Form {
-            at: corners.iter().map(|c| c.at).collect(),
+            at: places.chunks(4).map(|four| Moved(std::array::from_fn(|k| std::array::from_fn(|i| four.get(i).map_or(0.0, |at| at[k]))))).collect(),
+            count: places.len(),
             places: ctx.buffer(w::BufferUsages::VERTEX, cast_slice(&places)),
             looks: ctx.buffer(w::BufferUsages::VERTEX, cast_slice(&looks)),
             indices: ctx.buffer(w::BufferUsages::INDEX, cast_slice(&indices)),

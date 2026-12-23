@@ -24,8 +24,12 @@ pub struct Shade {
 }
 
 impl Shade {
-    // dir は強い光の来る向き。hard と soft は、強い光と、まわりからの柔らかい光を遮る割合
-    pub fn new(limbs: &[Limb], floor: f32, dir: Vec3, hard: f32, soft: f32) -> Shade {
+    // dir は強い光の来る向き。sunny なら日の光で、影はくっきりする
+    pub fn new(limbs: &[Limb], floor: f32, dir: Vec3, sunny: bool) -> Shade {
+        // 強い光と、まわりからの柔らかい光を遮る割合。日なたでは、日の光がほとんどを占める。
+        // 日陰では、足元のまわりに柔らかく濃い影を置いて、床に立っているように見せる
+        let (hard, soft) = if sunny { (0.72, 0.50) } else { (0.60, 0.92) };
+        let (edge, spread) = if sunny { (0.035, 0.035) } else { (0.02, 0.13) }; // 影のふちのぼけと、床から 1 m 高くなるごとに増える分
         // 低い光では、影が伸びすぎないようにする
         let dir = v3(dir.x, dir.y.max(0.55), dir.z).unit();
         let flat = v3(dir.x, 0.0, dir.z);
@@ -37,7 +41,7 @@ impl Shade {
         let lines = limbs.iter().map(|limb| {
             let end = |p: Vec3, thick: f32| {
                 let high = (p.y - floor).max(0.0);
-                End { x: p.dot(side), y: (p.dot(up) - floor * up.y) / lean, thick, blur: 0.02 + high * 0.13, low: (1.0 - high * 1.7).max(0.0) }
+                End { x: p.dot(side), y: (p.dot(up) - floor * up.y) / lean, thick, blur: edge + high * spread, low: (1.0 - high * 1.7).max(0.0) }
             };
             (end(limb.from, limb.thick.0), end(limb.to, limb.thick.1))
         });

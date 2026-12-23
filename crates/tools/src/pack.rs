@@ -5,6 +5,7 @@ use varm::light::squeeze;
 use varm::math::Vec3;
 
 const ROUGH: f32 = 0.025; // 点を減らしてよい、元の光との違い（明るさに対する割合）
+const STAIN: f32 = 0.045; // 汚れを掛けた後の光で、点を減らしてよい違い。汚れは、少しぼけても目立たない
 const DARK: f32 = 0.03; // これより暗い所の違いは、この明るさと比べる
 
 type Light = [Vec3; 3];
@@ -24,13 +25,20 @@ fn halve(from: &Grid) -> Grid {
     Grid { width, height, light }
 }
 
-pub fn pack(grid: Grid, blocks: &mut Vec<u32>, out: &mut Vec<u32>) {
-    let mut levels = vec![grid];
-    (0..SHIFTS).for_each(|i| levels.push(halve(&levels[i as usize])));
+// stained は、light に汚れを掛けたもの。汚れがなければ None
+pub fn pack(light: Grid, stained: Option<Grid>, blocks: &mut Vec<u32>, out: &mut Vec<u32>) {
+    let shrink = |grid: Grid| {
+        let mut levels = vec![grid];
+        (0..SHIFTS).for_each(|i| levels.push(halve(&levels[i as usize])));
+        levels
+    };
+    let (clean, stained) = (shrink(light), stained.map(shrink));
+    let levels = stained.as_ref().unwrap_or(&clean);
     let (wide, tall) = (levels[0].width - 1, levels[0].height - 1);
     for row in 0..tall.div_ceil(BLOCK) {
         for column in 0..wide.div_ceil(BLOCK) {
-            let shift = (0..=SHIFTS).rev().find(|shift| *shift == 0 || close(&levels, *shift, column, row)).unwrap();
+            let near = |shift: u32| close(&clean, shift, column, row, ROUGH) && stained.as_ref().is_none_or(|stained| close(stained, shift, column, row, STAIN));
+            let shift = (0..=SHIFTS).rev().find(|shift| *shift == 0 || near(*shift)).unwrap();
             let level = &levels[shift as usize];
             blocks.push((out.len() / 3) as u32 * 8 | shift);
             let first = |at: usize| at * BLOCK >> shift;
@@ -43,8 +51,8 @@ pub fn pack(grid: Grid, blocks: &mut Vec<u32>, out: &mut Vec<u32>) {
     }
 }
 
-// まとまりの光が、粗い点でも十分に近いか
-fn close(levels: &[Grid], shift: u32, column: usize, row: usize) -> bool {
+// まとまりの光が、粗い点でも十分に近いか。limit は、許す違い
+fn close(levels: &[Grid], shift: u32, column: usize, row: usize, limit: f32) -> bool {
     let (fine, rough) = (&levels[0], &levels[shift as usize]);
     let end = |at: usize, size: usize| ((at + 1) * BLOCK).min(size - 1);
     let (mut sum, mut count) = (0.0, 0.0);
@@ -59,12 +67,12 @@ fn close(levels: &[Grid], shift: u32, column: usize, row: usize) -> bool {
             for (a, b) in fine.light[y * fine.width + x].iter().zip(near) {
                 let (a, b) = (a.x + a.y + a.z, b.x + b.y + b.z);
                 let gap = (a - b).abs() / a.max(DARK * 3.0);
-                if gap > ROUGH * 5.0 {
+                if gap > limit * 5.0 {
                     return false;
                 }
                 (sum, count) = (sum + gap * gap, count + 1.0);
             }
         }
     }
-    sum <= count * ROUGH * ROUGH
+    sum <= count * limit * limit
 }

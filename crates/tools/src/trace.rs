@@ -90,6 +90,29 @@ impl<'a> Tracer<'a> {
         best
     }
 
+    // limit より近くにある立体までの距離
+    pub(crate) fn gap(&self, from: Vec3, dir: Vec3, limit: f32) -> Option<f32> {
+        let mut best = None;
+        self.tree.each(&Ray::new(from, dir), limit, |index, limit| {
+            enter(&self.level.solids[index], from, dir, limit).map_or(limit, |(t, _)| *best.insert(t))
+        });
+        best
+    }
+
+    // 点 p が立体の中なら、その真上の表面までの高さ
+    pub(crate) fn height(&self, p: Vec3) -> Option<f32> {
+        let height = std::cell::Cell::new(None);
+        self.tree.any(p, |index| {
+            let planes = &self.level.solids[index].planes;
+            let inside = planes.iter().all(|(n, d)| n.dot(p) < *d);
+            if inside {
+                height.set(Some(planes.iter().filter(|(n, _)| n.y > 1e-6).fold(f32::MAX, |low, (n, d)| low.min((d - n.dot(p)) / n.y))));
+            }
+            inside
+        });
+        height.get()
+    }
+
     pub(crate) fn blocked(&self, from: Vec3, dir: Vec3, limit: f32) -> bool {
         let mut blocked = false;
         self.tree.each(&Ray::new(from, dir), limit, |index, limit| {
@@ -104,7 +127,7 @@ impl<'a> Tracer<'a> {
     }
 
     // 箱 min〜max の中に、立体に埋まった点があるかもしれないか
-    fn crowded(&self, min: Vec3, max: Vec3) -> bool {
+    pub(crate) fn crowded(&self, min: Vec3, max: Vec3) -> bool {
         self.tree.touching(min, max, |index| {
             let solid = &self.level.solids[index];
             // どれかの面の外に箱の角が全部あれば、箱の点はどれも中に入らない
@@ -235,7 +258,7 @@ impl<'a> Tracer<'a> {
     }
 
     // 面の上の点。少し内側に寄せる
-    fn place(&self, face: &Face, x: f32, y: f32) -> Vec3 {
+    pub(crate) fn place(&self, face: &Face, x: f32, y: f32) -> Vec3 {
         let inside = |at: f32, length: f32| (at / CELLS as f32).clamp(0.01f32.min(length * 0.3), (length - 0.01).max(length * 0.7));
         face.origin + face.s * inside(x, face.width) + face.t * inside(y, face.height) + face.normal * NEAR
     }
@@ -566,7 +589,7 @@ pub struct Grid {
 }
 
 // 丸い柱は、面ではなく軸からの向きを使う
-fn normal(part: &Part, p: Vec3) -> Vec3 {
+pub(crate) fn normal(part: &Part, p: Vec3) -> Vec3 {
     part.round.map_or(part.face.normal, |round| {
         let out = p - round.center;
         (out - round.axis * round.axis.dot(out)).unit()

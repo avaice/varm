@@ -116,7 +116,7 @@ class Map:
         level = {**level, "areas": self.areas, "solids": self.solids}
         with open(os.path.join(HERE, f"{name}.json"), "w") as f:
             f.write("{\n")
-            for key in ("sun", "sky"):
+            for key in ("sun", "sky", "wear"):
                 if key in level:
                     f.write(f'  "{key}": {json.dumps(level[key])},\n')
             f.write('  "areas": [\n' + ",\n".join("    " + json.dumps(a) for a in self.areas) + "\n  ],\n")
@@ -254,6 +254,7 @@ def depot():
     m.write("depot", {
         "sun": {"direction": [-0.4, 0.75, 0.5], "color": [7.4, 6.2, 4.8]},
         "sky": {"horizon": [1.7, 1.75, 1.8], "zenith": [0.55, 0.9, 1.6], "glow": [1.6, 1.2, 0.7]},
+        "wear": 0.8,
         "spawns": {
             "attack": [{"at": [x, 0, z], "yaw": 0} for x, z in spawns],
             "defend": [{"at": [x, 0, -z], "yaw": 180} for x, z in spawns],
@@ -383,6 +384,7 @@ def atrium():
     m.write("atrium", {
         "sun": {"direction": [0.3, 0.85, 0.35], "color": [7.0, 6.2, 5.0]},
         "sky": {"horizon": [1.5, 1.6, 1.75], "zenith": [0.5, 0.8, 1.5]},
+        "wear": 0.3,
         "spawns": {
             "attack": [{"at": [x, 0, z], "yaw": 90} for x, z in spawns],
             "defend": [{"at": [-x, 0, z], "yaw": -90} for x, z in spawns],

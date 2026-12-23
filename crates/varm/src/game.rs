@@ -1654,11 +1654,13 @@ impl Game {
         if renderer.size_at(camera, at, 0.4).is_none() {
             return;
         }
-        let light = scene.light_at(at + v3(0.0, 0.4, 0.0));
-        let glow = Glow { soft: light * 0.9, hard: light * 0.6, dir: v3(0.35, 0.80, 0.48) };
+        let above = at + v3(0.0, 0.4, 0.0);
+        let light = scene.light_at(above);
+        let sunny = scene.sun.y > 0.0 && scene.trace(above, scene.sun, 200.0).is_none();
+        let glow = Glow { soft: light * 0.9, hard: light * 0.6, dir: if sunny { scene.sun } else { v3(0.35, 0.80, 0.48) } };
         let bone = bomb_bone(at);
-        let across = |z: f32| Limb { from: bone.place(v3(-0.13, 0.06, z)), to: bone.place(v3(0.13, 0.06, z)), thick: (0.07, 0.07) };
-        renderer.shade(camera, &Shade::new(&[across(-0.05), across(0.05)], at.y, glow.dir, 0.60, 0.92));
+        let across = |y: f32, z: f32| Limb { from: bone.place(v3(-0.13, y, z)), to: bone.place(v3(0.13, y, z)), thick: (0.06, 0.06) };
+        renderer.shade(camera, &Shade::new(&[across(0.05, -0.05), across(0.05, 0.05), across(0.15, -0.04), across(0.15, 0.04)], at.y, glow.dir, sunny));
         let bomb = &self.art.models.0[cast::BOMB];
         renderer.mesh(camera, &bomb[Fit::new(renderer, camera).level(&bomb[0], &bone)], &bone, &cast::colors(CAST[0], ATTACK), &glow);
     }

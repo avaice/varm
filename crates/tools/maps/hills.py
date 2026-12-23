@@ -43,6 +43,7 @@ def material(name):
 
 m = Map("hills")
 m.light(sun=(0.35, 0.8, -0.5), color=(5.4, 5.0, 4.3), horizon=(1.5, 1.6, 1.8), zenith=(0.55, 0.8, 1.4), glow=(1.0, 0.8, 0.55))
+m.wear = 0.25
 
 
 # 壁。gaps は扉などの開口 (a, b) か (a, b, 高さ)。開口の上は y1 まで壁で埋める

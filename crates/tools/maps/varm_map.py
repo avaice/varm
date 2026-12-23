@@ -38,6 +38,7 @@ class Map:
         self.sites = []
         self.links = []
         self.steam = []
+        self.wear = None  # 汚れの濃さ
         self.solids = []
         self.notes = []  # 平面図に書く文字 (文字, x, z)
         self.routes = []  # 平面図に書く道 (側, [(x, z), ...])
@@ -141,7 +142,10 @@ class Map:
         data = {}
         if self.sun:
             data["sun"] = self.sun
-        data.update({"sky": self.sky, "areas": self.areas, "spawns": self.spawns, "sites": self.sites})
+        data["sky"] = self.sky
+        if self.wear is not None:
+            data["wear"] = self.wear
+        data.update({"areas": self.areas, "spawns": self.spawns, "sites": self.sites})
         if self.links:
             data["links"] = self.links
         if self.steam:

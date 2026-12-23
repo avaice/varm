@@ -7,7 +7,7 @@ use super::{
     *,
 };
 use varm::{
-    model::{Bone, Glow, Mesh},
+    model::{Bone, Glow, Mesh, Shape},
     motes::Mote,
     opening,
     overlay::{FLARE, LEAST, LUMPS},
@@ -137,7 +137,7 @@ impl Draw for Gpu {
         self.bent(camera, mesh, bone, colors, glow, None);
     }
 
-    fn bent(&mut self, camera: &Camera, mesh: &Mesh, bone: &Bone, colors: &[Vec3], glow: &Glow, shape: Option<(&dyn Fn(Vec3) -> Vec3, f32)>) {
+    fn bent(&mut self, camera: &Camera, mesh: &Mesh, bone: &Bone, colors: &[Vec3], glow: &Glow, shape: Option<(&dyn Shape, f32)>) {
         let right = if bone.mirror { -bone.right } else { bone.right };
         let middle = bone.at + right * mesh.middle.x + bone.up * mesh.middle.y + bone.forward * mesh.middle.z;
         if !mesh.faces.is_empty() && self.sees(camera, middle, mesh.reach + shape.map_or(0.0, |(_, slack)| slack)) {

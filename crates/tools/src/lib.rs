@@ -16,4 +16,5 @@ pub mod texture;
 pub mod threads;
 pub mod trace;
 pub mod vis;
+pub mod wear;
 pub mod wire;
