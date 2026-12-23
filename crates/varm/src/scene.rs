@@ -200,7 +200,7 @@ impl Job for Half<'_> {
     }
 }
 
-pub const MAX_FACES: usize = 0x7FFE; // 描画で、面の番号を 15 ビットで持つ。上の 2 つは、空と、描かない所に使う
+pub const MAX_FACES: usize = 0x7FF6; // 描画で、面の番号を 15 ビットで持つ。上の 10 個は、空と、描かない所と、煙に使う
 pub const MAX_LENGTH: f32 = 200.0; // 面の一辺（m）
 
 #[derive(Clone)]
@@ -705,29 +705,57 @@ impl Scene {
         })
     }
 
-    // p から dir の向きに見える面の番号と、そこに当たっている光
-    fn lit_at(&self, p: Vec3, dir: Vec3) -> Option<(usize, Vec3)> {
+    // p から dir の向きに見える面の番号と、そこに当たっている光と、そこまでの距離
+    fn lit_at(&self, p: Vec3, dir: Vec3) -> Option<(usize, Vec3, f32)> {
         let hit = self.trace(p, dir, 100.0)?;
         let (face, s, t) = self.face_at(p + dir * hit.far, hit.normal)?;
         let cell = |v: f32| (v.max(0.0) * CELLS as f32 + 0.5) as usize;
         let light = baked::light(self, &self.faces[face], cell(s), cell(t));
         let [r, g, b] = core::array::from_fn(|c| (light[c] + light[c + 3] + light[c + 6]) as f32 / (3.0 * 65536.0));
-        Some((face, v3(r, g, b)))
+        Some((face, v3(r, g, b), hit.far))
     }
 
     // p のあたりの明るさ。真下の床に当たっている光から見積もる
     pub fn light_at(&self, p: Vec3) -> Vec3 {
         // 直射日光の当たる床は明るすぎるので、上を抑える
-        self.lit_at(p, v3(0.0, -1.0, 0.0)).map_or(v3(0.5, 0.5, 0.5), |(_, light)| {
+        self.lit_at(p, v3(0.0, -1.0, 0.0)).map_or(v3(0.5, 0.5, 0.5), |(_, light, _)| {
             let top = light.x.max(light.y).max(light.z);
             light * if top > 1.0 { (1.0 + libm::logf(top) * 0.35) / top } else { 1.0 }
         })
     }
 
+    // p の真下の床に、上から当たっている光。日の光は除く
+    pub fn light_above(&self, p: Vec3) -> Vec3 {
+        let down = v3(0.0, -1.0, 0.0);
+        self.lit_at(p, down).map_or(v3(0.5, 0.5, 0.5), |(_, light, far)| {
+            if self.cast(p + down * (far - 0.02), self.sun, 300.0, true).is_some() {
+                return light;
+            }
+            let rest = light - self.air.sunlight() * self.sun.y;
+            v3(rest.x.max(light.x * 0.15), rest.y.max(light.y * 0.15), rest.z.max(light.z * 0.15))
+        })
+    }
+
+    // 空中の p に届く、まわりからの光の平均と、日の光
+    pub fn open_light(&self, p: Vec3) -> (Vec3, Vec3) {
+        let ways = [v3(1.0, 0.0, 0.0), v3(0.0, 1.0, 0.0), v3(0.0, 0.0, 1.0)];
+        let soft = ways.into_iter().flat_map(|way| [way, way * -1.0]).fold(Vec3::default(), |sum, way| {
+            // 小さな明かりにたまたま当たっても、明るくなりすぎないようにする
+            let light = self.glance(p, way);
+            sum + v3(light.x.min(2.0), light.y.min(2.0), light.z.min(2.0)) * (1.0 / 6.0)
+        });
+        (soft, if self.cast(p, self.sun, 300.0, true).is_some() { Vec3::default() } else { self.air.sunlight() })
+    }
+
+    // p の真下の床の、平均の色
+    pub fn tone_under(&self, p: Vec3) -> Vec3 {
+        self.lit_at(p, v3(0.0, -1.0, 0.0)).map_or(v3(0.4, 0.4, 0.4), |(face, ..)| self.textures[self.faces[face].texture].tone)
+    }
+
     // p から dir の向きに見える、だいたいの色。模様は平均の色とみなす
     pub fn glance(&self, p: Vec3, dir: Vec3) -> Vec3 {
         match self.lit_at(p, dir) {
-            Some((face, light)) => self.textures[self.faces[face].texture].tone * light + self.faces[face].emit,
+            Some((face, light, _)) => self.textures[self.faces[face].texture].tone * light + self.faces[face].emit,
             None => self.sky.color(dir, self.sun),
         }
     }

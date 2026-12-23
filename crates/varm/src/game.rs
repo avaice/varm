@@ -6,8 +6,10 @@ use crate::cast::{self, Appearance, CAST, Expression};
 use crate::bot::{Brain, Post, flat};
 use crate::chat::{Chat, Tone, Topic};
 use crate::effects::{Dice, Effects};
+use crate::flare::{Lamp, arriving};
+use crate::fog::probe;
 use crate::held::{Held, Shine};
-use crate::grenade::{self, Grenade, Smoke, Toss, Tossed};
+use crate::grenade::{self, Grenade, SMOKE, Smoke, Toss, Tossed};
 use crate::math::{Camera, Vec3, v3};
 use crate::mind::Mind;
 use crate::model::{Bone, Models, Part};
@@ -48,6 +50,7 @@ pub const SITE_REACH: f32 = 0.6;
 const ARM: f32 = 1.3; // 爆弾に手の届く距離
 const BLAST: f32 = 14.0;
 const FIRE: Vec3 = v3(2.6, 1.6, 0.75); // 撃った瞬間の火が、まわりを照らす強さ
+const LIFT: Vec3 = v3(0.0, 0.3, 0.0); // 爆発の始まる所の、爆弾の底からの高さ
 const CORNER: f32 = HALF_WIDTH * 1.3; // 画面の角までの傾き
 pub const HIT: f32 = 0.25; // 当たった印を出す秒数
 pub const BADGE: f32 = 2.4; // キルバッジを出す秒数
@@ -411,6 +414,7 @@ impl Game {
         self.badge = None;
         self.grenades.clear();
         self.smokes.clear();
+        self.effects.clear();
         self.tossed.clear();
         self.sweep.reset();
 
@@ -673,7 +677,8 @@ impl Game {
             self.suspect(1 - grenade.team, at);
             self.noises.push(Noise { sound: Sound::Pop, at: Some(at), level: if smoke { 0.3 } else { 1.0 } });
             if smoke {
-                self.smokes.push(Smoke { at: at + v3(0.0, 1.2, 0.0), age: 0.0 });
+                let at = at + v3(0.0, 1.2, 0.0);
+                self.smokes.push(Smoke { at, age: 0.0, light: probe(scene, at, SMOKE) });
                 continue;
             }
             self.effects.burst(at, v3(0.0, 1.0, 0.0), v3(0.8, 0.8, 0.8), 14);
@@ -873,6 +878,7 @@ impl Game {
         let mut seconds = seconds;
         if let (Phase::Fight, Bomb::Planted { at, left }) = (self.phase, self.bomb) {
             self.bomb = Bomb::Planted { at, left: left - seconds };
+            self.effects.prepare(scene, at + LIFT, 16);
             if left <= seconds {
                 self.explode(scene, at);
             }
@@ -1275,7 +1281,7 @@ impl Game {
             camera.eye + dir * range
         };
         let eyes = who == self.watched;
-        let muzzle = if eyes { camera.eye + camera.forward * 0.9 + camera.right * 0.11 - camera.up * 0.09 } else { self.actors[who].body.muzzle() };
+        let muzzle = if eyes { camera.eye + camera.forward * 0.9 + camera.right * 0.11 - camera.up * 0.09 } else { self.actors[who].body.muzzle().0 };
         self.effects.tracer(muzzle, end);
         if eyes {
             // スナイパーの薬莢は、次の弾を送るまで出ない
@@ -1425,7 +1431,7 @@ impl Game {
         self.bomb = Bomb::Exploded(at);
         self.haptics.blast = self.me.is_some();
         self.blast = 1.0;
-        self.effects.explode(at + v3(0.0, 0.3, 0.0));
+        self.effects.explode(scene, at + LIFT);
         for sound in [Sound::Blast, Sound::Rumble] {
             self.noises.push(Noise { sound, at: Some(at), level: 1.0 });
         }
@@ -1539,7 +1545,19 @@ impl Game {
         if let Some((gun, shift, zoom)) = hold {
             renderer.covered(&art.guns[gun], shift, zoom);
         }
+        for smoke in &self.smokes {
+            renderer.shroud(&smoke.fog(scene, &[]).core());
+        }
         renderer.begin(scene, &camera, self.zoom(), workers);
+        let mut lamps = self.lamps(scene, &camera);
+        // 自分の銃の火が銃と手に当てる光は、銃の絵の方に焼いてある
+        let near = arriving(&lamps, camera.eye);
+        let fire = self.actors[self.watched].flash / FLASH;
+        if fire > 0.0 && hold.is_some() {
+            lamps.push(Lamp { at: camera.eye + camera.forward * 0.9 + camera.right * 0.11, power: FIRE * fire, size: 0.5, dark: None });
+        }
+        let glows: Vec<(Vec3, Vec3)> = lamps.iter().map(|lamp| (lamp.at, lamp.power)).collect();
+        renderer.lamps(scene, &camera, lamps, workers);
         if self.mode == Mode::Walk {
             let others = (1..self.actors.len()).filter(|i| self.actors[*i].alive());
             others.clone().for_each(|i| self.actors[i].body.shade(renderer, &camera, scene, &art.models, self.appearance(i), false));
@@ -1553,6 +1571,7 @@ impl Game {
             self.drift(renderer, scene, &camera);
             return;
         }
+        self.effects.stain(renderer, &camera);
         self.bomb_draw(renderer, scene, &camera);
 
         // 近い順に描くと、隠れる画素を塗らずに済む
@@ -1579,27 +1598,13 @@ impl Game {
             renderer.turn();
         }
         renderer.meshes(&camera, workers);
-        // 壁の向こうの明かりが、壁の明るさで分からないようにする
-        let seen = |at: Vec3| {
-            let way = at - camera.eye;
-            scene.trace(camera.eye, way.unit(), way.length()).is_none()
-        };
-        for (_, actor) in self.actors.iter().enumerate().filter(|(i, actor)| *i != self.watched && actor.flash > 0.0) {
-            let muzzle = actor.body.muzzle();
-            renderer.disc(&camera, muzzle, 0.16, v3(3.6, 2.2, 0.9), actor.flash / FLASH, true);
-            if seen(muzzle) {
-                renderer.lamp(muzzle, FIRE * (actor.flash / FLASH));
-            }
+        for (i, actor) in self.actors.iter().enumerate().filter(|(i, actor)| *i != self.watched && actor.flash > 0.0) {
+            // 炎の形は、撃つたびに変える
+            let ((at, way), turn) = (actor.body.muzzle(), (actor.ammo as usize + i) as f32 * 2.4);
+            renderer.blaze(&camera, at, way, 0.32, turn, actor.flash / FLASH);
         }
-        if let Bomb::Planted { at, left } = self.bomb {
-            // 残りが少ないほど、速く光る
-            if beep(left) {
-                let lamp = bomb_bone(at).place(v3(0.125, 0.175, 0.078));
-                renderer.disc(&camera, lamp, 0.22, v3(3.8, 0.35, 0.12), 0.9, true);
-                if seen(lamp) {
-                    renderer.lamp(lamp + v3(0.0, 0.1, 0.0), v3(0.16, 0.012, 0.005));
-                }
-            }
+        if let Some(lamp) = self.beacon() {
+            renderer.disc(&camera, lamp, 0.22, v3(3.8, 0.35, 0.12), 0.9, true);
         }
         self.drift(renderer, scene, &camera);
         self.effects.draw(renderer, &camera);
@@ -1609,19 +1614,17 @@ impl Game {
         // 遠い煙から順に重ねる
         self.smokes.sort_by(|a, b| (b.at - camera.eye).length().total_cmp(&(a.at - camera.eye).length()));
         for smoke in &self.smokes {
-            let light = scene.light_at(smoke.at) * 0.34 + v3(0.03, 0.03, 0.03);
-            renderer.smoke(&camera, smoke.at, smoke.radius(), light, smoke.cover(), smoke.age, workers);
+            smoke.fog(scene, &glows).draw(renderer, &camera);
         }
 
         let Some((gun, shift, zoom)) = hold else { return };
         let (gun, actor) = (&art.guns[gun], &self.actors[self.watched]);
         let flash = actor.flash / FLASH;
         if flash > 0.0 {
-            renderer.lamp(camera.eye + camera.forward * 0.9 + camera.right * 0.11, FIRE * flash);
             let (unit, muzzle) = (gun.sprite.unit, gun.sprite.muzzle);
-            renderer.flash((muzzle.0 / unit * zoom + shift.0, muzzle.1 / unit * zoom + shift.1), 0.17, self.flash_turn, flash);
+            renderer.flash((muzzle.0 / unit * zoom + shift.0, muzzle.1 / unit * zoom + shift.1), 0.115, self.flash_turn, flash);
         }
-        let light = v3(self.light.x.clamp(0.16, 1.5), self.light.y.clamp(0.16, 1.5), self.light.z.clamp(0.16, 1.5));
+        let light = v3(self.light.x.clamp(0.16, 1.5), self.light.y.clamp(0.16, 1.5), self.light.z.clamp(0.16, 1.5)) + near * 0.4;
         // 銃の明かりは、撃った瞬間の火。ターンテーブルの明かりは、点いたままのランプ
         let fire = v3(1.5, 0.95, 0.45) * flash;
         let lamp = if actor.weapon.gun() { fire * 6.0 } else { v3(1.0, 1.0, 1.0) };
@@ -1634,6 +1637,32 @@ impl Game {
             let hand = (shift.0 - offset, shift.1 - offset * 0.65);
             renderer.held(&art.scratch, hand, zoom, &shine, 0);
         }
+    }
+
+    // 爆弾の明かりが今点いていれば、その場所。残りが少ないほど、速く光る
+    fn beacon(&self) -> Option<Vec3> {
+        let Bomb::Planted { at, left } = self.bomb else { return None };
+        beep(left).then(|| bomb_bone(at).place(v3(0.125, 0.175, 0.078)))
+    }
+
+    // この絵の間だけ点く明かり。自分の銃の火は入れない
+    fn lamps(&self, scene: &Scene, camera: &Camera) -> Vec<Lamp> {
+        let mut lamps = self.effects.lamps(0.0);
+        // 壁や煙の向こうの明かりが、まわりの明るさで分からないようにする
+        let seen = |at: Vec3| {
+            let way = at - camera.eye;
+            scene.trace(camera.eye, way.unit(), way.length()).is_none() && !self.smokes.iter().any(|smoke| smoke.hides(camera.eye, at))
+        };
+        for (_, actor) in self.actors.iter().enumerate().filter(|(i, actor)| *i != self.watched && actor.flash > 0.0) {
+            let (muzzle, _) = actor.body.muzzle();
+            if seen(muzzle) {
+                lamps.push(Lamp { at: muzzle, power: FIRE * (actor.flash / FLASH), size: 0.4, dark: None });
+            }
+        }
+        if let Some(lamp) = self.beacon().filter(|lamp| seen(*lamp)) {
+            lamps.push(Lamp { at: lamp + v3(0.0, 0.1, 0.0), power: v3(0.16, 0.012, 0.005), size: 0.3, dark: None });
+        }
+        lamps
     }
 
     // 飾りの電球、雪、埃、湯気

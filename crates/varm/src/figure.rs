@@ -1,6 +1,7 @@
 // 動く物の形（model::Mesh）を塗る。頂点を 4 つずつ画面に写して光を当て、三角形を 4 画素ずつ塗り、最後に輪郭をなめらかにする
 use crate::air::code;
 use crate::cast::{ACCENT, ROSE, SHINE, SKIN};
+use crate::flare::Near;
 use crate::lanes::{Job, Lanes};
 use crate::light::{MAX, cbrt};
 use crate::math::{Camera, Vec3, v3};
@@ -156,6 +157,7 @@ impl Renderer {
             atlas => atlas.clone(),
         };
 
+        let near = Near::new(&self.lamps, bone, center, reach);
         let (sight, Batch { dots, pieces, bands, lines, front, moved, .. }) = (&self.sight, &mut self.batch);
         let (piece, start) = (pieces.len() as u32, dots.len());
         if start + mesh.fours.len() * 4 > 1 << HIGH {
@@ -198,6 +200,7 @@ impl Renderer {
             ways: [v3(0.0, 1.0, 0.0), glow.dir, camera.forward, (glow.dir - camera.forward).unit()].map(turn),
             soft: glow.soft,
             hard: glow.hard,
+            near,
             paints: &paints,
             wide,
             piece,
@@ -317,6 +320,7 @@ struct Throw<'a> {
     ways: [Vec3; 4], // 形の座標での、上、強い光、目の向き、つやの向き。Four::normal の尺度を直す分を掛けたもの
     soft: Vec3,
     hard: Vec3,
+    near: Near<'a>, // すぐ近くの明かり。頂点ごとに、距離と向きから計る
     paints: &'a [[f32; 4]; 32], // 材質ごとの反射率（赤、緑、青）と、つやの強さ
     wide: (f32, f32), // 模様の大きさ
     piece: u32,
@@ -328,7 +332,7 @@ impl Job for Throw<'_> {
     type Out = ();
     #[inline(always)]
     fn run<L: Lanes>(self) {
-        let Throw { fours, moved, base, axes, center, spread, ways, soft, hard, paints, wide, piece, code, dots } = self;
+        let Throw { fours, moved, base, axes, center, spread, ways, soft, hard, near, paints, wide, piece, code, dots } = self;
         assert!(dots.len() == fours.len() * 4 && moved.is_none_or(|moved| moved.len() >= fours.len()));
         let all = L::allf;
         let (zero, one) = (L::zero(), all(1.0));
@@ -372,9 +376,13 @@ impl Job for Throw<'_> {
             let (red, green, blue, shine) = (L::low64(rg, more), L::up64(rg, more), L::low64(ba, last), L::up64(ba, last));
             let shade = L::mulf(half(&four.shade), all(1.0 / 255.0 / MAX));
             let gloss = L::mulf(gloss, shine);
+            let mut lamps = [zero; 3];
+            if !near.dark() {
+                lamps = near.light::<L>(at.map(|v| L::mulf(v, all(unit))), normal.map(|v| L::mulf(v, all(1.0 / 127.0))));
+            }
             let mut k = 0;
             let [blue, green, red] = [blue, green, red].map(|paint| {
-                let light = L::addf(L::mulf(soft[k], above), L::mulf(hard[k], lit));
+                let light = L::addf(L::addf(L::mulf(soft[k], above), L::mulf(hard[k], lit)), lamps[k]);
                 let light = L::addf(L::mulf(paint, light), L::mulf(hard[k], gloss));
                 k += 1;
                 L::whole(L::minf(cbrt::<L>(L::mulf(light, shade), most), all(most)))

@@ -1,6 +1,7 @@
 // ある視点から、行ごとに「どの面が見えるか」の区間を求める。隠れる画素を塗らずに済ませるため、塗る前に済ませておく
 use crate::lanes::{Aligned, Job, Lanes};
 use crate::math::{Camera, Vec3, small, v3};
+use crate::puff::Screen;
 use crate::scene::{Face, Scene};
 use crate::simd::{Cpu, mix, soon};
 use alloc::vec;
@@ -9,7 +10,9 @@ use alloc::vec::Vec;
 pub(crate) const NEAR: f32 = 0.05;
 pub(crate) const DEPTH: f32 = (1u32 << 26) as f32; // 奥行きの表は、1/z をこの倍にした整数
 pub(crate) const SKY: u16 = 0x7FFF; // どの面も見えない所
-pub(crate) const WALL: u16 = 0x7FFE; // 描かない所（Sight::open）。どの面よりも手前にあることにする。番号は scene::MAX_FACES と同じ
+pub(crate) const WALL: u16 = 0x7FFE; // 描かない所（Sight::open）。どの面よりも手前にあることにする
+pub(crate) const FOG: u16 = 0x7FF6; // ここから FOGS 個は、向こうの見えない煙（Sight::screens）。番号は scene::MAX_FACES と同じ
+pub(crate) const FOGS: usize = (WALL - FOG) as usize;
 pub(crate) const TILE: usize = 16;
 const ROOM: f32 = 4.0; // 面をまとめる升の一辺（m）
 const TINY: f32 = 32.0; // 物の裏に隠れているまとまりは、これより小さく見えるなら（半径、画素）、WAIT 枚に 1 回だけ調べる
@@ -171,6 +174,7 @@ pub(crate) struct Sight {
     pub floor: Option<f32>, // 床に映った景色を求めるときの、床の高さ。これより下は見ない
     pub open: Vec<bool>, // 空でなければ、TILE 画素四方ごとの、景色を求める所
     pub shut: Vec<(u16, u16)>, // 空でなければ、行ごとの、景色を求めない範囲。後から何かを上に描く所
+    pub screens: Vec<Screen>, // 煙の幕。FOGS 枚まで
     pub setups: Vec<Setup>,
     pub rows: Vec<Vec<Span>>,
     pub depth: Aligned, // 画素ごとの 1/z の DEPTH 倍。1 行は across() 個。deep の立っている行だけ正しい
@@ -219,7 +223,7 @@ impl Sight {
 
     // 見えている面の印を、bits（面 1 つが 1 ビット）に足す
     pub fn spot(&self, bits: &mut [u32]) {
-        for span in self.rows.iter().flatten().filter(|span| span.face() < WALL) {
+        for span in self.rows.iter().flatten().filter(|span| span.face() < FOG) {
             bits[span.face() as usize / 32] |= 1 << (span.face() % 32);
         }
     }
@@ -276,6 +280,14 @@ impl Sight {
                 }
             }
             row.push(Span::new(width, SKY, 0));
+        }
+        for (screen, face) in self.screens.iter().zip(FOG..WALL) {
+            self.setups[face as usize].w = Linear { x: 0.0, y: 0.0, at: 1.0 / screen.far };
+            for (i, (from, to)) in screen.bands.iter().enumerate().filter(|(_, (from, to))| from < to) {
+                for y in i * TILE..(i + 1) * TILE {
+                    insert(&mut self.rows[y], &mut self.spare, &self.setups, y, Span::new(*from, face, 0), *to, 0, &mut 0);
+                }
+            }
         }
         self.edges.clear();
         let (pitch, wide, tall) = (self.pitch(), self.pitch() * self.width as f32 * 0.5, self.pitch() * self.height as f32 * 0.5);
@@ -587,7 +599,7 @@ impl Sight {
     // 近い方の面のふちか、2 つの面が交わる線を使う。近くになければ None
     #[inline]
     fn border(&self, up: u16, low: u16, x: usize, stop: usize, y: f32) -> Option<(i32, i32)> {
-        if up == WALL || low == WALL {
+        if (FOG..=WALL).contains(&up) || (FOG..=WALL).contains(&low) {
             return None;
         }
         let middle = small(x + stop) * 0.5;

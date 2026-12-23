@@ -1,6 +1,7 @@
 // 焼いた光。面を 2m 四方のまとまりに分け、光がなだらかなまとまりほど点を粗く並べる
 use crate::lanes::Lanes;
 use crate::light::expand;
+use crate::math::small;
 use crate::scene::{Face, Scene};
 
 pub const CELLS: usize = 16; // 一番細かいまとまりの、1m あたりの点の間隔の数
@@ -76,6 +77,47 @@ pub fn blend(scene: &Scene, face: &Face, x: f32, y: f32) -> [[f32; 3]; 3] {
         }
     }
     sum
+}
+
+// blend の、3 方向の平均。(赤, 緑, 青, 0)。面の色に掛けると、見える色になる。wide と tall は、面の点の間隔の数（cells）
+#[inline(always)]
+pub(crate) fn mean<L: Lanes>(scene: &Scene, face: &Face, (wide, tall): (usize, usize), s: f32, t: f32) -> L::V {
+    let all = L::allf;
+    let (column, row) = ((s as usize).min(wide - 1) / BLOCK, (t as usize).min(tall - 1) / BLOCK);
+    let block = scene.blocks[face.light + row * wide.div_ceil(BLOCK) + column];
+    let shift = block & 7;
+    let (across, down) = (points(wide, column, shift), points(tall, row, shift));
+    let place = |v: f32, at: usize, count: usize| {
+        let v = (v - small(at * BLOCK)) * f32::from_bits((127 - shift) << 23);
+        let whole = (v as usize).min(count - 2);
+        (whole, (v - small(whole)).min(1.0))
+    };
+    let ((x, u), (y, v)) = (place(s, column, across), place(t, row, down));
+    let first = (block >> 3) as usize + y * across + x;
+    let points = &scene.points[first * 3..(first + across + 2) * 3];
+    let low = L::all32(511);
+    let mut sum = [L::zero(); 3]; // 赤、緑、青の、3 方向ごとの和
+    for (at, weight) in [(0, (1.0 - u) * (1.0 - v)), (1, u * (1.0 - v)), (across, (1.0 - u) * v), (across + 1, u * v)] {
+        // 3 方向の色。最後の点でも、後ろへはみ出して読まない
+        let color = unsafe { L::low64(L::load8(points[at * 3..][..2].as_ptr().cast()), L::all32(points[at * 3 + 2] as i32)) };
+        // light::expand と同じ
+        let scale = L::mulf(L::shl32::<23>(L::add32(L::shr32::<27>(color), L::all32(127 - 24))), all(weight));
+        for (sum, part) in sum.iter_mut().zip([L::shr32::<18>(color), L::shr32::<9>(color), color]) {
+            *sum = L::addf(*sum, L::mulf(L::small(L::and(part, low)), scale));
+        }
+    }
+    // 3 方向（4 つ目は、3 つ目と同じ値）を足し合わせて、色を並べる
+    let [red, green, blue] = sum;
+    let (a, b) = (L::low32s(red, green), L::low32s(blue, L::zero()));
+    let last = L::low64(L::up32s(red, green), L::up32s(blue, L::zero()));
+    let light = L::mulf(L::addf(L::addf(L::low64(a, b), L::up64(a, b)), last), all(1.0 / 3.0));
+    match &scene.textures[face.texture].glow {
+        Some(glow) => {
+            let own = glow.at(face, s / CELLS as f32, t / CELLS as f32);
+            L::addf(light, L::setf([own, own, own, 0.0]))
+        }
+        None => light,
+    }
 }
 
 // 1 つの点の光。3 方向それぞれの (赤, 緑, 青, 0)

@@ -207,11 +207,6 @@ fn deep(code: u8) -> f32 {
     (small(code as usize) + 0.5) * STEP
 }
 
-// 番号 code の奥行き
-pub(crate) fn depth(code: u8) -> f32 {
-    slice(deep(code))
-}
-
 // count 個並んだ升のうち i 番目の真ん中がある所の、格子の点（nodes 個）の番号と、次の点までの間での位置
 fn spot(i: usize, count: usize, nodes: usize) -> (usize, f32) {
     let at = (small(i) + 0.5) * small(nodes - 1) / small(count);
@@ -242,12 +237,14 @@ struct View {
     camera: Camera,
     half: (f32, f32), // 画面の端の傾き
     sun: Vec3,
+    share: f32,
 }
 
 // 視線の格子の上に足し集めた光
 #[derive(Default)]
 pub struct Mist {
     pub nodes: Aligned, // 点ごとに SLICES + 1 個の、足す光（青、緑、赤）と、奥の光が残る割合。f32
+    pub(crate) share: Option<f32>, // 次の begin で、霞の濃さに掛ける割合
     view: Option<View>, // 霞のないマップでは None
     size: (usize, usize), // 升の数
     pub(crate) ranges: Vec<Range>, // 四角ごと。横と縦に、升の数 + 1 個
@@ -256,15 +253,16 @@ pub struct Mist {
 impl Mist {
     // これから描く絵のマップと目を覚えておく
     pub(crate) fn begin(&mut self, scene: &Scene, camera: &Camera, half: (f32, f32)) {
-        self.view = (!scene.air.clear()).then(|| View { air: scene.air.clone(), camera: *camera, half, sun: scene.sun });
+        let share = self.share.take().unwrap_or(1.0);
+        self.view = (!scene.air.clear()).then(|| View { air: scene.air.clone(), camera: *camera, half, sun: scene.sun, share });
     }
 
     // 描き終えた絵の、升ごとの奥行き deeps（size 個）から、升の真ん中での、足す光と残る割合を cells に入れる。霞がなければ false
     pub(crate) fn settle(&mut self, deeps: &[Deep], size: (usize, usize), cells: &mut Aligned, cpu: Cpu) -> bool {
-        let Some(View { air, camera, half, sun }) = self.view.take() else { return false };
+        let Some(View { air, camera, half, sun, share }) = self.view.take() else { return false };
         self.size = size;
         self.measure(deeps);
-        self.gather(&air, &camera, half, sun, self.reach().as_flattened(), cpu);
+        self.gather(&air, &camera, half, sun, share, self.reach().as_flattened(), cpu);
         cells.resize(size.0 * size.1 * 4);
         cpu.run(Spread { mist: self, deeps, cells });
         true
@@ -309,10 +307,11 @@ impl Mist {
         reach.map(|row| row.map(|code| (deep(code) as u8 + 1).min(SLICES as u8)))
     }
 
-    // 画面の端の傾きが half の絵の分を求める。reach は、点ごとの、足し集める区切りの数
-    pub fn gather(&mut self, air: &Air, camera: &Camera, half: (f32, f32), sun: Vec3, reach: &[u8], cpu: Cpu) {
+    // 画面の端の傾きが half の絵の分を求める。share は霞の濃さに掛ける割合、reach は、点ごとの、足し集める区切りの数
+    #[allow(clippy::too_many_arguments)]
+    pub fn gather(&mut self, air: &Air, camera: &Camera, half: (f32, f32), sun: Vec3, share: f32, reach: &[u8], cpu: Cpu) {
         self.nodes.resize(COLUMNS.0 * COLUMNS.1 * (SLICES + 1) * 4);
-        cpu.run(Gather { air, camera, half, sun, reach, nodes: &mut self.nodes });
+        cpu.run(Gather { air, camera, half, sun, haze: air.haze * share, fade: air.fade * share, reach, nodes: &mut self.nodes });
     }
 
     // 升 (x, y) の真ん中で、奥行きの番号が code の所の、足す光と残る割合
@@ -353,6 +352,8 @@ struct Gather<'a> {
     camera: &'a Camera,
     half: (f32, f32),
     sun: Vec3,
+    haze: f32,
+    fade: f32,
     reach: &'a [u8],
     nodes: &'a mut [u32],
 }
@@ -373,7 +374,7 @@ impl Job for Gather<'_> {
     type Out = ();
     #[inline(always)]
     fn run<L: Lanes>(self) {
-        let Gather { air, camera, half, sun, reach, nodes } = self;
+        let Gather { air, camera, half, sun, haze, fade, reach, nodes } = self;
         let (all, zero) = (L::allf, L::zero());
         let vec = |v: Vec3| L::setf([v.x, v.y, v.z, 0.0]);
         let steps: [Step<L::V>; SLICES] = core::array::from_fn(|i| {
@@ -432,8 +433,8 @@ impl Job for Gather<'_> {
                     let bright = L::mulf(L::mulf(L::mulf(v, v), v), all(MAX));
                     found = L::addf(found, L::addf(bright, L::mulf(shine, L::up64(sunny, sunny))));
                 }
-                sum = L::addf(sum, L::mulf(found, all(left * air.haze * long * step.wide)));
-                left /= 1.0 + air.fade * long * step.wide * small(step.count);
+                sum = L::addf(sum, L::mulf(found, all(left * haze * long * step.wide)));
+                left /= 1.0 + fade * long * step.wide * small(step.count);
                 unsafe {
                     let to = out.add((i + 1) * 4);
                     L::store_a(to.cast(), sum);
@@ -504,7 +505,7 @@ mod tests {
                 let code = (code(z) >> 24) as u8;
                 Deep { low: [code; 4], high: [code; 4], middle: code }
             }).collect();
-            let view = View { air: Arc::new(air()), camera, half: (1.0, 0.75), sun: v3(0.0, 1.0, 0.0) };
+            let view = View { air: Arc::new(air()), camera, half: (1.0, 0.75), sun: v3(0.0, 1.0, 0.0), share: 1.0 };
             let mut mist = Mist { view: Some(view), ..Mist::default() };
             let mut cells = Aligned::default();
             let get = |cells: &Aligned, i: usize| [0, 1, 2, 3].map(|k| f32::from_bits(cells[i * 4 + k]));
@@ -529,6 +530,7 @@ mod tests {
             #[inline(always)]
             fn run<L: Lanes>(self) -> [u32; 4] { L::get32(codes::<L>(L::setf(self.0))) }
         }
+        let depth = |code: u8| slice(deep(code));
         let mut last = 0;
         for i in 0..4000 {
             let z = 0.04 * libm::powf(2.0, i as f32 / 360.0);

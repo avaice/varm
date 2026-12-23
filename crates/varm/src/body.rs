@@ -707,12 +707,15 @@ impl Body {
         self.bones().head.place(v3(0.0, 0.15, 0.10))
     }
 
-    pub fn muzzle(&self) -> Vec3 {
-        self.bones().upper.place(MUZZLE - WAIST)
+    // 銃口の場所と、銃の向き
+    pub fn muzzle(&self) -> (Vec3, Vec3) {
+        let upper = self.bones().upper;
+        (upper.place(MUZZLE - WAIST), upper.forward)
     }
 
-    pub fn muzzle_posed(&self, pose: Pose, sniper: bool) -> Vec3 {
-        self.posed(Some(pose)).upper.place(if sniper { SNIPER_MUZZLE } else { MUZZLE } - WAIST)
+    pub fn muzzle_posed(&self, pose: Pose, sniper: bool) -> (Vec3, Vec3) {
+        let upper = self.posed(Some(pose)).upper;
+        (upper.place(if sniper { SNIPER_MUZZLE } else { MUZZLE } - WAIST), upper.forward)
     }
 
     pub fn fallen(&self) -> bool {

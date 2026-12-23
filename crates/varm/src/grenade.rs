@@ -1,4 +1,5 @@
 // 投げ物。煙は見通しを切り、閃光は見た人の目をくらませる
+use crate::fog::{Fog, Lit};
 use crate::math::{Vec3, v3};
 use crate::nav::sees;
 use crate::scene::Scene;
@@ -29,6 +30,7 @@ pub struct Grenade {
 pub struct Smoke {
     pub at: Vec3, // 真ん中
     pub age: f32,
+    pub light: [Lit; 9], // あちこちに届く光（fog::probe）。見た目にだけ使う
 }
 
 impl Smoke {
@@ -43,6 +45,11 @@ impl Smoke {
 
     pub fn over(&self) -> bool {
         self.age > LIFE
+    }
+
+    // 見た目。lamps は明かりの場所と、1 m の所での強さ
+    pub fn fog<'a>(&'a self, scene: &Scene, lamps: &'a [(Vec3, Vec3)]) -> Fog<'a> {
+        Fog { at: self.at, radius: self.radius(), age: self.age, cover: self.cover(), lights: &self.light, sun: scene.sun, lamps }
     }
 
     // 中に隠れられるか

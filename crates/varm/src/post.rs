@@ -145,7 +145,6 @@ impl Post {
         }
         self.expose(seconds);
         self.prepare(width);
-        renderer.flare(&mut self.light, &self.deeps, workers);
         if self.glow || hazy {
             let scale = self.scale();
             let bloom = if self.glow { self.look.bloom / (1.0 - self.look.bloom) } else { 0.0 };

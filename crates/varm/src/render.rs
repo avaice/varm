@@ -7,13 +7,15 @@ use crate::light::pack;
 use crate::math::{Camera, Vec3, small};
 use crate::mirror::Mirror;
 use crate::figure::Batch;
+use crate::flare::Lamp;
 use crate::model::{Bone, Glow, Mesh, Shape};
 use crate::motes::Mote;
+use crate::puff::{Core, Puff};
 use crate::held::{Held, Mixed, Shine};
 use crate::objects::Props;
 use crate::scene::Scene;
 use crate::shade::Shade;
-use crate::sight::{KEEP, Linear, SKY, Setup, Shapes, Sight, WALL, stretches};
+use crate::sight::{FOG, FOGS, KEEP, Linear, SKY, Setup, Shapes, Sight, WALL, stretches};
 use crate::simd::Cpu;
 use crate::store::{SUB, Store};
 use crate::surface::{DENSITY, LEVELS, Mark, PAGE_BITS};
@@ -71,7 +73,9 @@ impl core::ops::DerefMut for Canvas {
 pub trait Draw {
     // 次の begin で、手に持った物の裏に隠れて見えない所を塗らないようにする。同じ値で held を呼ぶこと
     fn covered(&mut self, _gun: &Held, _shift: (f32, f32), _zoom: f32) {}
+    fn haze(&mut self, share: f32); // 次の begin で、霞の濃さに掛ける割合
     fn begin(&mut self, scene: &Scene, camera: &Camera, zoom: f32, workers: &impl Workers);
+    fn lamps(&mut self, scene: &Scene, camera: &Camera, lamps: Vec<Lamp>, workers: &impl Workers); // この絵の間だけ点く明かり。begin のすぐ後に呼ぶ
     fn settled(&self) -> bool { true }
     fn quality(&mut self, _filter: bool, _fine: bool, _glow: bool) {}
     fn grade(&mut self, _grade: crate::post::Grade) {}
@@ -88,20 +92,23 @@ pub trait Draw {
     fn shows(&self, camera: &Camera, face: usize, min: Vec3, max: Vec3) -> bool; // 面の、箱に入る所が見えているか
     fn shade(&mut self, camera: &Camera, shade: &Shade);
     fn disc(&mut self, camera: &Camera, at: Vec3, radius: f32, color: Vec3, cover: f32, light: bool);
-    fn smoke(&mut self, camera: &Camera, at: Vec3, radius: f32, color: Vec3, cover: f32, age: f32, workers: &impl Workers);
+    fn shroud(&mut self, _core: &Core) {} // 向こうの見えない煙を、begin の前に知らせておく。CPU 描画では、隠れる物を描かずに済む分だけ速い。絵は変わらない
+    fn puffs(&mut self, camera: &Camera, puffs: &[Puff], core: Option<&Core>); // ひと続きの、爆発の煙と炎か、煙玉の煙
     fn streak(&mut self, camera: &Camera, from: Vec3, to: Vec3, width: f32, color: Vec3);
-    fn flash(&mut self, at: (f32, f32), size: f32, turn: f32, power: f32);
+    fn flash(&mut self, at: (f32, f32), size: f32, turn: f32, power: f32); // 手に持った銃の火
+    fn blaze(&mut self, camera: &Camera, at: Vec3, way: Vec3, size: f32, turn: f32, power: f32); // ほかの人の銃の火
     fn motes(&mut self, camera: &Camera, motes: &[Mote]);
-    fn lamp(&mut self, at: Vec3, power: Vec3); // この絵の間だけ点く明かり。power は、1 m 離れた所の光の強さ
     fn held(&mut self, gun: &Held, shift: (f32, f32), zoom: f32, shine: &Shine, turn: u8);
 }
 
 impl Draw for Renderer {
     fn covered(&mut self, gun: &Held, shift: (f32, f32), zoom: f32) { Renderer::covered(self, gun, shift, zoom) }
+    fn haze(&mut self, share: f32) { self.mist.share = Some(share) }
     fn begin(&mut self, scene: &Scene, camera: &Camera, zoom: f32, workers: &impl Workers) {
         self.half = half_height(self.width, self.height) / zoom;
         self.draw(scene, camera, workers);
     }
+    fn lamps(&mut self, scene: &Scene, camera: &Camera, lamps: Vec<Lamp>, workers: &impl Workers) { Renderer::lamps(self, scene, camera, lamps, workers) }
     fn settled(&self) -> bool { Renderer::settled(self) }
     fn mark(&mut self, face: usize, mark: Mark) { Renderer::mark(self, face, mark) }
     fn size_at(&self, camera: &Camera, p: Vec3, size: f32) -> Option<f32> { Renderer::size_at(self, camera, p, size) }
@@ -115,11 +122,12 @@ impl Draw for Renderer {
     fn shows(&self, camera: &Camera, face: usize, min: Vec3, max: Vec3) -> bool { Renderer::shows(self, camera, face, min, max) }
     fn shade(&mut self, camera: &Camera, shade: &Shade) { Renderer::shade(self, camera, shade) }
     fn disc(&mut self, camera: &Camera, at: Vec3, radius: f32, color: Vec3, cover: f32, light: bool) { Renderer::disc(self, camera, at, radius, color, cover, light) }
-    fn smoke(&mut self, camera: &Camera, at: Vec3, radius: f32, color: Vec3, cover: f32, age: f32, workers: &impl Workers) { Renderer::smoke(self, camera, at, radius, color, cover, age, workers) }
+    fn shroud(&mut self, core: &Core) { Renderer::shroud(self, core) }
+    fn puffs(&mut self, camera: &Camera, puffs: &[Puff], core: Option<&Core>) { Renderer::puffs(self, camera, puffs, core) }
     fn streak(&mut self, camera: &Camera, from: Vec3, to: Vec3, width: f32, color: Vec3) { Renderer::streak(self, camera, from, to, width, color) }
     fn flash(&mut self, at: (f32, f32), size: f32, turn: f32, power: f32) { Renderer::flash(self, at, size, turn, power) }
+    fn blaze(&mut self, camera: &Camera, at: Vec3, way: Vec3, size: f32, turn: f32, power: f32) { Renderer::blaze(self, camera, at, way, size, turn, power) }
     fn motes(&mut self, camera: &Camera, motes: &[Mote]) { Renderer::motes(self, camera, motes) }
-    fn lamp(&mut self, at: Vec3, power: Vec3) { self.lamps.push((at, power)) }
     fn held(&mut self, gun: &Held, shift: (f32, f32), zoom: f32, shine: &Shine, turn: u8) { Renderer::held(self, gun, shift, zoom, shine, turn) }
 }
 
@@ -138,9 +146,9 @@ pub struct Renderer {
     pub(crate) store: Store,
     pub(crate) mirror: Mirror, // 床に映る側
     pub(crate) mist: Mist, // 空気に散る光
-    pub(crate) lamps: Vec<(Vec3, Vec3)>, // この絵の間だけ点く明かりの、場所と強さ
-    pub(crate) gain: Aligned, // flare で使い回す
+    pub(crate) lamps: Vec<Lamp>, // この絵の間だけ点く明かり
     pub(crate) props: Option<Box<Props>>, // 使っている間だけ None
+    pub(crate) fogs: Vec<Core>, // 次の絵に出る、向こうの見えない煙
     pub(crate) batch: Batch,
     pub(crate) held: Vec<Mixed>, // 手に持った物の、今の明るさで混ぜた絵。新しい順
     pub(crate) closeups: Closeups, // 目の前の人物に使う、細かい模様
@@ -173,8 +181,8 @@ impl Renderer {
             mirror: Mirror::new(scene),
             mist: Mist::default(),
             lamps: Vec::new(),
-            gain: Aligned::default(),
             props: Some(Box::new(Props::new())),
+            fogs: Vec::new(),
             batch: Batch::default(),
             held: Vec::new(),
             closeups: Closeups::default(),
@@ -255,6 +263,9 @@ impl Renderer {
         self.sight.hurry = hurry;
         let leapt = past.is_none_or(|(old, _)| (old.eye - camera.eye).length() > LEAP || old.forward.dot(camera.forward) < 0.3);
         self.rush = if leapt { RUSH.0 } else { self.rush.saturating_sub(1) };
+        let (width, height, pitch) = (self.width, self.height, self.pitch());
+        self.sight.screens.clear();
+        self.sight.screens.extend(self.fogs.drain(..).filter_map(|core| core.screen(camera, width, height, pitch)).take(FOGS));
         self.look(scene, camera);
         self.sight.shut.clear();
         self.mist.begin(scene, camera, (self.half * self.width as f32 / self.height as f32, self.half));
@@ -311,7 +322,7 @@ impl Scout {
         self.sight.look(scene, &self.shapes, camera, None);
         self.sight.spot(bits);
         for y in (0..self.sight.height).step_by(GAP) {
-            for (from, to, face) in stretches(&self.sight.rows[y]).filter(|(from, to, face)| from < to && *face < WALL as usize) {
+            for (from, to, face) in stretches(&self.sight.rows[y]).filter(|(from, to, face)| from < to && *face < FOG as usize) {
                 let setup = &self.sight.setups[face];
                 let [w, s, t] = [setup.w, setup.s, setup.t].map(|line| line.row(y));
                 for x in (from..to).step_by(GAP).chain([to - 1]) {
@@ -369,6 +380,11 @@ impl Paint<'_> {
                     if !edges {
                         line[from..to].fill(0);
                     }
+                    continue;
+                }
+                if (FOG as usize..WALL as usize).contains(&face) {
+                    // 煙を重ねるとき、下の色は使わない。手前の物のふちに混ざる分だけ、近い色にしておく
+                    line[from..to].fill(sight.screens[face - FOG as usize].color);
                     continue;
                 }
                 if face == SKY as usize && domes.is_none() {
