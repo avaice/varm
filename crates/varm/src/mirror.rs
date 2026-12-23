@@ -7,7 +7,7 @@ use crate::light::cbrt;
 use crate::math::{Camera, Vec3, v3};
 use crate::render::{Canvas, Paint, Renderer};
 use crate::scene::Scene;
-use crate::sight::{KEEP, Sight, TILE, stretches};
+use crate::sight::{Border, KEEP, Sight, TILE, stretches};
 use crate::work::{BAND, Blank, Shelf, Workers};
 use alloc::vec;
 use alloc::vec::Vec;
@@ -285,7 +285,7 @@ impl Renderer {
         // 帯の境目のふち
         for y in (BAND..height).step_by(BAND).filter(|y| mirror.late[y - 1] || mirror.late[*y]) {
             let (above, below) = self.pixels.split_at_mut(y * stride);
-            sight.level(y, &mut above[(y - 1) * stride..], below);
+            cpu.run(Border { sight, y, above: &mut above[(y - 1) * stride..], below });
         }
     }
 }
@@ -412,7 +412,7 @@ impl Job for Lay<'_> {
             let (past, line) = pixels.split_at_mut(i * stride);
             if !mirror.late[y] {
                 if i > 0 && mirror.late[y - 1] {
-                    sight.level(y, &mut past[(i - 1) * stride..], line);
+                    sight.level::<L>(y, &mut past[(i - 1) * stride..], line);
                 }
                 continue;
             }
@@ -466,7 +466,7 @@ impl Job for Lay<'_> {
             }
             sight.upright(y, line);
             if i > 0 {
-                sight.level(y, &mut past[(i - 1) * stride..], line);
+                sight.level::<L>(y, &mut past[(i - 1) * stride..], line);
             }
         }
     }

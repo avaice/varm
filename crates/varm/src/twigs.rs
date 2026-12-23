@@ -7,7 +7,7 @@ use crate::light::{cbrt, pack, unpack};
 use crate::math::{Camera, Vec3, floor, small, v3};
 use crate::render::Renderer;
 use crate::scene::Scene;
-use crate::sight::{DEPTH, Sight, first as edge};
+use crate::sight::{DEPTH, Sight, TILE, first as edge};
 use crate::simd::Cpu;
 use alloc::vec::Vec;
 
@@ -214,6 +214,7 @@ pub struct Canopy {
     clumps: Vec<Clump>,
     sprays: Vec<Spray>,
     order: Vec<u64>, // 遠い順に並べた番号。下の 32 ビット
+    bands: Vec<(u16, u16)>, // TILE 行ごとの、枝先の掛かる横の範囲
 }
 
 // 見る側
@@ -284,8 +285,18 @@ impl Renderer {
     // 選んでおいた枝先を描く。人物の後に呼ぶ
     pub(crate) fn foliage(&mut self) {
         let Some(air) = self.leaves.take().filter(|_| !self.canopy.sprays.is_empty()) else { return };
-        let (top, bottom) = self.canopy.sprays.iter().fold((self.height, 0), |(top, bottom), spray| (top.min(spray.sides[2] as usize), bottom.max(spray.sides[3] as usize)));
-        (top..bottom).for_each(|y| self.sight.sound(self.cpu, y));
+        // TILE 行ごとに、枝先の掛かる範囲の奥行きを用意する
+        let Canopy { sprays, bands, .. } = &mut self.canopy;
+        bands.clear();
+        bands.resize(self.height.div_ceil(TILE), (u16::MAX, 0));
+        for [left, right, top, bottom] in sprays.iter().map(|spray| spray.sides) {
+            for band in &mut bands[top as usize / TILE..(bottom as usize).div_ceil(TILE)] {
+                *band = (band.0.min(left), band.1.max(right));
+            }
+        }
+        for (i, (left, right)) in bands.iter().enumerate().filter(|(_, (left, right))| left < right) {
+            self.sight.sound(self.cpu, (*left as usize, *right as usize), (i * TILE, ((i + 1) * TILE).min(self.height)));
+        }
         let (width, height, stride, across, cpu) = (self.width, self.height, self.stride(), self.sight.across(), self.cpu);
         cpu.run(Foliage { twigs: &air.twigs, canopy: &self.canopy, width, height, stride, across, pixels: &mut self.pixels, depth: &mut self.sight.depth });
     }
@@ -301,7 +312,7 @@ impl Job for Sprout<'_> {
     type Out = ();
     #[inline(always)]
     fn run<L: Lanes>(self) {
-        let Sprout { twigs, stand: &Stand { camera, size, pitch, sun, lamps, time, sight }, canopy: Canopy { clumps, sprays, order: lined } } = self;
+        let Sprout { twigs, stand: &Stand { camera, size, pitch, sun, lamps, time, sight }, canopy: Canopy { clumps, sprays, order: lined, .. } } = self;
         let (width, height) = (size.0 as f32, size.1 as f32);
         let all = |v: Vec3| [v.x, v.y, v.z].map(|v| L::allf(v));
         let dot = |a: [L::V; 3], b: [L::V; 3]| L::addf(L::addf(L::mulf(a[0], b[0]), L::mulf(a[1], b[1])), L::mulf(a[2], b[2]));

@@ -330,7 +330,7 @@ impl Renderer {
         if left >= right || top >= bottom {
             return None;
         }
-        (top..bottom).for_each(|y| self.sight.sound(self.cpu, y));
+        self.sight.sound(self.cpu, (left, right), (top, bottom));
         let stride = self.stride();
         Some(Area { pixels: &mut self.pixels, stride, depth: &self.sight.depth, across: self.sight.across(), width: self.width, left, right, top, bottom })
     }

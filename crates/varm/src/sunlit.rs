@@ -262,7 +262,8 @@ impl<'a> Caster<'a> {
         self.parts.push((start * 4, mesh));
     }
 
-    pub fn cast(&mut self, renderer: &mut impl Draw, camera: &Camera) {
+    // 影を shades に足す
+    pub fn cast(&self, shades: &mut Vec<Shade>) {
         let (scene, sun, cpu) = (self.scene, &self.scene.sunlit, Cpu::detect());
         if self.parts.is_empty() {
             return;
@@ -377,8 +378,35 @@ impl<'a> Caster<'a> {
             shade.corner = sun.side * u + sun.along * v;
             shade.across = sun.side * (1.0 / (texels[0] * wide as f32));
             shade.down = sun.down * (1.0 / (texels[1] * tall as f32));
-            renderer.shade(camera, &shade);
+            shades.push(shade);
         }
+    }
+}
+
+// 物が落としている影。形から作るのは重いので、作った次の 1 枚では、物が動いた分だけずらして使う。姿勢は 1 枚分だけ遅れるが、見ても分からない
+#[derive(Default)]
+pub struct Cast {
+    pub shades: Vec<Shade>,
+    foot: Option<Vec3>, // 1 枚前に作った影なら、そのときの物の場所
+}
+
+impl Cast {
+    // 1 枚前に作った影を、foot へ動いた分だけずらす。使えなければ false
+    pub fn follow(&mut self, scene: &Scene, foot: Vec3) -> bool {
+        let Some(step) = self.foot.take().map(|from| foot - from).filter(|step| step.length() < 0.5) else { return false };
+        let sun = &scene.sunlit;
+        let [u, v] = sun.place(step);
+        self.shades.iter_mut().for_each(|shade| shade.corner = shade.corner + sun.side * u + sun.along * v);
+        true
+    }
+
+    // foot に立つ物の影を作り直す
+    pub fn renew(&mut self, caster: Option<Caster>, foot: Vec3) {
+        self.shades.clear();
+        if let Some(caster) = caster {
+            caster.cast(&mut self.shades);
+        }
+        self.foot = Some(foot);
     }
 }
 

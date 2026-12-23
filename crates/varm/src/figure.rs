@@ -59,6 +59,7 @@ pub(crate) struct Batch {
     pieces: Vec<Piece>,
     bands: Vec<Vec<Face>>, // TALL 行ごとの、掛かっている三角形
     lines: Vec<Vec<[u32; 3]>>, // TALL 行ごとの、輪郭になる辺と、その面の残りの頂点
+    sides: Vec<[u16; 4]>, // TALL 行ごとの、形の掛かる範囲。左、右、上、下
     front: Vec<bool>, // 今の形の面が、表を向いているか
     moved: Vec<Moved>, // 動かした頂点
     spare: Vec<Face>, // 並べ直すときに使う
@@ -75,6 +76,7 @@ impl Batch {
         self.pieces.clear();
         self.bands.iter_mut().for_each(Vec::clear);
         self.lines.iter_mut().for_each(Vec::clear);
+        self.sides.clear();
         self.veils.clear();
         self.waiting = false;
     }
@@ -172,7 +174,7 @@ impl Renderer {
         };
 
         let near = Near::new(&self.lamps, bone, center, reach);
-        let (sight, Batch { dots, pieces, bands, lines, front, moved, .. }) = (&self.sight, &mut self.batch);
+        let (sight, Batch { dots, pieces, bands, lines, sides, front, moved, .. }) = (&self.sight, &mut self.batch);
         let (piece, start) = (pieces.len() as u32, dots.len());
         if start + mesh.fours.len() * 4 > 1 << HIGH {
             return;
@@ -203,7 +205,7 @@ impl Renderer {
             *paint = [color.x, color.y, color.z, SHINE[stuff]];
         }
         dots.reserve(mesh.fours.len() * 4);
-        self.cpu.run(Throw {
+        let [left, right, top, bottom] = self.cpu.run(Throw {
             fours: &mesh.fours,
             moved: shape.map(|_| &moved[..]),
             base,
@@ -227,6 +229,15 @@ impl Renderer {
         let count = self.height.div_ceil(TALL);
         bands.resize_with(count, Vec::new);
         lines.resize_with(count, Vec::new);
+        sides.resize(count, [u16::MAX, 0, u16::MAX, 0]);
+        // 奥行きを比べる範囲。輪郭を混ぜるときに見る、まわりの画素も入れる
+        let within = |v: f32, more: f32, most: usize| (v / 16.0 + more).clamp(0.0, most as f32) as usize;
+        let (left, right, top, bottom) = (within(left, -4.0, self.width), within(right, 5.0, self.width), within(top, -4.0, self.height), within(bottom, 5.0, self.height));
+        for band in top / TALL..bottom.div_ceil(TALL) {
+            let [a, b, c, d] = &mut sides[band];
+            (*a, *b) = ((*a).min(left as u16), (*b).max(right as u16));
+            (*c, *d) = ((*c).min(top.max(band * TALL) as u16), (*d).max(bottom.min((band + 1) * TALL) as u16));
+        }
         let (width, height) = (self.width as i32, self.height as i32);
         let dots = &dots[start..];
         front.clear();
@@ -327,8 +338,8 @@ impl Renderer {
     // later なら、輪郭を混ぜるのは outline まで待つ
     fn fill(&mut self, workers: &impl Workers, later: bool) {
         let (stride, width, height, cpu) = (self.stride(), self.width, self.height, self.cpu);
-        for (band, _) in self.batch.bands.iter().enumerate().filter(|(_, faces)| !faces.is_empty()) {
-            (band * TALL..((band + 1) * TALL).min(height)).for_each(|y| self.sight.sound(cpu, y));
+        for (_, [left, right, top, bottom]) in self.batch.bands.iter().zip(&self.batch.sides).filter(|(faces, _)| !faces.is_empty()) {
+            self.sight.sound(cpu, (*left as usize, *right as usize), (*top as usize, *bottom as usize));
         }
         self.batch.sort();
         let (batch, across) = (&self.batch, self.sight.across());
@@ -375,9 +386,9 @@ struct Throw<'a> {
 }
 
 impl Job for Throw<'_> {
-    type Out = ();
+    type Out = [f32; 4]; // 頂点の収まる範囲（1/16 画素）。左、右、上、下
     #[inline(always)]
-    fn run<L: Lanes>(self) {
+    fn run<L: Lanes>(self) -> [f32; 4] {
         let Throw { fours, moved, base, axes, center, spread, ways, soft, hard, near, paints, wide, piece, code, dots } = self;
         assert!(dots.len() == fours.len() * 4 && moved.is_none_or(|moved| moved.len() >= fours.len()));
         let all = L::allf;
@@ -397,16 +408,22 @@ impl Job for Throw<'_> {
         };
         let dot3 = |a: &[L::V; 3], b: &[L::V; 3]| L::addf(L::addf(L::mulf(a[0], b[0]), L::mulf(a[1], b[1])), L::mulf(a[2], b[2]));
         let out = dots.as_mut_ptr().cast::<u8>();
+        let (mut low, mut high) = ([all(f32::MAX); 2], [all(f32::MIN); 2]);
         for (i, four) in fours.iter().enumerate() {
             let at = match moved {
                 Some(moved) => moved[i].0.each_ref().map(|v| unsafe { L::load_a(v.as_ptr().cast()) }),
                 None => four.at.each_ref().map(half),
             };
             let [x, y, z]: [L::V; 3] = core::array::from_fn(|k| L::addf(base[k], dot3(&at, &columns[k])));
-            let w = L::divf(one, z);
-            let put = |v: L::V, center: f32, spread: f32| L::whole(L::addf(L::mulf(L::mulf(v, w), all(spread)), all(center)));
-            let (x, y) = (put(x, center.0, spread), put(y, center.1, -spread));
-            let w = L::and(L::mulf(w, all(DEPTH)), L::moref(z, all(NEAR)));
+            // 目の近くか後ろの頂点は、画面の真ん中に置いておく。その頂点を持つ面は塗らない
+            let w = L::and(L::divf(one, z), L::moref(z, all(NEAR)));
+            let put = |v: L::V, center: f32, spread: f32| L::addf(L::mulf(L::mulf(v, w), all(spread)), all(center));
+            let at_screen = [put(x, center.0, spread), put(y, center.1, -spread)];
+            for k in 0..2 {
+                (low[k], high[k]) = (L::minf(low[k], at_screen[k]), L::maxf(high[k], at_screen[k]));
+            }
+            let [x, y] = at_screen.map(|v| L::whole(v));
+            let w = L::mulf(w, all(DEPTH));
 
             let normal = four.normal.each_ref().map(half);
             let [sky, sun, back, shine] = ways.each_ref().map(|way| dot3(&normal, way));
@@ -450,6 +467,9 @@ impl Job for Throw<'_> {
                 }
             }
         }
+        let least = |v: L::V| L::getf(v).into_iter().fold(f32::MAX, f32::min);
+        let most = |v: L::V| L::getf(v).into_iter().fold(f32::MIN, f32::max);
+        [least(low[0]), most(high[0]), least(low[1]), most(high[1])]
     }
 }
 

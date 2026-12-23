@@ -23,7 +23,7 @@ use crate::scene::Scene;
 use crate::shade::{Limb, Shade};
 use crate::sound::{Noise, Sound};
 use crate::sprite::Sprite;
-use crate::sunlit::Caster;
+use crate::sunlit::{Cast, Caster};
 use crate::surface::Mark;
 use crate::sweep::Sweep;
 use crate::tactics::Tactics;
@@ -175,6 +175,8 @@ pub struct Game {
     pub time: f32, // この段階の残り
     elapsed: f32, // 試合時計が止まっている間も表情は動く
     motes: Motes,
+    casts: Vec<Cast>, // 兵士の、日なたに落ちる影
+    drawn: usize, // 描いた枚数
     pub round: u32, // 0 から
     pub score: [u32; 2], // 陣営ごと
     pub won: (usize, Why), // 前のラウンドを取った陣営と、その理由
@@ -297,6 +299,8 @@ impl Game {
             time: READY,
             elapsed: 0.0,
             motes: Motes::new(),
+            casts: Vec::new(),
+            drawn: 0,
             round: 0,
             score: [0, 0],
             won: (0, Why::Time),
@@ -1580,13 +1584,17 @@ impl Game {
         let mut order: Vec<usize> = (0..self.actors.len()).filter(|i| *i != self.watched || !self.actors[*i].alive() && self.dead > 0.9).collect();
         let gap = |i: usize| (self.actors[i].player.at - camera.eye).length();
         order.sort_by(|a, b| gap(*a).total_cmp(&gap(*b)));
-        // 自分の影も落とす。体は見えない
-        for (i, actor) in self.actors.iter().enumerate() {
+        // 自分の影も落とす。体は見えない。影の形は、半分ずつ交互に作り直す
+        let mut casts = core::mem::take(&mut self.casts);
+        casts.resize_with(self.actors.len(), Cast::default);
+        self.drawn += 1;
+        for ((i, actor), cast) in self.actors.iter().enumerate().zip(&mut casts) {
             let own = i == self.watched && !order.contains(&i);
             if !own || actor.alive() {
-                actor.body.shade(renderer, &camera, scene, &art.models, self.appearance(i), own);
+                actor.body.shade_posed(renderer, &camera, scene, &art.models, self.appearance(i), None, own, (cast, (i + self.drawn) % 2 == 0));
             }
         }
+        self.casts = casts;
         for i in &order {
             self.actors[*i].body.draw(renderer, &camera, &art.models, self.appearance(*i));
         }
@@ -1722,7 +1730,9 @@ pub fn bomb_shade(renderer: &mut impl Draw, scene: &Scene, camera: &Camera, bomb
     let (at, wide) = (bone.at, v3(0.25, 0.0, 0.25));
     if let Some(mut caster) = Caster::new(scene, renderer, camera, at, at - wide, at + wide + v3(0.0, 0.3, 0.0)) {
         caster.add(&bomb[rough(caster.slack())], bone, None);
-        caster.cast(renderer, camera);
+        let mut shades = Vec::new();
+        caster.cast(&mut shades);
+        shades.iter().for_each(|shade| renderer.shade(camera, shade));
     }
     let floors = scene.floors(at, 0.4);
     let power = scene.sunlit.dim(scene, &floors, at);

@@ -16,6 +16,7 @@ use crate::post::{Grade, Look, Post};
 use crate::render::{Draw, Renderer};
 use crate::scene::Scene;
 use crate::sound::RATE;
+use crate::sunlit::Cast;
 use crate::work::Workers;
 use alloc::rc::Rc;
 use alloc::vec::Vec;
@@ -319,7 +320,7 @@ impl Show {
             blast.stain(r, &c);
         }
         for (body, looks, staged) in &people {
-            body.shade_posed(r, &c, scene, models, *looks, *staged, false);
+            body.shade_posed(r, &c, scene, models, *looks, *staged, false, (&mut Cast::default(), false));
             body.draw_posed(r, &c, models, *looks, *staged);
         }
         let b = Bone::new(spot, 0.6, 0.);

@@ -15,7 +15,7 @@ use crate::held::{Held, Mixed, Shine};
 use crate::objects::Props;
 use crate::scene::Scene;
 use crate::shade::Shade;
-use crate::sight::{FOG, FOGS, KEEP, Linear, SKY, Setup, Shapes, Sight, WALL, stretches};
+use crate::sight::{Border, FOG, FOGS, KEEP, Linear, SKY, Setup, Shapes, Sight, Soften, WALL, stretches};
 use crate::simd::Cpu;
 use crate::store::{SUB, Store};
 use crate::surface::{DENSITY, LEVELS, Mark, PAGE_BITS};
@@ -306,13 +306,13 @@ impl Renderer {
             self.cpu.run(Paint { sight, store: &self.store, mirror: floor.map(|_| &self.mirror), scene, camera, smooth: self.filter, turned: false, blend: !lit, top: band * BAND, stride, pixels, late });
             if lit {
                 self.cpu.run(Kindle { scene, sight, bulbs: &bulbs, band, stride, pixels });
-                (0..late.len()).for_each(|i| sight.soften(band * BAND, i, stride, pixels, late));
+                self.cpu.run(Soften { sight, top: band * BAND, stride, pixels, late });
             }
         });
         // 帯の境目のふちは、上下の帯がそろってから混ぜる
         for y in (BAND..self.height).step_by(BAND).filter(|y| !late[y - 1] && !late[*y]) {
             let (above, below) = pixels.split_at_mut(y * stride);
-            self.sight.level(y, &mut above[(y - 1) * stride..], below);
+            self.cpu.run(Border { sight: &self.sight, y, above: &mut above[(y - 1) * stride..], below });
         }
         self.pixels = pixels;
         self.mirror.late = late;
@@ -444,7 +444,7 @@ impl Paint<'_> {
                 late[i] = true;
             }
             if blend {
-                sight.soften(top, i, stride, pixels, late);
+                sight.soften::<L>(top, i, stride, pixels, late);
             }
         }
     }

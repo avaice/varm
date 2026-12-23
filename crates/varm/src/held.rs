@@ -10,7 +10,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 const PAD: usize = 8; // 絵の左右に足す余白。はみ出して読んでもよいようにする
-const TURNS: usize = 4; // 明るさが変わったら、行をこの数の組に分けて、1 枚の画面ごとに 1 組ずつ混ぜ直す
+const TURNS: usize = 6; // 明るさが変わったら、行をこの数の組に分けて、1 枚の画面ごとに 1 組ずつ混ぜ直す
 
 // 手に持った物に当たる光
 #[derive(Clone, Copy)]
@@ -277,7 +277,7 @@ impl Renderer {
             let turns = if sudden { 0..TURNS } else { mixed.turn..mixed.turn + 1 };
             mixed.turn = (mixed.turn + 1) % TURNS;
             for turn in turns {
-                if differ(&mixed.used[turn], 0, 100) {
+                if differ(&mixed.used[turn], 0, 60) {
                     mixed.used[turn] = weights;
                     cpu.run(Mix { level, layer: &mut mixed.layer, weights: &weights, from: turn });
                 }

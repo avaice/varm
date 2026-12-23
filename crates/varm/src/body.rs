@@ -8,8 +8,9 @@ use crate::render::Draw;
 use crate::scene::Scene;
 use crate::shade::{Limb, Shade};
 use crate::simd::Cpu;
-use crate::sunlit::Caster;
+use crate::sunlit::{Cast, Caster};
 use alloc::vec::Vec;
+use core::cell::OnceCell;
 
 // 形の、関節の位置（右足）。bin/models.rs と共有する
 pub const WAIST: Vec3 = v3(0.0, 1.06, 0.0);
@@ -823,19 +824,25 @@ impl Body {
 
     // 床や壁に影を落とす。誰の体を描くよりも先に、全員の分を呼ぶ。own は、目の持ち主（体は描かない）
     pub fn shade(&self, renderer: &mut impl Draw, camera: &Camera, scene: &Scene, models: &Models, appearance: Appearance, own: bool) {
-        self.shade_posed(renderer, camera, scene, models, appearance, None, own);
+        self.shade_posed(renderer, camera, scene, models, appearance, None, own, (&mut Cast::default(), false));
     }
 
+    // cast は日なたの影の置き場と、1 枚前の影をずらして使ってよいか
     #[allow(clippy::too_many_arguments)]
-    pub fn shade_posed(&self, renderer: &mut impl Draw, camera: &Camera, scene: &Scene, models: &Models, appearance: Appearance, staged: Option<(Pose, Option<&Part>)>, own: bool) {
+    pub fn shade_posed(&self, renderer: &mut impl Draw, camera: &Camera, scene: &Scene, models: &Models, appearance: Appearance, staged: Option<(Pose, Option<&Part>)>, own: bool, (cast, again): (&mut Cast, bool)) {
         let foot = v3(self.at.x, self.ground, self.at.z);
-        let (low, high) = self.room();
-        let stand = self.stand(models, appearance, staged);
-        if let Some(mut caster) = Caster::new(scene, renderer, camera, foot, low, high) {
-            let level = rough(caster.slack());
-            self.parts(models, appearance, &stand, &|_, _| level, &mut |mesh, bone, shape, _| caster.add(mesh, bone, shape.map(|(shape, _)| shape)));
-            caster.cast(renderer, camera);
+        let stand = OnceCell::new();
+        let stand = || stand.get_or_init(|| self.stand(models, appearance, staged));
+        if !again || !cast.follow(scene, foot) {
+            let (low, high) = self.room();
+            let mut caster = Caster::new(scene, renderer, camera, foot, low, high);
+            if let Some(caster) = &mut caster {
+                let level = rough(caster.slack());
+                self.parts(models, appearance, stand(), &|_, _| level, &mut |mesh, bone, shape, _| caster.add(mesh, bone, shape.map(|(shape, _)| shape)));
+            }
+            cast.renew(caster, foot);
         }
+        cast.shades.iter().for_each(|shade| renderer.shade(camera, shade));
         // 日の光が当たらない分だけ、まわりからの柔らかい光を遮る影を置く
         if own || self.unseen(renderer, camera) {
             return;
@@ -843,6 +850,7 @@ impl Body {
         let floors = scene.floors(foot, if self.fallen() { 1.8 } else { 1.2 });
         let power = scene.sunlit.dim(scene, &floors, foot);
         if power > 0.0 {
+            let stand = stand();
             let limbs = self.limbs(&stand.bones, appearance.who, stand.held.as_ref().map(|(_, bone)| bone));
             let dir = if staged.is_some() { self.glow[0].dir } else { SKYLIGHT };
             renderer.shade(camera, &Shade::new(&limbs, self.ground, dir, power, floors, near(renderer, camera, foot)));

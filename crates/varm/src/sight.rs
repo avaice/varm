@@ -64,13 +64,17 @@ pub(crate) struct Setup {
     pub t: Linear,
 }
 
-// 面のふちのうち、横に近いもの。画面の横の位置 x での高さは at + x * slope
-struct Edge {
-    from: f32,
-    to: f32,
-    at: f32,
-    slope: f32,
+// 面のふちのうち、横に近いもの 4 つ。画面の横の位置 x での高さは at + x * slope で、from から to まである。
+// 余った所の at は、どの行からも遠い所にしておく
+#[repr(C, align(64))]
+struct Edges {
+    from: [f32; 4],
+    to: [f32; 4],
+    at: [f32; 4],
+    slope: [f32; 4],
 }
+
+const EDGES: Edges = Edges { from: [0.0; 4], to: [0.0; 4], at: [1e9; 4], slope: [0.0; 4] };
 
 // 近くの面のまとまりと、それを包む球
 struct Group {
@@ -109,6 +113,18 @@ struct Brief {
     reach: f32,
     index: usize,
 }
+
+// 面どうしの前後のうち、新しく足す面から見たもの
+const BEHIND: u16 = 1; // 相手と重なる所は、全部隠れる
+const FRONT: u16 = 2;  // 重なる所は、全部見える
+const CROSSED: u16 = 3; // 場所によって違う（交わっているか、同じ平面にある）。画素の位置で比べる
+const THIN: f32 = 1e-4; // 平面からこれ（m）より近い角は、平面の上にあるとみなす
+
+// 面が、前に比べた相手と、その答え。どちらの面も目の方を向いていれば、答えは目の場所によらないので、次の絵でも使える。
+// 相手の番号の下 5 ビットの所に、番号の残り << 3 | 答え を入れる
+#[derive(Clone)]
+#[repr(C, align(64))]
+struct Known([u16; 32]);
 
 // 点を包む球
 fn ball(points: impl Iterator<Item = Vec3> + Clone) -> (Vec3, f32) {
@@ -150,6 +166,30 @@ impl Shapes {
         Shapes { slabs: scene.faces.iter().zip(&balls).map(slab).collect(), groups, grouped }
     }
 
+    // 面 new が、面 old の手前にあるか。片方の角が全部、もう片方の平面の、目のある側か、その裏側にあれば分かる
+    fn side(&self, scene: &Scene, new: u16, old: u16) -> u16 {
+        if old >= FOG || new >= FOG {
+            return if old == SKY { FRONT } else if old == WALL { BEHIND } else { CROSSED };
+        }
+        let (new, old) = (new as usize, old as usize);
+        // 平面の表と裏にある角の、一番遠い所までの距離
+        let far = |plane: usize, face: usize| {
+            let (plane, slab) = (&self.slabs[plane], &self.slabs[face]);
+            let points = if slab.count <= 4 { &slab.points[..slab.count as usize] } else { &scene.faces[face].points[..] };
+            points.iter().map(|p| plane.normal.dot(*p) - plane.distance).fold((0.0f32, 0.0f32), |(low, high), far| (low.min(far), high.max(far)))
+        };
+        for (plane, face, above, below) in [(old, new, FRONT, BEHIND), (new, old, BEHIND, FRONT)] {
+            let (low, high) = far(plane, face);
+            if low >= -THIN && high > THIN {
+                return above;
+            }
+            if high <= THIN && low < -THIN {
+                return below;
+            }
+        }
+        CROSSED
+    }
+
     // 面の向きと、向き · 点
     pub fn plane(&self, face: usize) -> Option<(Vec3, f32)> {
         self.slabs.get(face).map(|slab| (slab.normal, slab.distance))
@@ -177,12 +217,12 @@ pub(crate) struct Sight {
     pub screens: Vec<Screen>, // 煙の幕。FOGS 枚まで
     pub setups: Vec<Setup>,
     pub rows: Vec<Vec<Span>>,
-    pub depth: Aligned, // 画素ごとの 1/z の DEPTH 倍。1 行は across() 個。deep の立っている行だけ正しい
-    pub deep: Vec<bool>,
-    edges: Vec<Edge>,
+    pub depth: Aligned, // 画素ごとの 1/z の DEPTH 倍。1 行は across() 個。deep の範囲だけ正しい
+    deep: Vec<(u16, u16)>, // 行ごとの、depth を作った範囲。4 の倍数
+    edges: Vec<Edges>,
     flats: Vec<(u32, u32)>, // 面ごとの、edges の中の範囲。今の絵で足した面だけ正しい
-    spare: Vec<Span>,
-    left: Vec<i32>, // 足している面の、行ごとの左右の端（65536 倍を 1 つ左へずらし、横に近いふちなら 1 を足したもの）
+    known: Vec<Known>,      // 面ごとの、前に比べた相手
+    left: Vec<i32>, // 足している面の、行ごとの左右の端（outline の whole の形）
     right: Vec<i32>,
     seen: Vec<u32>,  // 前の絵で見えていた面（面 1 つが 1 ビット）
     order: Vec<(i32, u32)>, // その面を、近い順に並べたもの。整数は、面を包む球までの距離（1/1024 m）
@@ -198,14 +238,14 @@ impl Sight {
     pub fn new(faces: usize) -> Sight {
         let mut setups = vec![Setup::default(); SKY as usize + 1]; // 最後の 1 つは空（1/z が 0）
         setups[WALL as usize].w.at = 30.0;
-        Sight { setups, flats: vec![(0, 0); faces], seen: vec![0; faces.div_ceil(32)], ..Sight::default() }
+        Sight { setups, flats: vec![(0, 0); faces], known: vec![Known([0; 32]); faces], seen: vec![0; faces.div_ceil(32)], ..Sight::default() }
     }
 
     pub fn resize(&mut self, width: usize, height: usize) {
         (self.width, self.height) = (width, height);
         self.depth.resize(self.across() * height);
         self.deep.clear();
-        self.deep.resize(height, false);
+        self.deep.resize(height, (0, 0));
         self.left.resize(height, 0);
         self.right.resize(height, 0);
         self.rows.resize_with(height, || Vec::with_capacity(64));
@@ -233,18 +273,17 @@ impl Sight {
         self.seen.get(face / 32).is_some_and(|word| word >> (face % 32) & 1 != 0)
     }
 
-    // 奥行きの表の行を、まだなら作る
-    #[inline]
-    pub fn sound(&mut self, cpu: Cpu, y: usize) {
-        if !core::mem::replace(&mut self.deep[y], true) {
-            let start = y * self.across();
-            cpu.run(Deepen { line: &mut self.depth[start..][..self.width], spans: &self.rows[y], setups: &self.setups, y });
+    // 奥行きの表の、横 left から right、行 top から bottom を使えるようにする。使わない所まで作ると、メモリの行き来が増えて遅い
+    pub fn sound(&mut self, cpu: Cpu, (left, right): (usize, usize), (top, bottom): (usize, usize)) {
+        let (left, right, across) = (left & !3, right.next_multiple_of(4).min(self.width), self.across());
+        if left < right && top < bottom {
+            cpu.run(Deepen { depth: &mut self.depth[top * across..bottom * across], across, deep: &mut self.deep[top..bottom], rows: &self.rows[top..bottom], setups: &self.setups, top, left, right });
         }
     }
 
     // 画素の 1/z。空なら 0
     pub fn nearest(&self, x: usize, y: usize) -> f32 {
-        if self.deep[y] {
+        if (self.deep[y].0 as usize..self.deep[y].1 as usize).contains(&x) {
             return self.depth[y * self.across() + x] as f32 * (1.0 / DEPTH);
         }
         let row = &self.rows[y];
@@ -256,7 +295,7 @@ impl Sight {
     // 前の絵で見えていた面を、近い順に先に足し、その奥に隠れる面は、形を調べずに捨てる
     pub fn look(&mut self, scene: &Scene, shapes: &Shapes, camera: &Camera, listed: Option<&[u32]>) {
         let listed = |i: usize| listed.map_or(!0, |words| words[i]);
-        self.deep.fill(false);
+        self.deep.fill((0, 0));
         let width = self.width as u16;
         let across = self.width.div_ceil(TILE);
         for (y, row) in self.rows.iter_mut().enumerate() {
@@ -283,9 +322,11 @@ impl Sight {
         }
         for (screen, face) in self.screens.iter().zip(FOG..WALL) {
             self.setups[face as usize].w = Linear { x: 0.0, y: 0.0, at: 1.0 / screen.far };
+            let mut thread = Thread { own: face, known: &mut [0; 32], setups: &self.setups, shapes, scene };
             for (i, (from, to)) in screen.bands.iter().enumerate().filter(|(_, (from, to))| from < to) {
                 for y in i * TILE..(i + 1) * TILE {
-                    insert(&mut self.rows[y], &mut self.spare, &self.setups, y, Span::new(*from, face, 0), *to, 0, &mut 0);
+                    let i = self.rows[y].partition_point(|span| span.from() <= *from) - 1;
+                    thread.insert(&mut self.rows[y], y, i, Span::new(*from, face, 0), *to, 0);
                 }
             }
         }
@@ -309,19 +350,21 @@ impl Sight {
                 let next = &raw const shapes.slabs[*next as usize];
                 soon(next);
                 soon(next.cast::<u8>().wrapping_add(64));
+                soon(&raw const self.known[order[i + 6].1 as usize]);
             }
-            self.add(index, scene, &shapes.slabs[index], camera, false);
+            self.add(index, scene, shapes, camera, false);
         }
         self.order = order;
         self.cover();
         self.turn += 1;
         self.skipped = false;
         for (i, group) in shapes.groups.iter().enumerate() {
-            if self.hurry && (i + self.turn) % WAIT != 0 && self.small(camera, group.middle, group.reach) {
+            let Some(place) = self.place(camera, group.middle, group.reach) else { continue };
+            if self.hurry && (i + self.turn) % WAIT != 0 && self.small(place, group.reach) {
                 self.skipped = true;
                 continue;
             }
-            if self.gone(camera, group.middle, group.reach) {
+            if self.gone(place, group.middle, group.reach) {
                 continue;
             }
             for &Brief { normal, distance, middle, reach, index } in &shapes.grouped[group.from..group.to] {
@@ -329,8 +372,8 @@ impl Sight {
                 if normal.dot(camera.eye) - distance <= 1e-4 || bit(seen[index / 32]) || !bit(listed(index / 32)) {
                     continue;
                 }
-                if !self.gone(camera, middle, reach) {
-                    self.add(index, scene, &shapes.slabs[index], camera, true);
+                if self.place(camera, middle, reach).is_some_and(|place| !self.gone(place, middle, reach)) {
+                    self.add(index, scene, shapes, camera, true);
                 }
             }
         }
@@ -347,38 +390,62 @@ impl Sight {
             let tiles = &mut self.tiles[y / TILE * across..][..across];
             for (from, to, face) in stretches(row) {
                 let (at, step) = self.setups[face].w.row(y);
-                // 奥行きは区間の中で直線的に変わるので、端のどちらかが一番奥。長い区間は分けて調べる
-                let mut a = from;
-                let mut wa = at + step * small(a);
-                while a < to {
-                    let b = ((a / (TILE * 4) + 1) * (TILE * 4)).min(to);
-                    let wb = at + step * small(b - 1);
-                    // 0 以上の小数の大小は、ビットのままで比べられる
-                    let far = if (wa.to_bits() | wb.to_bits()) >> 31 != 0 { 0 } else { wa.to_bits().min(wb.to_bits()) };
-                    tiles[a / TILE..=(b - 1) / TILE].iter_mut().for_each(|tile| *tile = (*tile).min(far));
-                    (a, wa) = (b, wb + step);
+                // 奥行きは区間の中で直線的に変わるので、端のどちらかが一番奥。0 以上の小数の大小は、ビットのままで比べられる
+                let far = |a: f32, b: f32| (if a < b { a } else { b }).max(0.0).to_bits();
+                let (first, last) = (from / TILE, (to - 1) / TILE);
+                let (wa, wb) = (at + step * small(from), at + step * small(to - 1));
+                if last - first <= 3 {
+                    // 短い区間は、全体で一番奥の値を使う。たいていは、升 1 つか 2 つに収まる
+                    let far = far(wa, wb);
+                    tiles[first] = tiles[first].min(far);
+                    tiles[last] = tiles[last].min(far);
+                    if last - first > 1 {
+                        tiles[first + 1] = tiles[first + 1].min(far);
+                        tiles[last - 1] = tiles[last - 1].min(far);
+                    }
+                    continue;
                 }
+                // 長い区間は、升ごとに調べる
+                let more = step * TILE as f32;
+                let mut left = at + step * small(first * TILE);
+                tiles[first] = tiles[first].min(far(wa, left + more));
+                for tile in &mut tiles[first + 1..last] {
+                    left += more;
+                    *tile = (*tile).min(far(left, left + more));
+                }
+                tiles[last] = tiles[last].min(far(left + more, wb));
             }
         }
     }
 
-    // middle を中心とする半径 reach の球が、画面の中に全部入っていて、小さく見えるか。
-    // 画面の端に掛かる物は、向きを変えたときに現れるのが遅れないように、小さくても毎回調べる
-    fn small(&self, camera: &Camera, middle: Vec3, reach: f32) -> bool {
-        let Lens { wide, tall, wide_length, tall_length, scale } = self.lens;
+    // 球の中心の、目から見た右、上、奥の位置。球が画面の外にあれば None
+    #[inline(always)]
+    fn place(&self, camera: &Camera, middle: Vec3, reach: f32) -> Option<Vec3> {
+        let Lens { wide, tall, wide_length, tall_length, .. } = self.lens;
         let p = middle - camera.eye;
         let z = p.dot(camera.forward);
-        reach * scale < z * TINY && z * wide - libm::fabsf(p.dot(camera.right)) > reach * wide_length && z * tall - libm::fabsf(p.dot(camera.up)) > reach * tall_length
+        if z + reach < NEAR {
+            return None;
+        }
+        let x = p.dot(camera.right);
+        if z * wide - libm::fabsf(x) < -reach * wide_length {
+            return None;
+        }
+        let y = p.dot(camera.up);
+        (z * tall - libm::fabsf(y) >= -reach * tall_length).then(|| v3(x, y, z))
     }
 
-    // middle を中心とする半径 reach の球が、画面の外にあるか、今ある区間に全部隠れているか
-    fn gone(&self, camera: &Camera, middle: Vec3, reach: f32) -> bool {
+    // place にある半径 reach の球が、画面の中に全部入っていて、小さく見えるか。
+    // 画面の端に掛かる物は、向きを変えたときに現れるのが遅れないように、小さくても毎回調べる
+    fn small(&self, place: Vec3, reach: f32) -> bool {
         let Lens { wide, tall, wide_length, tall_length, scale } = self.lens;
-        let p = middle - camera.eye;
-        let (x, y, z) = (p.dot(camera.right), p.dot(camera.up), p.dot(camera.forward));
-        if z + reach < NEAR || z * wide - libm::fabsf(x) < -reach * wide_length || z * tall - libm::fabsf(y) < -reach * tall_length {
-            return true;
-        }
+        let Vec3 { x, y, z } = place;
+        reach * scale < z * TINY && z * wide - libm::fabsf(x) > reach * wide_length && z * tall - libm::fabsf(y) > reach * tall_length
+    }
+
+    // place にある半径 reach の球が、今ある区間に全部隠れているか。middle は、マップの上での球の中心
+    fn gone(&self, place: Vec3, middle: Vec3, reach: f32) -> bool {
+        let (Vec3 { x, y, z }, scale) = (place, self.lens.scale);
         if let Some(floor) = self.floor {
             // 床に映った景色では、床の下と、小さすぎて分からない物を省く
             if middle.y + reach <= floor || reach * scale < z * 0.6 {
@@ -411,7 +478,8 @@ impl Sight {
     }
 
     // 面の見える範囲を、行ごとの区間に足す
-    fn add(&mut self, index: usize, scene: &Scene, face: &Slab, camera: &Camera, covered: bool) {
+    fn add(&mut self, index: usize, scene: &Scene, shapes: &Shapes, camera: &Camera, covered: bool) {
+        let face = &shapes.slabs[index];
         let (middle, reach) = (face.middle, face.reach);
         let height = face.normal.dot(camera.eye) - face.distance;
         if height <= 1e-4 {
@@ -450,19 +518,21 @@ impl Sight {
             }
         }
         if points.len() >= 3 {
-            self.outline(index, face, camera, height, &mut points, covered);
+            self.outline(index, scene, shapes, camera, height, &mut points, covered);
         }
         self.points = (points, clipped);
     }
 
     // 画面の中に切った面の形から、区間を足す。covered なら、升の奥行き（cover）に全部隠れる面を先に捨てる
-    fn outline(&mut self, index: usize, face: &Slab, camera: &Camera, height: f32, points: &mut [Vec3], covered: bool) {
-        let scale = self.lens.scale;
+    #[allow(clippy::too_many_arguments)]
+    fn outline(&mut self, index: usize, scene: &Scene, shapes: &Shapes, camera: &Camera, height: f32, points: &mut [Vec3], covered: bool) {
+        let (face, scale) = (&shapes.slabs[index], self.lens.scale);
         let (middle, center) = (self.width as f32 * 0.5, self.height as f32 * 0.5);
         let (mut high, mut low, mut left, mut right, mut near) = (f32::MAX, f32::MIN, f32::MAX, f32::MIN, 0.0f32);
         points.iter_mut().for_each(|p| {
             let w = 1.0 / p.z;
-            (p.x, p.y) = (middle + p.x * w * scale, center - p.y * w * scale);
+            // 画面の端で切った所が、丸めた分だけ外に出ることがある
+            (p.x, p.y) = ((middle + p.x * w * scale).clamp(0.0, middle * 2.0), center - p.y * w * scale);
             (high, low, left, right, near) = (high.min(p.y), low.max(p.y), left.min(p.x), right.max(p.x), near.max(w));
         });
         let (top, bottom) = (first(high, self.height), first(low, self.height));
@@ -490,7 +560,7 @@ impl Sight {
 
         self.left[top..bottom].fill(i32::MAX);
         self.right[top..bottom].fill(i32::MIN);
-        let start = self.edges.len();
+        let (start, mut flats) = (self.edges.len(), 0);
         let mut from = points[points.len() - 1];
         for &to in points.iter() {
             let (a, b) = if from.y <= to.y { (from, to) } else { (to, from) };
@@ -500,13 +570,19 @@ impl Sight {
             let flat = wide.abs() > tall;
             if flat {
                 let slope = tall / wide;
-                self.edges.push(Edge { from: a.x.min(b.x), to: a.x.max(b.x), at: a.y - a.x * slope, slope });
+                if flats % 4 == 0 {
+                    self.edges.push(EDGES);
+                }
+                let edges = &mut self.edges[start + flats / 4];
+                (edges.from[flats % 4], edges.to[flats % 4], edges.at[flats % 4], edges.slope[flats % 4]) = (a.x.min(b.x), a.x.max(b.x), a.y - a.x * slope, slope);
+                flats += 1;
             }
             let (above, below) = (first(a.y, self.height), first(b.y, self.height));
             if above < below {
-                // 行ごとの端は、整数で足していく。値の下の 1 ビットが、横に近いふちの印
+                // 行ごとの端は、整数で足していく。値の下の 1 ビットは、横に近いふちの印。
+                // 上の 15 ビットが、中心が端より右にある最初の画素になるように、半画素をずらしておく
                 let slope = wide / tall;
-                let whole = |v: f32| (v * 65536.0) as i32 * 2 + flat as i32;
+                let whole = |v: f32| ((v * 65536.0) as i32 + 0x7FFF) * 2 + flat as i32;
                 let mut x = whole(a.x + (small(above) + 0.5 - a.y) * slope);
                 let step = if below - above > 1 { (slope * 65536.0) as i32 * 2 } else { 0 };
                 for (left, right) in self.left[above..below].iter_mut().zip(&mut self.right[above..below]) {
@@ -516,20 +592,8 @@ impl Sight {
             }
         }
         self.flats[index] = (start as u32, self.edges.len() as u32);
-        let width = self.width as i32;
-        // 中心が端より右にある最初の画素と、端とのずれ
-        let first = |v: i32| {
-            let (flat, v) = (v & 1 != 0, v >> 1);
-            let at = ((v + 0x7FFF) >> 16).clamp(0, width);
-            (at as u16, if flat { 0 } else { ((v - (at << 16)) >> 8).clamp(-128, 128) as i16 })
-        };
-        let mut hint = 0; // 前の行で足した所。次の行でも、たいてい近くになる
-        for y in top..bottom {
-            let ((from, part), (to, last)) = (first(self.left[y]), first(self.right[y]));
-            if from < to {
-                insert(&mut self.rows[y], &mut self.spare, &self.setups, y, Span::new(from, index as u16, part), to, last, &mut hint);
-            }
-        }
+        let mut thread = Thread { own: index as u16, known: &mut self.known[index].0, setups: &self.setups, shapes, scene };
+        thread.weave(&mut self.rows[top..bottom], top, &self.left[top..bottom], &self.right[top..bottom]);
     }
 
     // 左右と上下（画素、終わりを含む）が升 1 つ分より小さく、1/z がどこでも near より小さい物が、マップの裏に隠れるか
@@ -565,14 +629,14 @@ impl Sight {
 
     // top 行から始まる帯の、i 行目と、その 1 つ上の行の間のふちをなめらかにする。late は、後でなめらかにする行
     #[inline(always)]
-    pub fn soften(&self, top: usize, i: usize, stride: usize, pixels: &mut [u32], late: &[bool]) {
+    pub fn soften<L: Lanes>(&self, top: usize, i: usize, stride: usize, pixels: &mut [u32], late: &[bool]) {
         if late[i] {
             return;
         }
         let (above, below) = pixels.split_at_mut(i * stride);
         self.upright(top + i, below);
         if i > 0 && !late[i - 1] {
-            self.level(top + i, &mut above[(i - 1) * stride..], below);
+            self.level::<L>(top + i, &mut above[(i - 1) * stride..], below);
         }
     }
 
@@ -591,13 +655,15 @@ impl Sight {
     }
 
     // 横に近いふちのギザギザを消す。行 y - 1（above）と行 y（below）で違う面が見えている所を、境目の本当の高さに合わせて混ぜる
-    pub fn level(&self, y: usize, above: &mut [u32], below: &mut [u32]) {
-        let (ups, lows) = (&self.rows[y - 1][..], &self.rows[y][..]);
-        let (mut i, mut k, mut x) = (0, 0, 0);
+    #[inline(always)]
+    pub fn level<L: Lanes>(&self, y: usize, above: &mut [u32], below: &mut [u32]) {
+        let (above, below) = (&mut above[..self.width], &mut below[..self.width]);
+        let (mut ups, mut lows, mut x) = (self.rows[y - 1].as_ptr(), self.rows[y].as_ptr(), 0);
         while x < self.width {
-            let (up, low, next_up, next_low) = (ups[i].face(), lows[k].face(), ups[i + 1].from() as usize, lows[k + 1].from() as usize);
-            let stop = next_up.min(next_low);
-            if up != low && let Some((mut at, slope)) = self.border(up, low, x, stop, small(y)) {
+            // Safety: どちらの行も、最後の区間の次に、画面の右端の区切りがある
+            let ((up, next_up), (low, next_low)) = unsafe { ((*ups, *ups.add(1)), (*lows, *lows.add(1))) };
+            let stop = next_up.from().min(next_low.from()) as usize;
+            if up.face() != low.face() && let Some((mut at, slope)) = self.border::<L>(up.face(), low.face(), x, stop, small(y)) {
                 for (above, below) in above[x..stop].iter_mut().zip(&mut below[x..stop]) {
                     // 境目が下の行へはみ出していれば（正）、下の画素に上の色を、逆なら上の画素に下の色を混ぜる
                     let part = (at >> 8).clamp(-128, 128);
@@ -609,31 +675,42 @@ impl Sight {
                     at += slope;
                 }
             }
-            i += (next_up == stop) as usize;
-            k += (next_low == stop) as usize;
+            ups = ups.wrapping_add((next_up.from() as usize == stop) as usize);
+            lows = lows.wrapping_add((next_low.from() as usize == stop) as usize);
             x = stop;
         }
     }
 
     // x から stop までで、上の面 up と下の面 low の境目が、行の境目 y からどれだけ下にあるか（65536 倍）と、1 画素ごとの変わり方。
     // 近い方の面のふちか、2 つの面が交わる線を使う。近くになければ None
-    #[inline]
-    fn border(&self, up: u16, low: u16, x: usize, stop: usize, y: f32) -> Option<(i32, i32)> {
+    #[inline(always)]
+    fn border<L: Lanes>(&self, up: u16, low: u16, x: usize, stop: usize, y: f32) -> Option<(i32, i32)> {
         if (FOG..=WALL).contains(&up) || (FOG..=WALL).contains(&low) {
             return None;
         }
+        // 一番近いふちを選ぶ。どのふちになるかは当てにくいので、分岐せずに比べる。距離の下の 6 ビットに、ふちの番号を入れておく
+        const NUMBER: u32 = 63;
         let middle = small(x + stop) * 0.5;
-        let mut best = (0.75, 0.0, 0.0);
-        for face in [up, low].into_iter().filter(|face| *face != SKY) {
-            let (from, to) = self.flats[face as usize];
-            for edge in &self.edges[from as usize..to as usize] {
-                let far = libm::fabsf(edge.at + edge.slope * middle - y);
-                if far < best.0 && edge.from - 1.0 <= middle && middle <= edge.to + 1.0 {
-                    best = (far, edge.at, edge.slope);
-                }
-            }
+        let list = |face: u16| self.flats.get(face as usize).map_or(0..0, |(from, to)| *from as usize..*to as usize); // 空にはない
+        let (above, below) = (list(up), list(low));
+        let all = L::allf;
+        let (at, one, line) = (all(middle), all(1.0), all(y));
+        let (mut best, mut number) = (one, L::set32([0, 1, 2, 3]));
+        for edges in self.edges[above.clone()].iter().chain(&self.edges[below.clone()]).take(NUMBER as usize / 4 + 1) {
+            let read = |v: &[f32; 4]| unsafe { L::load_a(v.as_ptr().cast()) };
+            let gap = L::subf(L::addf(read(&edges.at), L::mulf(read(&edges.slope), at)), line);
+            let far = L::or(L::and(gap, L::all32((i32::MAX as u32 & !NUMBER) as i32)), number);
+            let off = L::or(L::moref(read(&edges.from), L::addf(at, one)), L::moref(L::subf(at, one), read(&edges.to)));
+            best = L::minf(best, L::maxf(far, L::and(off, one)));
+            number = L::add32(number, L::all32(4));
         }
-        if best.0 == 0.75 {
+        let best = L::minf(best, L::up64(best, best));
+        let best = L::low32(L::minf(best, L::lane::<1>(best)));
+        let (at, slope) = if best < 0.75f32.to_bits() {
+            let (i, k) = ((best & NUMBER) as usize / 4, (best & NUMBER) as usize % 4);
+            let edges = &self.edges[if i < above.len() { above.start + i } else { below.start + i - above.len() }];
+            (edges.at[k], edges.slope[k])
+        } else {
             let (a, b) = (self.setups[up as usize].w, self.setups[low as usize].w);
             let tilt = a.y - b.y;
             if up == SKY || low == SKY || libm::fabsf(tilt) <= libm::fabsf(a.x - b.x) {
@@ -643,201 +720,293 @@ impl Sight {
             if libm::fabsf(at + slope * middle - y) > 0.75 {
                 return None;
             }
-            best = (0.0, at, slope);
-        }
-        Some((((best.1 + best.2 * (small(x) + 0.5) - y) * 65536.0) as i32, (best.2 * 65536.0) as i32))
+            (at, slope)
+        };
+        Some((((at + slope * (small(x) + 0.5) - y) * 65536.0) as i32, (slope * 65536.0) as i32))
     }
 }
 
-// 区間を足す。new は左端と面、to は右端、last は右端のずれ。重なる所は、手前（1/z が大きい）の面を残す
-#[inline]
-#[allow(clippy::too_many_arguments)]
-fn insert(row: &mut Vec<Span>, spare: &mut Vec<Span>, setups: &[Setup], y: usize, new: Span, to: u16, last: i16, hint: &mut usize) {
-    let (start, own) = (new.from(), new.face());
-    let (at, step) = setups[own as usize].w.row(y);
-    // 今ある面と比べる。from から end の手前までで、new が 0: 全部奥、1: 全部手前、2: 左だけ手前、3: 右だけ手前。
-    // 2 と 3 では、交わる所の右の画素と、そのずれも返す
-    let compare = |old: u16, from: u16, end: u16| -> (u32, u16, i16) {
-        let (other, other_step) = setups[old as usize].w.row(y);
-        let (gap, slope) = (at - other, step - other_step);
-        let (a, b) = (gap + slope * small(from as usize), gap + slope * small(end as usize - 1));
-        // 符号はビットで見る（小数の比較は遅い）
-        let (none, minus) = (|v: f32| v.to_bits() << 1 == 0, |v: f32| v.to_bits() >> 31 != 0);
-        if none(a) && none(b) {
-            // 同じ平面に重なる面は、足した順によらず、番号の小さい方を残す
-            ((own < old) as u32, 0, 0)
-        } else if (none(a) || minus(a)) && (none(b) || minus(b)) {
-            (0, 0, 0)
-        } else if (none(a) || !minus(a)) && (none(b) || !minus(b)) {
-            (1, 0, 0)
-        } else {
-            let cross = -gap / slope;
-            let middle = (cross as u16).saturating_add(1).clamp(from, end);
-            // 画素 x の値は、画素の中心での値
-            let part = ((cross + 0.5 - small(middle as usize)) * 256.0).clamp(-128.0, 128.0) as i16;
-            (if minus(a) { 3 } else { 2 }, middle, part)
-        }
-    };
+// 帯の中のふちを、全部なめらかにする（Sight::soften）
+pub(crate) struct Soften<'a> {
+    pub sight: &'a Sight,
+    pub top: usize,
+    pub stride: usize,
+    pub pixels: &'a mut [u32],
+    pub late: &'a [bool],
+}
 
-    // 左端を含む区間。最初の区間は 0 から始まり、最後の区切りは画面の右端なので、必ず見つかる
-    let mut i = (*hint).min(row.len() - 2);
-    while row[i].from() > start {
-        i -= 1;
-    }
-    while row[i + 1].from() <= start {
-        i += 1;
-    }
-    *hint = i;
-    let mut x = start;
-    // 隠れている間は、何も変えない
-    let mut found = loop {
-        let end = row[i + 1].from().min(to);
-        let found = compare(row[i].face(), x, end);
-        if found.0 != 0 {
-            break found;
+impl Job for Soften<'_> {
+    type Out = ();
+    #[inline(always)]
+    fn run<L: Lanes>(self) { (0..self.late.len()).for_each(|i| self.sight.soften::<L>(self.top, i, self.stride, self.pixels, self.late)); }
+}
+
+// 行 y とその上の行の間のふちを、なめらかにする（Sight::level）
+pub(crate) struct Border<'a> {
+    pub sight: &'a Sight,
+    pub y: usize,
+    pub above: &'a mut [u32],
+    pub below: &'a mut [u32],
+}
+
+impl Job for Border<'_> {
+    type Out = ();
+    #[inline(always)]
+    fn run<L: Lanes>(self) { self.sight.level::<L>(self.y, self.above, self.below); }
+}
+
+// 足す面が、今ある区間の中で見えるか
+enum Seen {
+    Not,
+    All,
+    Left(u16, i16), // 交わる所より左だけ。交わる所の右の画素と、そのずれ
+    Right(u16, i16),
+}
+
+// 面 own を、行ごとの区間に足す
+struct Thread<'a> {
+    own: u16,
+    known: &'a mut [u16; 32], // own の Known
+    setups: &'a [Setup],
+    shapes: &'a Shapes,
+    scene: &'a Scene,
+}
+
+impl Thread<'_> {
+    // 面 old と重なる所で、own が見えるか（BEHIND、FRONT、CROSSED）
+    #[inline(always)]
+    fn side(&mut self, old: u16) -> u16 {
+        match self.known[old as usize % 32] ^ old >> 5 << 3 {
+            side @ BEHIND..=CROSSED => side,
+            _ => self.learn(old),
         }
-        if end == to {
-            return;
-        }
-        x = end;
-        i += 1;
-    };
-    // ここから右を作り直す。new の左端では、左端のずれを使う。ほかは、奥にあった面の境目
-    let edge = |x: u16, old: Span| if x == start { new.part() } else { old.part() };
-    let (old, next) = (row[i], row[i + 1].from());
-    if to <= next {
-        // よくあるのは、1 つの区間の中に収まる場合。見える範囲 a〜b の左右に、奥の面が残る
-        let (kind, middle, part) = found;
-        let (a, left) = if kind == 3 { (middle, part) } else { (x, edge(x, old)) };
-        let (b, right) = if kind == 2 && middle < to { (middle, part) } else { (to, last) };
-        if a < b {
-            let (before, after) = ((old.from() < a) as usize, (b < next) as usize);
-            if before + after > 0 {
-                widen(row, i + 1, before + after);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn learn(&mut self, old: u16) -> u16 {
+        let side = self.shapes.side(self.scene, self.own, old);
+        self.known[old as usize % 32] = old >> 5 << 3 | side;
+        side
+    }
+
+    // rows は top 行からの区間、left と right は、行ごとの端（outline の whole の形）
+    #[inline(never)]
+    fn weave(&mut self, rows: &mut [Vec<Span>], top: usize, left: &[i32], right: &[i32]) {
+        // 端と、その最初の画素とのずれ（1/256 画素）
+        let part = |v: i32| if v & 1 != 0 { 0 } else { (((v >> 1) & 0xFFFF) - 0x7FFF >> 8) as i16 };
+        let mut hint = 0; // 前の行で足した所。次の行でも、たいてい近くになる
+        for (i, ((row, &left), &right)) in rows.iter_mut().zip(left).zip(right).enumerate() {
+            if left >> 17 >= right >> 17 {
+                continue;
             }
-            row[i + before] = Span::new(a, own, left);
+            let (from, to, len) = ((left >> 17) as u16, (right >> 17) as u16, row.len());
+            // Safety: 最初の区間は 0 から始まり、最後の区切りは画面の右端にある。from はその間なので、at は row の中だけを読む
+            let spans = row.as_mut_ptr();
+            let at = |i: usize| unsafe { *spans.add(i) };
+            debug_assert!(len >= 2 && at(0).from() == 0 && from < at(len - 1).from());
+            hint = hint.min(len - 2);
+            while at(hint).from() > from {
+                hint -= 1;
+            }
+            while at(hint + 1).from() <= from {
+                hint += 1;
+            }
+            let (old, next) = (at(hint), at(hint + 1).from());
+            // よくあるのは、1 つの区間の中に収まる場合
+            if to <= next {
+                let side = self.side(old.face());
+                if side == BEHIND {
+                    continue;
+                }
+                let (before, after) = ((old.from() < from) as usize, (to < next) as usize);
+                if side == FRONT && row.capacity() - len >= 2 {
+                    // Safety: 増える分の場所があることは、上で確かめた
+                    unsafe {
+                        if before + after > 0 {
+                            for k in (hint + 1..len).rev() {
+                                spans.add(k + before + after).write_volatile(spans.add(k).read_volatile());
+                            }
+                            row.set_len(len + before + after);
+                        }
+                        let new = spans.add(hint + before);
+                        let rest = if after > 0 { old } else { *new.add(1) };
+                        new.write(Span::new(from, self.own, part(left)));
+                        // 右どなりの区間の左端が new の右端なら、境目のずれは手前の方のもの
+                        new.add(1).write(Span::new(to, rest.face(), part(right)));
+                    }
+                    continue;
+                }
+            }
+            self.insert(row, top + i, hint, Span::new(from, self.own, part(left)), to, part(right));
+        }
+    }
+
+    // 画素 from から end の手前までで、面 old の区間の中で見えるか
+    #[inline(always)]
+    fn seen(&mut self, y: usize, old: u16, from: u16, end: u16) -> Seen {
+        match self.side(old) {
+            BEHIND => Seen::Not,
+            FRONT => Seen::All,
+            _ => cross(self.setups, y, self.own, old, from, end),
+        }
+    }
+
+    // 行 y に、区間を 1 つ足す。new は左端と面、to は右端、last は右端のずれ。i は、左端を含む区間
+    #[inline(never)]
+    fn insert(&mut self, row: &mut Vec<Span>, y: usize, mut i: usize, new: Span, to: u16, last: i16) {
+        let start = new.from();
+        let mut x = start;
+        loop {
+            // 見える範囲の左端 a を探す。左の境目のずれは、new の左端か、交わる所か、奥にあった面の境目のもの
+            let (first, mut next) = (row[i], row[i + 1].from());
+            let mut found = self.seen(y, first.face(), x, next.min(to));
+            let (a, left) = match found {
+                Seen::Not => {
+                    if next >= to {
+                        return;
+                    }
+                    (x, i) = (next, i + 1);
+                    continue;
+                }
+                Seen::Right(middle, part) => (middle, part),
+                _ => (x, if x == start { new.part() } else { first.part() }),
+            };
+            // 右へ、見える間は伸ばす
+            let from = i;
+            let (b, right) = loop {
+                if let Seen::Left(middle, part) = found {
+                    break (middle, part);
+                }
+                if next >= to {
+                    break (to, last);
+                }
+                let (old, end) = (row[i + 1], row[i + 2].from());
+                found = self.seen(y, old.face(), next, end.min(to));
+                if matches!(found, Seen::Not | Seen::Right(..)) {
+                    break (next, old.part());
+                }
+                (i, next) = (i + 1, end);
+            };
+            // 区間 from から i までを、奥の面の左の残り、new、奥の面の右の残りに置き換える
+            let (before, after) = ((first.from() < a) as usize, (b < next) as usize);
+            let rest = if after > 0 { row[i].face() } else { row[i + 1].face() };
+            shift(row, i + 1, i + 1 - from, before + 1 + after);
+            i = from + before + 1;
+            row[i - 1] = Span::new(a, self.own, left);
             // 右どなりの区間の左端が new の右端なら、境目のずれは手前の方のもの
-            let rest = if after > 0 { old.face() } else { row[i + before + 1].face() };
-            row[i + before + 1] = Span::new(b, rest, right);
-        }
-        return;
-    }
-    // いくつもの区間にまたがるときは、作り直した分を spare にためる。open は、new を書き始めているか
-    spare.clear();
-    let (start_at, mut open) = (i, false);
-    loop {
-        let (old, next) = (row[i], row[i + 1].from());
-        let end = next.min(to);
-        let mut put = |span: Span| spare.push(span);
-        match found {
-            (0, ..) => {
-                put(if x == old.from() { old } else { Span::new(x, old.face(), last) });
-                open = false;
+            row[i] = Span::new(b, rest, right);
+            if next >= to {
+                return;
             }
-            (kind, middle, part) => {
-                if old.from() < x {
-                    put(old);
-                }
-                if kind == 3 {
-                    if x == old.from() {
-                        put(old);
-                    }
-                    open = middle < end;
-                    if open {
-                        put(Span::new(middle, own, part));
-                    }
-                } else {
-                    if !open {
-                        put(Span::new(x, own, edge(x, old)));
-                    }
-                    open = kind == 1 || middle >= end;
-                    if !open {
-                        put(Span::new(middle, old.face(), part));
-                    }
-                }
-                if open && end < next {
-                    put(Span::new(end, old.face(), last));
-                }
-            }
+            (x, i) = (next, i + after);
         }
-        x = end;
-        i += 1;
-        if x == to {
-            break;
-        }
-        found = compare(row[i].face(), x, row[i + 1].from().min(to));
-    }
-    if open && row[i].from() == to {
-        row[i] = Span::new(to, row[i].face(), last);
-    }
-    let (old, now) = (i - start_at, spare.len());
-    if now > old {
-        widen(row, i, now - old);
-    } else if now < old {
-        let len = row.len();
-        for k in i..len {
-            move_one(row, k, k + now - old);
-        }
-        row.truncate(len + now - old);
-    }
-    for (k, span) in spare.iter().enumerate() {
-        // Safety: 上で、spare の分の場所を空けた
-        unsafe { row.as_mut_ptr().add(start_at + k).write_volatile(*span) };
     }
 }
 
-// row の at から先を、count だけ右へずらす
-#[inline(always)]
-fn widen(row: &mut Vec<Span>, at: usize, count: usize) {
-    let len = row.len();
-    row.extend(core::iter::repeat_n(Span(0), count));
-    for k in (at..len).rev() {
-        move_one(row, k, k + count);
+// 画素 from から end の手前までで、面 own が、今ある面 old より手前にあるか。1/z を比べる
+fn cross(setups: &[Setup], y: usize, own: u16, old: u16, from: u16, end: u16) -> Seen {
+    let ((at, step), (other, other_step)) = (setups[own as usize].w.row(y), setups[old as usize].w.row(y));
+    let (gap, slope) = (at - other, step - other_step);
+    let (a, b) = (gap + slope * small(from as usize), gap + slope * small(end as usize - 1));
+    // 符号はビットで見る（小数の比較は遅い）
+    let (none, minus) = (|v: f32| v.to_bits() << 1 == 0, |v: f32| v.to_bits() >> 31 != 0);
+    if none(a) && none(b) {
+        // 同じ平面に重なる面は、足した順によらず、番号の小さい方を残す
+        return if own < old { Seen::All } else { Seen::Not };
+    }
+    if (none(a) || minus(a)) && (none(b) || minus(b)) {
+        return Seen::Not;
+    }
+    if (none(a) || !minus(a)) && (none(b) || !minus(b)) {
+        return Seen::All;
+    }
+    let cross = -gap / slope;
+    let middle = (cross as u16).saturating_add(1).clamp(from, end);
+    // 画素 x の値は、画素の中心での値
+    let part = ((cross + 0.5 - small(middle as usize)) * 256.0).clamp(-128.0, 128.0) as i16;
+    match (minus(a), middle == from, middle == end) {
+        (false, false, false) => Seen::Left(middle, part),
+        (true, false, false) => Seen::Right(middle, part),
+        (left, start, _) => if left == start { Seen::All } else { Seen::Not },
     }
 }
 
+// row の at から先を、その手前の old 個が now 個になるように、左右へずらす。
 // 1 つずつ写す。まとめて写す命令に置き換わると、数個だけのときに遅いので、置き換えさせない
 #[inline(always)]
-fn move_one(row: &mut [Span], from: usize, to: usize) {
-    assert!(from < row.len() && to < row.len());
-    unsafe {
-        let base = row.as_mut_ptr();
-        base.add(to).write_volatile(base.add(from).read_volatile());
+fn shift(row: &mut Vec<Span>, at: usize, old: usize, now: usize) {
+    let len = row.len();
+    if now > old {
+        row.reserve(now - old);
+        // Safety: 場所は空けてあり、増えた分は、下で全部書く（at から先は写し、その手前は、呼んだ側がすぐに書く）
+        unsafe {
+            let base = row.as_mut_ptr();
+            for k in (at..len).rev() {
+                base.add(k + now - old).write_volatile(base.add(k).read_volatile());
+            }
+            row.set_len(len + now - old);
+        }
+    } else if now < old {
+        unsafe {
+            let base = row.as_mut_ptr();
+            for k in at..len {
+                base.add(k + now - old).write_volatile(base.add(k).read_volatile());
+            }
+            row.set_len(len + now - old);
+        }
     }
 }
 
 // 奥行き（1/z）を、区間から 1 行分書き出す。line は 16 の倍数の場所から始まり、長さは 4 の倍数
 pub(crate) struct Deepen<'a> {
-    pub line: &'a mut [u32],
-    pub spans: &'a [Span],
-    pub setups: &'a [Setup],
-    pub y: usize,
+    depth: &'a mut [u32], // 行 top から
+    across: usize,
+    deep: &'a mut [(u16, u16)],
+    rows: &'a [Vec<Span>],
+    setups: &'a [Setup],
+    top: usize,
+    left: usize,
+    right: usize,
 }
 
 impl Job for Deepen<'_> {
     type Out = ();
     #[inline(always)]
     fn run<L: Lanes>(self) {
-        let Deepen { line, spans, setups, y } = self;
-        debug_assert!(line.len() % 4 == 0 && line.as_ptr() as usize % 16 == 0);
+        let Deepen { depth, across, deep, rows, setups, top, left, right } = self;
+        assert!(left % 4 == 0 && right % 4 == 0 && right <= across && depth.as_ptr() as usize % 16 == 0 && across % 4 == 0);
         let (zero, ramp) = (L::zero(), L::setf([0.0, 1.0, 2.0, 3.0]));
-        for (from, to, face) in stretches(spans) {
-            // 右端の先は次の区間が書き直すので、4 の倍数の所まではみ出してよい。左端の手前は元のまま残す
-            let first = from & !3;
-            let (at, step) = setups[face].w.row(y);
-            let mut w = L::mulf(L::addf(L::allf(at + step * small(first)), L::mulf(L::allf(step), ramp)), L::allf(DEPTH));
-            let more = L::allf(step * 4.0 * DEPTH);
-            unsafe {
-                let base = line.as_mut_ptr();
-                let kept = L::load_a(base.add(first).cast());
-                let mut x = first;
-                while x < to {
-                    L::store_a(base.add(x).cast(), L::whole(L::maxf(w, zero)));
-                    w = L::addf(w, more);
-                    x += 4;
+        for (i, ((line, done), spans)) in depth.chunks_exact_mut(across).zip(deep).zip(rows).enumerate() {
+            // 前に作った所には、人物や枝先が描き込んであるので、その左と右だけを足す
+            let (from, to) = (done.0 as usize, done.1 as usize);
+            let parts = if from < to { [(left, from), (to, right)] } else { [(left, right), (0, 0)] };
+            *done = if from < to { (from.min(left) as u16, to.max(right) as u16) } else { (left as u16, right as u16) };
+            for (mut from, to) in parts.into_iter().filter(|(from, to)| from < to) {
+                let start = spans.partition_point(|span| span.from() as usize <= from) - 1;
+                for pair in spans[start..].windows(2) {
+                    // 右端の先は次の区間が書き直すので、4 の倍数の所まではみ出してよい。左端の手前は元のまま残す
+                    let (end, first) = ((pair[1].from() as usize).min(to), from & !3);
+                    let (at, step) = setups[pair[0].face() as usize].w.row(top + i);
+                    let mut w = L::mulf(L::addf(L::allf(at + step * small(first)), L::mulf(L::allf(step), ramp)), L::allf(DEPTH));
+                    let more = L::allf(step * 4.0 * DEPTH);
+                    unsafe {
+                        let base = line.as_mut_ptr();
+                        let kept = L::load_a(base.add(first).cast());
+                        let mut x = first;
+                        while x < end {
+                            L::store_a(base.add(x).cast(), L::whole(L::maxf(w, zero)));
+                            w = L::addf(w, more);
+                            x += 4;
+                        }
+                        let mask = L::load_a(KEEP[from - first].0.as_ptr().cast());
+                        L::store_a(base.add(first).cast(), L::pick(mask, kept, L::load_a(base.add(first).cast())));
+                    }
+                    from = end;
+                    if from >= to {
+                        break;
+                    }
                 }
-                let mask = L::load_a(KEEP[from - first].0.as_ptr().cast());
-                L::store_a(base.add(first).cast(), L::pick(mask, kept, L::load_a(base.add(first).cast())));
             }
         }
     }

@@ -164,17 +164,22 @@ impl Job for Bleed<'_> {
                 let (first, second) = (L::mulf(left(ends[0]), per_deep), L::mulf(left(ends[1]), per_thin));
                 let bend = L::mulf(L::subf(second, first), per_gap);
                 // 明るい方が白く飛ぶと、曲がり方が逆になり、暗い画素で値があふれて、赤や緑の点になる。代わりに、真っ黒な所と暗い方とで合わせる
-                let bend = L::pick(L::moref(zero, bend), L::maxf(L::mulf(L::subf(first, left(zero)), per_rest), zero), bend);
+                let wrong = L::moref(zero, bend);
+                let bend = if L::signs(wrong) & 7 == 0 { bend } else { L::pick(wrong, L::maxf(L::mulf(L::subf(first, left(zero)), per_rest), zero), bend) };
                 (L::subf(L::maxf(L::addf(first, L::mulf(bend, deep)), bend), one), bend)
             };
             let write = |out: *mut u8, (rise, bend): (L::V, L::V)| {
                 let whole = |v: L::V| L::whole(L::minf(L::maxf(L::mulf(v, all(32768.0)), all(-32767.0)), all(32767.0)));
                 unsafe { L::store_a(out, L::pack32(whole(rise), whole(bend))) };
             };
-            write(cell.as_mut_ptr().cast(), fit(haze.map_or(L::setf([0.0, 0.0, 0.0, 1.0]), |(_, haze)| read(haze, k))));
+            // この升を角とする 4 つの四角。どれも奥行きごとに霞を求めるなら、升の値は使わない
+            let corners = [0, 1, size.0 + 1, size.0 + 2].map(|i| places[y * (size.0 + 1) + x + i]);
+            if corners.contains(&0) {
+                write(cell.as_mut_ptr().cast(), fit(haze.map_or(L::setf([0.0, 0.0, 0.0, 1.0]), |(_, haze)| read(haze, k))));
+            }
 
             let Some((mist, _)) = haze else { continue };
-            for (i, place) in [0, 1, size.0 + 1, size.0 + 2].map(|i| places[y * (size.0 + 1) + x + i]).into_iter().enumerate() {
+            for (i, place) in corners.into_iter().enumerate() {
                 if place == 0 {
                     continue;
                 }
