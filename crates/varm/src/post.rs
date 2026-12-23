@@ -1,11 +1,11 @@
 // 仕上げ。自動露出、フィルムのような明るさの曲線、にじみ、周辺の暗さ、粒子を、描いた画素の上でそのまま掛ける
-use crate::lanes::{Aligned, Job, Lanes};
+use crate::lanes::{Aligned, Job, Lanes, Step};
 use crate::light::{MAX, cbrt};
 use crate::render::Renderer;
 use crate::work::{BAND, Workers};
 use alloc::vec::Vec;
 
-const CELL: usize = 8; // にじみと露出は、この大きさの升の平均から求める
+const CELL: usize = 16; // にじみと露出は、この大きさの升の平均から求める
 const GRAIN: usize = 64; // 粒子の模様の 1 辺
 
 // 明るさの曲線。色の値（明るさの 3 乗根）に露出の 3 乗根を掛けたものを z として、t = 1 - z / TOP から 1 - (CURVE[0] t + CURVE[1] t^2 + …)。
@@ -16,6 +16,7 @@ const LIFT: [f32; 3] = [0.012, 0.006, 0.0]; // 青、緑、赤の順。一番暗
 const GAIN: [f32; 3] = [0.93, 1.0, 1.04];   // 明るさに掛ける割合。暗い所は青緑、明るい所は橙に寄る
 const EXPOSURE: (f32, f32) = (0.4, 4.0);
 const VEIL: f32 = 16384.0;
+const SHARE: [f32; 5] = [0.24, 0.26, 0.22, 0.16, 0.12]; // にじみの、半径の小さい順の、足す割合
 
 #[derive(Clone, Copy)]
 pub struct Look {
@@ -82,7 +83,6 @@ impl Grade {
 pub struct Post {
     pub look: Look,
     pub glow: bool,   // にじみを足す
-    pub smooth: bool, // 拡大するとき、画素の間をなめらかにつなぐ
     pub grade: Option<Grade>,
     exposure: f32,
     size: (usize, usize),  // 升の数
@@ -94,7 +94,9 @@ pub struct Post {
     grain: Aligned,        // 粒子の模様。GRAIN 行。端をつなぐため、横に 2 回並べてある
     grained: f32,          // grain を作ったときの強さ
     seed: u32,
-    rows: Vec<u32>, // 横にだけ拡大した行。BAND ごとに 2 行
+    wider: (usize, usize), // steps を作ったときの、元の幅と広げた幅
+    steps: Vec<Step>,
+    rows: Aligned, // 横にだけ広げた行。BAND ごとに 2 行
 }
 
 #[derive(Default)]
@@ -108,7 +110,6 @@ impl Post {
         Post {
             look: Look::default(),
             glow: true,
-            smooth: true,
             grade: None,
             exposure: 0.0,
             size: (0, 0),
@@ -120,14 +121,16 @@ impl Post {
             grain: Aligned::default(),
             grained: 0.0,
             seed: 1,
-            rows: Vec::new(),
+            wider: (0, 0),
+            steps: Vec::new(),
+            rows: Aligned::default(),
         }
     }
 
-    // renderer の絵を仕上げて、out（縦横が renderer の scale 倍、1 行 stride 画素）に書く
-    pub fn finish(&mut self, renderer: &mut Renderer, seconds: f32, out: &mut [u32], stride: usize, scale: usize, workers: &impl Workers) {
+    // renderer の絵を仕上げて、out（size の大きさ、1 行 stride 画素）に書く
+    pub fn finish(&mut self, renderer: &mut Renderer, seconds: f32, out: &mut [u32], stride: usize, size: (usize, usize), workers: &impl Workers) {
         self.develop(renderer, seconds, workers);
-        self.enlarge(renderer, out, stride, scale, workers);
+        self.enlarge(renderer, out, stride, size, workers);
     }
 
     // renderer の画素を、画面の色（0x00RRGGBB）に直す
@@ -165,37 +168,22 @@ impl Post {
         });
     }
 
-    // 仕上げた画素を scale 倍にして out に書く
-    pub fn enlarge(&mut self, renderer: &Renderer, out: &mut [u32], stride: usize, scale: usize, workers: &impl Workers) {
+    // 仕上げた画素を、size の大きさに広げて out に書く
+    pub fn enlarge(&mut self, renderer: &Renderer, out: &mut [u32], stride: usize, (wide, tall): (usize, usize), workers: &impl Workers) {
         let (width, height, own, cpu) = (renderer.width, renderer.height, renderer.stride(), renderer.cpu);
-        let line = |y: usize| &renderer.pixels[y * own..][..width];
-        if scale == 1 {
-            workers.each(out.chunks_mut(stride).take(height).enumerate().collect(), |(y, out)| out[..width].copy_from_slice(line(y)));
+        if (wide, tall) == (width, height) {
+            workers.each(out.chunks_mut(stride).take(height).enumerate().collect(), |(y, out)| out[..width].copy_from_slice(&renderer.pixels[y * own..][..width]));
             return;
         }
-        let wide = width * scale;
-        self.rows.resize(wide * 2 * height.div_ceil(BAND), 0);
-        let smooth = self.smooth;
-        workers.each(out.chunks_mut(stride * scale * BAND).zip(self.rows.chunks_mut(wide * 2)).enumerate().collect(), |(band, (lines, rows))| {
-            let from = band * BAND;
-            let lines = lines.chunks_mut(stride * scale).zip(from..height);
-            if !smooth {
-                let here = &mut rows[..wide];
-                for (lines, y) in lines {
-                    cpu.repeat(line(y), scale, here);
-                    lines.chunks_mut(stride).for_each(|out| out[..wide].copy_from_slice(here));
-                }
-                return;
-            }
-            let (mut above, mut here) = rows.split_at_mut(wide);
-            cpu.widen(line(from.saturating_sub(1)), scale, above);
-            for (lines, y) in lines {
-                cpu.widen(line(y), scale, here);
-                for (i, out) in lines.chunks_mut(stride).enumerate() {
-                    cpu.blend(above, here, ((i + 1) * 16 + scale / 2) / scale, &mut out[..wide]);
-                }
-                core::mem::swap(&mut above, &mut here);
-            }
+        if self.wider != (width, wide) {
+            self.wider = (width, wide);
+            self.steps = Step::new(width, wide);
+        }
+        let line = wide.next_multiple_of(4);
+        self.rows.resize(line * 2 * tall.div_ceil(BAND));
+        let steps = &self.steps[..];
+        workers.each(out.chunks_mut(stride * BAND).zip(self.rows.chunks_mut(line * 2)).enumerate().take(tall.div_ceil(BAND)).collect(), |(band, (out, rows))| {
+            cpu.run(Widen { pixels: &renderer.pixels, own, size: (width, height), steps, rows, out, stride, to: (wide, tall), top: band * BAND });
         });
     }
 
@@ -220,7 +208,7 @@ impl Post {
         self.veil.resize(size.0 * size.1 * 2);
         self.halos.clear();
         let mut size = size;
-        while self.halos.len() < 5 && size.0 > 2 && size.1 > 2 {
+        while self.halos.len() < SHARE.len() - 1 && size.0 > 2 && size.1 > 2 {
             size = (size.0.div_ceil(2), size.1.div_ceil(2));
             let mut cells = Aligned::default();
             cells.resize(size.0 * size.1 * 4);
@@ -278,30 +266,32 @@ impl Job for Shrink<'_> {
     #[inline(always)]
     fn run<L: Lanes>(self) {
         let Shrink { pixels, stride, width, height, cells } = self;
-        assert!(cells.len() >= width.div_ceil(CELL) * 4 && pixels.len() >= (height - 1) * stride + width && width % 4 == 0);
+        assert!(cells.len() >= width.div_ceil(CELL) * 4 && pixels.len() >= (height - 1) * stride + width && width % 4 == 0 && stride % 4 == 0);
         cells.fill(0);
-        let cells = cells.as_mut_ptr();
-        // 上下の 2 行を先に平均する。3 乗して明るさに戻し、16 画素分（上下で 32）を足しても 16 ビットに収まるよう小さくする
-        let cube = |v: L::V| L::shr16::<4>(L::high16(L::high16(v, v), v));
-        let pairs = height.div_ceil(2);
-        for pair in 0..pairs {
-            let (a, b) = (pair * 2 * stride, (pair * 2 + 1).min(height - 1) * stride);
-            for x in (0..width).step_by(CELL) {
-                // 幅が升の半分しかなければ、同じ画素を 2 度使う
-                let next = if x + 4 < width { x + 4 } else { x };
+        let (pixels, cells) = (pixels.as_ptr(), cells.as_mut_ptr());
+        // 縦の 4 行を先に平均する。3 乗して明るさに戻し、升の全部を足しても 16 ビットに収まるよう小さくする
+        let cube = |v: L::V| L::shr16::<5>(L::high16(L::high16(v, v), v));
+        let fours = height.div_ceil(4);
+        for four in 0..fours {
+            let rows = [0, 1, 2, 3].map(|i| (four * 4 + i).min(height - 1) * stride);
+            for left in (0..width).step_by(CELL) {
+                let mut sum = L::zero();
+                for x in (left..left + CELL).step_by(4) {
+                    // 升がはみ出す所は、右端の画素を繰り返す
+                    let x = x.min(width - 4);
+                    let [a, b, c, d] = rows.map(|row| unsafe { L::load_a(pixels.add(row + x).cast()) });
+                    let v = L::mean8(L::mean8(a, b), L::mean8(c, d));
+                    sum = L::add16(sum, L::add16(cube(L::low8(v, v)), cube(L::up8(v, v))));
+                }
                 unsafe {
-                    let four = |x: usize| {
-                        let v = L::mean8(L::load(pixels.as_ptr().add(a + x).cast()), L::load(pixels.as_ptr().add(b + x).cast()));
-                        L::add16(cube(L::low8(v, v)), cube(L::up8(v, v)))
-                    };
-                    let cell = cells.add(x / CELL * 4).cast::<u8>();
-                    L::store(cell, L::add16(L::load(cell), L::add16(four(x), four(next))));
+                    let cell = cells.add(left / CELL * 4).cast::<u8>();
+                    L::store(cell, L::add16(L::load(cell), sum));
                 }
             }
         }
         // 切り捨てた分の半分を戻す
-        let (zero, half) = (L::zero(), L::allf(pairs as f32 * 4.0));
-        let unit = L::allf(MAX * 16.0 / 65536.0 / (pairs * CELL) as f32);
+        let count = (fours * CELL) as f32;
+        let (zero, half, unit) = (L::zero(), L::allf(count * 0.5), L::allf(MAX * 32.0 / 65536.0 / count));
         for i in 0..width.div_ceil(CELL) {
             unsafe {
                 let cell = cells.add(i * 4).cast::<u8>();
@@ -329,8 +319,6 @@ impl Job for Bleed<'_> {
     #[inline(always)]
     fn run<L: Lanes>(self) {
         let Bleed { light, size, halos, keep, veil, bloom, scale } = self;
-        // 半径の小さい順の、足す割合。段が足りなければ、一番粗いものに寄せる
-        const SHARE: [f32; 5] = [0.24, 0.26, 0.22, 0.16, 0.12];
         let read = |cells: &[u32], i: usize| unsafe { L::load(cells[i * 4..][..4].as_ptr().cast()) };
         for i in 0..halos.len() {
             let (done, rest) = halos.split_at_mut(i);
@@ -355,7 +343,8 @@ impl Job for Bleed<'_> {
             let (fine, rough) = halos.split_at_mut(i + 1);
             let Halo { size, cells } = &mut fine[i];
             let width = size.0;
-            let share = if i + 1 == count { SHARE[i..].iter().sum() } else { SHARE[i] };
+            // 段が足りなければ、一番粗いものに寄せる
+            let share = if i + 1 == count { SHARE[i + 1..].iter().sum() } else { SHARE[i + 1] };
             for (k, cell) in cells.chunks_exact_mut(4).enumerate() {
                 let mut v = L::mulf(read(cell, 0), L::allf(share));
                 if let Some(rough) = rough.first() {
@@ -377,10 +366,16 @@ impl Job for Bleed<'_> {
         // 曲線の、1 から引く方
         let shade = |t: L::V| CURVE.iter().rev().fold(zero, |sum, c| L::mulf(L::addf(sum, L::allf(*c)), t));
         for (k, (keep, veil)) in keep.chunks_exact_mut(2).zip(veil.chunks_exact_mut(2)).enumerate().take(size.0 * size.1) {
-            let glow = match halos.first() {
-                Some(halo) => L::mulf(spread(&halo.cells, halo.size, k % size.0, k / size.0), L::allf(bloom / MAX)),
-                None => zero,
+            let (x, y) = (k % size.0, k / size.0);
+            // 一番細かい段は、まわりの升と混ぜて、升の形が見えないようにする
+            let (left, right) = (x.saturating_sub(1), (x + 1).min(size.0 - 1));
+            let row = |y: usize| {
+                let (sides, here) = (L::addf(read(light, y * size.0 + left), read(light, y * size.0 + right)), read(light, y * size.0 + x));
+                L::addf(sides, L::addf(here, here))
             };
+            let (ends, here) = (L::addf(row(y.saturating_sub(1)), row((y + 1).min(size.1 - 1))), row(y));
+            let own = L::mulf(L::addf(ends, L::addf(here, here)), L::allf(SHARE[0] / 16.0));
+            let glow = L::mulf(halos.first().map_or(own, |halo| L::addf(own, spread(&halo.cells, halo.size, x, y))), L::allf(bloom / MAX));
             let left = |own: L::V| L::maxf(L::subf(one, L::mulf(cbrt::<L>(L::addf(glow, own)), scale)), zero);
             let kept = L::mulf(left(middle), L::allf(1.0 / (1.0 - MIDDLE)));
             let t = L::mulf(kept, L::allf(1.0 - DARK));
@@ -432,10 +427,9 @@ impl Job for Tone<'_> {
             // 粒子の模様は、1 枚ごとに違う所から始める
             let noise = grain[((y + (seed >> 8) as usize) % GRAIN) * GRAIN * 2 + (seed >> 20) as usize % (GRAIN / 4) * 4..][..GRAIN].as_ptr();
             // 上下の升の間での位置
-            let at = (y * 2 + 1) as i32 * 16 / CELL as i32 - 16; // 32 で 1 升
-            let above = (at.max(0) / 32) as usize;
-            let part = if at < 0 { 0 } else { at % 32 };
-            let part = L::all16((part * 1024) as i16);
+            let at = (y * 2 + 1) as i32 - CELL as i32; // CELL * 2 で 1 升
+            let (above, part) = (at.max(0) as usize / (CELL * 2), at.max(0) as usize % (CELL * 2));
+            let part = L::all16((part * 16384 / CELL) as i16);
             let below = (above + 1).min(down - 1);
             let rows = |cells: &[u32]| [above, below].map(|row| cells[row * across * 2..][..across * 2].as_ptr());
             let (keep, veil) = (rows(&post.keep), rows(&post.veil));
@@ -458,31 +452,96 @@ impl Job for Tone<'_> {
                     };
                     L::store_a(line.add(x).cast(), L::pack16(half(L::low8(noise, p), keep[0], veil[0]), half(L::up8(noise, p), keep[1], veil[1])));
                 };
-                // 升の真ん中から次の升の真ん中までの 8 画素を、直線でつなぐ
-                let between = |here: L::V, next: L::V| {
-                    let step = L::sar16::<3>(L::sub16(next, here));
+                // 升の真ん中から次の升の真ん中までを、直線でつなぐ。2 画素ずつの値と、その進み方
+                let ramp = |here: L::V, next: L::V| {
+                    let step = L::sar16::<4>(L::sub16(next, here));
                     let start = L::add16(here, L::sar16::<1>(step));
-                    let start = L::low64(start, L::add16(start, step));
                     let two = L::add16(step, step);
-                    let two = L::low64(two, two);
-                    let (b, c) = (L::add16(start, two), L::add16(two, two));
-                    [[start, b], [L::add16(start, c), L::add16(b, c)]]
+                    (L::low64(start, L::add16(start, step)), L::low64(two, two))
                 };
                 let mut here = [cell(keep, 0), cell(veil, 0)];
                 let first = here.map(|v| L::low64(v, v));
-                group(0, [first[0]; 2], [first[1]; 2]);
-                for i in 0..across - 1 {
-                    let next = [cell(keep, i + 1), cell(veil, i + 1)];
-                    let (keep, veil) = (between(here[0], next[0]), between(here[1], next[1]));
-                    group(i * CELL + 4, keep[0], veil[0]);
-                    group(i * CELL + 8, keep[1], veil[1]);
+                (0..CELL / 2).step_by(4).for_each(|x| group(x, [first[0]; 2], [first[1]; 2]));
+                for i in 0..across {
+                    let next = if i + 1 < across { [cell(keep, i + 1), cell(veil, i + 1)] } else { here };
+                    let ((mut keep, by), (mut veil, rise)) = (ramp(here[0], next[0]), ramp(here[1], next[1]));
+                    let from = i * CELL + CELL / 2;
+                    for x in (from..(from + CELL).min(width)).step_by(4) {
+                        let (more, thin) = (L::add16(keep, by), L::add16(veil, rise));
+                        group(x, [keep, more], [veil, thin]);
+                        (keep, veil) = (L::add16(more, by), L::add16(thin, rise));
+                    }
                     here = next;
                 }
-                if width % CELL == 0 {
-                    let last = here.map(|v| L::low64(v, v));
-                    group(width - 4, [last[0]; 2], [last[1]; 2]);
+            }
+        }
+    }
+}
+
+// 帯の分だけ、画素を広げて書く。先に行を横に広げ、上下の 2 行を混ぜる
+struct Widen<'a> {
+    pixels: &'a [u32],
+    own: usize, // pixels の 1 行の画素の数
+    size: (usize, usize),
+    steps: &'a [Step],
+    rows: &'a mut [u32],
+    out: &'a mut [u32],
+    stride: usize,
+    to: (usize, usize),
+    top: usize,
+}
+
+impl Job for Widen<'_> {
+    type Out = ();
+    #[inline(always)]
+    fn run<L: Lanes>(self) {
+        let Widen { pixels, own, size: (width, height), steps, rows, out, stride, to: (wide, tall), top } = self;
+        let line = wide.next_multiple_of(4);
+        assert!(wide % 4 == 0 && steps.len() * 4 == line && rows.len() >= line * 2 && pixels.len() >= (height - 1) * own + width);
+        let (even, odd) = rows.split_at_mut(line);
+        let mut kept = [(usize::MAX, even), (usize::MAX, odd)];
+        for (y, out) in out.chunks_mut(stride).enumerate().map(|(i, out)| (top + i, out)).take(tall - top) {
+            // 画素の真ん中に当たる、元の行（8 倍）
+            let at = (((2 * y + 1) * height * 4 + tall / 2) / tall).saturating_sub(4).min((height - 1) * 8);
+            let (row, part) = (at / 8, at % 8);
+            for row in [row, row + (part > 0) as usize] {
+                let (held, wider) = &mut kept[row % 2];
+                if *held != row {
+                    *held = row;
+                    let from = pixels[row * own..][..width].as_ptr();
+                    for (step, to) in steps.iter().zip(wider.as_chunks_mut::<4>().0) {
+                        unsafe { L::store_a(to.as_mut_ptr().cast(), L::along(from, step)) };
+                    }
                 }
             }
+            let (above, below) = (&*kept[row % 2].1, &*kept[(row + 1) % 2].1);
+            let out = &mut out[..wide];
+            match part {
+                0 => between::<L, 0>(above, below, out),
+                1 => between::<L, 1>(above, below, out),
+                2 => between::<L, 2>(above, below, out),
+                3 => between::<L, 3>(above, below, out),
+                4 => between::<L, 4>(above, below, out),
+                5 => between::<L, 5>(above, below, out),
+                6 => between::<L, 6>(above, below, out),
+                _ => between::<L, 7>(above, below, out),
+            }
+        }
+    }
+}
+
+// 2 行を混ぜる。PART は below の割合（8 で全部）
+#[inline(always)]
+fn between<L: Lanes, const PART: usize>(above: &[u32], below: &[u32], out: &mut [u32]) {
+    for ((a, b), out) in above.as_chunks::<4>().0.iter().zip(below.as_chunks::<4>().0).zip(out.as_chunks_mut::<4>().0) {
+        unsafe {
+            let (a, b) = (L::load_a(a.as_ptr().cast()), L::load_a(b.as_ptr().cast()));
+            // 割合の 2 進数の下の桁から順に、a か b との中間を取る。下の桁の 0 は飛ばせる
+            let toward = |v: L::V, bit: usize| L::mean8(v, if PART & bit != 0 { b } else { a });
+            let v = if PART & 1 != 0 { toward(a, 1) } else { a };
+            let v = if PART & 3 != 0 { toward(v, 2) } else { v };
+            let v = if PART != 0 { toward(v, 4) } else { v };
+            L::store(out.as_mut_ptr().cast(), v);
         }
     }
 }
@@ -520,4 +579,39 @@ fn grains() -> Vec<u8> {
         }
     }
     values.iter().map(|rank| (*rank / (GRAIN * GRAIN / 256) as f32) as u8).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::simd::Cpu;
+    use alloc::vec;
+
+    // どの CPU の命令でも、一様な色はそのまま、横と縦の移り変わりは滑らかに広がる
+    #[test]
+    fn widening_keeps_flat_colors_and_ramps() {
+        let ((width, height), (wide, tall)) = ((12, 9), (16, 12));
+        for cpu in Cpu::every() {
+            for (kind, color) in [(0, 0x0012_3456u32), (1, 0), (2, 0)] {
+                let mut pixels = Aligned::default();
+                pixels.resize(width * height);
+                for (i, p) in pixels.iter_mut().enumerate() {
+                    *p = match kind { 0 => color, 1 => (i % width) as u32 * 0x000A_0A0A, _ => (i / width) as u32 * 0x000A_0A0A };
+                }
+                let mut rows = Aligned::default();
+                rows.resize(wide * 2);
+                let mut out = vec![0; wide * tall];
+                cpu.run(Widen { pixels: &pixels, own: width, size: (width, height), steps: &Step::new(width, wide), rows: &mut rows, out: &mut out, stride: wide, to: (wide, tall), top: 0 });
+                for (i, p) in out.iter().enumerate() {
+                    let (x, y) = (i % wide, i / wide);
+                    let spot = |at: usize, from: usize, to: usize| ((at as f32 + 0.5) * from as f32 / to as f32 - 0.5).clamp(0.0, from as f32 - 1.0) * 10.0;
+                    let want = match kind { 0 => [0x12, 0x34, 0x56], 1 => [spot(x, width, wide); 3].map(|v| v as i32), _ => [spot(y, height, tall); 3].map(|v| v as i32) };
+                    for (c, want) in want.into_iter().enumerate() {
+                        let got = (p >> (16 - 8 * c) & 255) as i32;
+                        assert!((got - want).abs() <= if kind == 0 { 0 } else { 2 }, "{cpu:?} {kind} ({x}, {y}): {got} {want}");
+                    }
+                }
+            }
+        }
+    }
 }

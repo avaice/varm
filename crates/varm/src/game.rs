@@ -1528,9 +1528,12 @@ impl Game {
         for (face, mark) in self.marks.drain(..) {
             renderer.mark(face, mark);
         }
-        let camera = self.camera();
+        let (camera, art) = (self.camera(), self.art.clone());
+        let hold = self.hold();
+        if let Some((gun, shift, zoom)) = hold {
+            renderer.covered(&art.guns[gun], shift, zoom);
+        }
         renderer.begin(scene, &camera, self.zoom(), workers);
-        let art = self.art.clone();
         if self.mode == Mode::Walk {
             for i in 1..self.actors.len() {
                 if self.actors[i].alive() {
@@ -1578,18 +1581,8 @@ impl Game {
             renderer.smoke(&camera, smoke.at, smoke.radius(), light, smoke.cover(), smoke.age, workers);
         }
 
-        let actor = &self.actors[self.watched];
-        if !actor.alive() || actor.scoped {
-            return;
-        }
-        let (gun, spec) = (&art.guns[actor.weapon as usize], actor.weapon.spec());
-        // 歩くと揺れ、撃つと手前に跳ね、弾倉を替える間や爆弾を触る間は下がる。持ち替えると下から出てくる
-        let pace = actor.player.pace().min(1.0);
-        let walk = (libm::sinf(self.stride) * 0.010 * pace, (1.0 - libm::fabsf(libm::cosf(self.stride))) * 0.012 * pace);
-        let down = if actor.reload > 0.0 { ease((spec.reload - actor.reload) * 3.5).min(ease(actor.reload * 3.0)) } else { ease(actor.act * 4.0) * 1.2 };
-        let down = down.max(ease(actor.raise / spec.raise) * 1.6);
-        let (kick, zoom) = if actor.weapon.gun() { ((actor.kick * 0.006, actor.kick * 0.010), 1.0 + actor.kick * 0.045) } else { ((0.0, 0.0), 1.0) };
-        let shift = (walk.0 + self.sway.0 + kick.0 + down * 0.05, walk.1 + self.sway.1 + kick.1 + down * 0.40);
+        let Some((gun, shift, zoom)) = hold else { return };
+        let (gun, actor) = (&art.guns[gun], &self.actors[self.watched]);
         let flash = actor.flash / FLASH;
         if flash > 0.0 {
             let (unit, muzzle) = (gun.sprite.unit, gun.sprite.muzzle);
@@ -1608,6 +1601,22 @@ impl Game {
             let hand = (shift.0 - offset, shift.1 - offset * 0.65);
             renderer.held(&art.scratch, hand, zoom, &shine, 0);
         }
+    }
+
+    // 手に持った武器の番号と、画面の上でのずれと、大きさ。見えていなければ None
+    fn hold(&self) -> Option<(usize, (f32, f32), f32)> {
+        let actor = &self.actors[self.watched];
+        if self.mode == Mode::Walk || !actor.alive() || actor.scoped {
+            return None;
+        }
+        let spec = actor.weapon.spec();
+        // 歩くと揺れ、撃つと手前に跳ね、弾倉を替える間や爆弾を触る間は下がる。持ち替えると下から出てくる
+        let pace = actor.player.pace().min(1.0);
+        let walk = (libm::sinf(self.stride) * 0.010 * pace, (1.0 - libm::fabsf(libm::cosf(self.stride))) * 0.012 * pace);
+        let down = if actor.reload > 0.0 { ease((spec.reload - actor.reload) * 3.5).min(ease(actor.reload * 3.0)) } else { ease(actor.act * 4.0) * 1.2 };
+        let down = down.max(ease(actor.raise / spec.raise) * 1.6);
+        let (kick, zoom) = if actor.weapon.gun() { ((actor.kick * 0.006, actor.kick * 0.010), 1.0 + actor.kick * 0.045) } else { ((0.0, 0.0), 1.0) };
+        Some((actor.weapon as usize, (walk.0 + self.sway.0 + kick.0 + down * 0.05, walk.1 + self.sway.1 + kick.1 + down * 0.40), zoom))
     }
 
     fn bomb_draw(&self, renderer: &mut impl Draw, scene: &Scene, camera: &Camera) {

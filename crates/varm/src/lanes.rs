@@ -106,6 +106,12 @@ pub trait Lanes: Copy {
         Self::set32(index.map(|i| unsafe { *from.add(i as usize) as i32 }))
     }
 
+    // 行 from を横に伸ばした 4 画素。step は Step::new で作る
+    #[inline(always)]
+    unsafe fn along(from: *const u32, step: &Step) -> Self::V {
+        Self::set32(unsafe { step.slowly(from) })
+    }
+
     // mask のビットが 1 の所は a、0 の所は b
     #[inline(always)]
     fn pick(mask: Self::V, a: Self::V, b: Self::V) -> Self::V {
@@ -136,6 +142,48 @@ pub trait Lanes: Copy {
     }
 }
 
+// 行を横に伸ばすときの、4 画素分の読み方
+#[repr(C, align(16))]
+pub struct Step {
+    order: [[u8; 16]; 2], // 2 画素ずつの、混ぜる 2 点の同じ色を、となり合わせに並べる順
+    part: [[u8; 16]; 2],  // その 2 点の割合（足して 64）
+    from: [u16; 2],       // 読み始める画素。ここから 4 画素の中に、混ぜる点が全部入る
+}
+
+impl Step {
+    // 幅 width（4 以上）の行を、幅 wide 以上に伸ばすときの、4 画素ごとの読み方
+    pub fn new(width: usize, wide: usize) -> alloc::vec::Vec<Step> {
+        debug_assert!(width >= 4 && width <= wide);
+        // 画素 x の真ん中に当たる、元の行の上の位置（64 倍）
+        let spot = |x: usize| (((2 * x + 1) * width * 32 + wide / 2) / wide).saturating_sub(32).min((width - 1) * 64);
+        (0..wide.div_ceil(4)).map(|four| {
+            let mut step = Step { order: [[0; 16]; 2], part: [[0; 16]; 2], from: [0; 2] };
+            for half in 0..2 {
+                let spots = [0, 1].map(|i| spot((four * 4 + half * 2 + i).min(wide - 1)));
+                let from = (spots[0] / 64).min(width - 4);
+                step.from[half] = from as u16;
+                for i in 0..16 {
+                    let (at, part) = (spots[i / 8] / 64, spots[i / 8] % 64);
+                    let point = (at + i % 2).min(width - 1) - from;
+                    step.order[half][i] = (point * 4 + i / 2 % 4) as u8;
+                    step.part[half][i] = if i % 2 == 0 { 64 - part } else { part } as u8;
+                }
+            }
+            step
+        }).collect()
+    }
+
+    // 並べ替えの命令がない CPU のための、1 画素ずつの計算
+    #[inline(always)]
+    unsafe fn slowly(&self, from: *const u32) -> [i32; 4] {
+        core::array::from_fn(|i| {
+            let (order, part) = (&self.order[i / 2], self.part[i / 2][i % 2 * 8 + 1] as u32);
+            let read = |k: usize| unsafe { *from.add(self.from[i / 2] as usize + order[i % 2 * 8 + k] as usize / 4) };
+            crate::simd::mix(read(0), read(1), part * 4) as i32
+        })
+    }
+}
+
 // x86。FAST は SSSE3 の命令を使うか
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[derive(Clone, Copy)]
@@ -143,7 +191,7 @@ pub struct Sse<const FAST: bool>;
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 mod x86 {
-    use super::{Lanes, Sse};
+    use super::{Lanes, Sse, Step};
     #[cfg(target_arch = "x86")]
     use core::arch::x86::*;
     #[cfg(target_arch = "x86_64")]
@@ -311,6 +359,22 @@ mod x86 {
         #[inline(always)]
         fn signs(a: __m128i) -> u32 { unsafe { _mm_movemask_ps(f(a)) as u32 } }
 
+        #[inline(always)]
+        unsafe fn along(from: *const u32, step: &Step) -> __m128i {
+            unsafe {
+                if !FAST {
+                    return Self::set32(step.slowly(from));
+                }
+                let half = |i: usize| {
+                    let four = _mm_loadu_si128(from.add(step.from[i] as usize).cast());
+                    let pairs = _mm_shuffle_epi8(four, _mm_load_si128(step.order[i].as_ptr().cast()));
+                    let sum = _mm_maddubs_epi16(pairs, _mm_load_si128(step.part[i].as_ptr().cast()));
+                    _mm_srli_epi16::<6>(_mm_add_epi16(sum, _mm_set1_epi16(32)))
+                };
+                _mm_packus_epi16(half(0), half(1))
+            }
+        }
+
         type Order = [__m128i; 5];
         #[inline(always)]
         fn order() -> [__m128i; 5] {
@@ -378,7 +442,7 @@ pub struct Neon;
 
 #[cfg(target_arch = "aarch64")]
 mod arm {
-    use super::{Lanes, Neon};
+    use super::{Lanes, Neon, Step};
     use core::arch::aarch64::*;
 
     type V = uint8x16_t;
@@ -530,6 +594,16 @@ mod arm {
             unsafe { vaddvq_u32(vandq_u32(vcltzq_s32(ws(a)), vld1q_u32(BITS.as_ptr()))) }
         }
 
+        #[inline(always)]
+        unsafe fn along(from: *const u32, step: &Step) -> V {
+            let half = |i: usize| unsafe {
+                let pairs = vqtbl1q_u8(vld1q_u8(from.add(step.from[i] as usize).cast()), vld1q_u8(step.order[i].as_ptr()));
+                let part = vld1q_u8(step.part[i].as_ptr());
+                vrshrn_n_u16::<6>(vpaddq_u16(vmull_u8(vget_low_u8(pairs), vget_low_u8(part)), vmull_high_u8(pairs, part)))
+            };
+            unsafe { vcombine_u8(half(0), half(1)) }
+        }
+
         type Order = ();
         #[inline(always)]
         fn order() {}
@@ -560,7 +634,7 @@ pub struct Wasm;
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 mod web {
-    use super::{Lanes, Wasm};
+    use super::{Lanes, Step, Wasm};
     use core::arch::wasm32::*;
 
     macro_rules! plain {
@@ -673,6 +747,19 @@ mod web {
         fn sar32<const N: i32>(a: v128) -> v128 { i32x4_shr(a, N as u32) }
         #[inline(always)]
         fn signs(a: v128) -> u32 { i32x4_bitmask(a) as u32 }
+
+        #[inline(always)]
+        unsafe fn along(from: *const u32, step: &Step) -> v128 {
+            let half = |i: usize| {
+                let read = |p: *const u8| unsafe { v128_load(p.cast()) };
+                let pairs = i8x16_swizzle(read(unsafe { from.add(step.from[i] as usize) }.cast()), read(step.order[i].as_ptr()));
+                let part = read(step.part[i].as_ptr());
+                let (low, high) = (u16x8_extmul_low_u8x16(pairs, part), u16x8_extmul_high_u8x16(pairs, part));
+                let sum = i16x8_add(i16x8_shuffle::<0, 2, 4, 6, 8, 10, 12, 14>(low, high), i16x8_shuffle::<1, 3, 5, 7, 9, 11, 13, 15>(low, high));
+                u16x8_shr(i16x8_add(sum, i16x8_splat(32)), 6)
+            };
+            u8x16_narrow_i16x8(half(0), half(1))
+        }
 
         type Order = ();
         #[inline(always)]
@@ -960,9 +1047,9 @@ pub struct Aligned(alloc::vec::Vec<Quad>);
 struct Quad([u32; 4]);
 
 impl Aligned {
+    // 短くしても、メモリは返さない。描く大きさは遊んでいる間に何度も変わる
     pub fn resize(&mut self, len: usize) {
         self.0.resize(len.div_ceil(4), Quad::default());
-        self.0.shrink_to_fit();
     }
 }
 

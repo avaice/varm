@@ -6,6 +6,7 @@ use crate::light::{BASIS, MAX, cbrt};
 use crate::math::Vec3;
 use crate::scene::{Face, Grain, Scene, Texture};
 use crate::simd::Cpu;
+use crate::work::{Blank, Shelf};
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -46,6 +47,7 @@ pub struct Painter {
     looks: Vec<(usize, f32)>,   // 模様ごとの、relief の番号と、高さの平均
     reliefs: Vec<Relief>,
     noise: Vec<f32>, // 0〜1 の乱数。8 ビットに丸めるときの段差を散らす
+    shelf: Shelf<Bench>,
 }
 
 // 細かい凹凸の模様
@@ -58,7 +60,7 @@ struct Relief {
 
 impl Painter {
     pub fn new(scene: &Scene) -> Painter {
-        let mut painter = Painter { small: scene.textures.iter().map(shrink).collect(), looks: Vec::new(), reliefs: Vec::new(), noise: Vec::with_capacity(NOISE + WIDE) };
+        let mut painter = Painter { small: scene.textures.iter().map(shrink).collect(), looks: Vec::new(), reliefs: Vec::new(), noise: Vec::with_capacity(NOISE + WIDE), shelf: Shelf::default() };
         let mut seed = 0x9E37_79B1u32;
         for i in 0..NOISE + WIDE {
             let value = if i < NOISE { random(&mut seed) } else { painter.noise[i - NOISE] };
@@ -107,8 +109,7 @@ struct Weave<'a> {
 
 type Wide = [f32; WIDE];
 
-// 作業用の場所
-#[derive(Clone)]
+// 作業用の場所。どの値も、書いてから読む
 struct Bench {
     base: [Wide; 9],  // 今の行のすぐ上にある光の点の列。3 方向 × RGB
     step: [Wide; 9],  // その次の列との差
@@ -116,6 +117,9 @@ struct Bench {
     tint: [[i16; WIDE * 4]; 2], // 模様の色（128 倍）。2 行分
     line: [[i16; WIDE * 4]; 2], // 横にだけ合わせた、模様の行
 }
+
+// Safety: 中身は数だけ
+unsafe impl Blank for Bench {}
 
 impl Job for Weave<'_> {
     type Out = Level;
@@ -125,9 +129,8 @@ impl Job for Weave<'_> {
         let (width, height) = (place.width + 2, place.height + 2);
         let density = DENSITY / (1u32 << place.level) as f32;
         let all = L::allf;
-        // 0 で埋めた作業場。大きいので、積み上げずに確保する
-        let mut bench = vec![Bench { base: [[0.0; WIDE]; 9], step: [[0.0; WIDE]; 9], high: [[0.0; WIDE]; 3], tint: [[0; WIDE * 4]; 2], line: [[0; WIDE * 4]; 2] }; 1];
-        let Bench { base, step, high, tint, line } = &mut bench[0];
+        let mut bench = painter.shelf.take();
+        let Bench { base, step, high, tint, line } = &mut *bench;
 
         // 光の点の間の画素数。粗い段では、点を間引く
         let ratio = (DENSITY as usize / CELLS >> place.level).max(2);
@@ -355,6 +358,7 @@ impl Job for Weave<'_> {
             }
         }
         unsafe { pixels.set_len(width * height) };
+        painter.shelf.put(bench);
         Level { width, height, pixels }
     }
 }

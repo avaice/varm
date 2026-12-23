@@ -32,7 +32,8 @@ impl Shine {
 struct Level {
     stride: usize, // 1 行の画素の数。左右に PAD ずつの余白を含む
     pixels: Vec<u32>, // 行ごとに、向きごとの絵を並べたもの（0x00RRGGBB。最初の 1 枚だけは、上の 8 ビットに透け具合）
-    spans: Vec<(u16, u16)>, // 行ごとの、透けていない範囲（余白を含めた番号）
+    spans: Vec<(u16, u16)>, // 行ごとの、何か描いてある範囲（余白を含めた番号）
+    solid: Vec<(u16, u16)>, // 行ごとの、その中で、少しも透けていない画素が一番長く続く範囲
 }
 
 // 混ぜた絵
@@ -40,6 +41,7 @@ struct Layer {
     stride: usize,
     pixels: Vec<u32>, // 0xAARRGGBB。上に透明な 1 行、下に 1 行の余分がある
     spans: Vec<(u16, u16)>,
+    solid: Vec<(u16, u16)>,
     deep: bool, // 絵の下が、画面の外に続いている
 }
 
@@ -50,14 +52,60 @@ impl Layer {
         for (y, row) in pixels.chunks_exact(width).enumerate() {
             out[(y + 1) * stride + PAD..][..width].copy_from_slice(row);
         }
-        let spans = out.chunks_exact(stride).map(|row| span(row)).collect();
-        Layer { stride, pixels: out, spans, deep: false }
+        let spans = out.chunks_exact(stride).map(span).collect();
+        let solid = out.chunks_exact(stride).map(solid).collect();
+        Layer { stride, pixels: out, spans, solid, deep: false }
     }
 }
 
 fn span(row: &[u32]) -> (u16, u16) {
     let from = row.iter().position(|p| *p != 0).unwrap_or(row.len());
     (from as u16, row.iter().rposition(|p| *p != 0).map_or(from, |last| last + 1) as u16)
+}
+
+// 少しも透けていない画素が、一番長く続く範囲
+fn solid(row: &[u32]) -> (u16, u16) {
+    let (mut best, mut from) = ((0, 0), 0);
+    for (x, p) in row.iter().chain(&[0]).enumerate() {
+        if p >> 24 != 255 {
+            if x - from > best.1 - best.0 {
+                best = (from, x);
+            }
+            from = x + 1;
+        }
+    }
+    (best.0 as u16, best.1 as u16)
+}
+
+// 絵を置く所と大きさ
+#[derive(Clone, Copy)]
+struct Place {
+    left: f32,
+    top: f32,
+    scale: f32, // 絵の 1 画素が、画面で何画素になるか
+}
+
+impl Place {
+    // 絵の行 row（余白を含めた番号）と次の行の間にある画面の行で、少しも透けない画素の範囲。
+    // 絵の 4 点を混ぜるので、2 行とも透けていない所の内側だけ
+    fn solid(&self, layer: &[(u16, u16)], row: usize, limit: usize) -> (usize, usize) {
+        let (a, b) = (layer[row], layer[row + 1]);
+        let edge = |at: u16| (at as f32 + 0.5 - PAD as f32) * self.scale + self.left;
+        let (from, to) = (first(edge(a.0.max(b.0)) + 0.5, limit), first(edge(a.1.min(b.1)) - self.scale - 0.5, limit));
+        (from, to.max(from))
+    }
+
+    // 画面の画素の、絵の上の位置（余白を含めた番号、65536 倍）
+    #[inline(always)]
+    fn spot(pixel: usize, edge: f32, scale: f32, pad: usize) -> i32 {
+        (((pixel as f32 + 0.5 - edge) / scale - 0.5 + pad as f32) * 65536.0) as i32
+    }
+
+    // 画面の行 y の上の、絵の行。小数は 65536 倍の下の 16 ビット
+    #[inline(always)]
+    fn row(&self, y: usize, rows: usize) -> i32 {
+        Place::spot(y, self.top, self.scale, 1).clamp(0, (rows as i32 - 2) << 16)
+    }
 }
 
 // 混ぜた絵と、そのときの光。描く側が持っておき、光が変わった所だけ混ぜ直す
@@ -103,7 +151,8 @@ impl Held {
                 }
             }
             let spans = pixels.chunks_exact(stride * LAYERS).map(|rows| span(&rows[..stride])).collect();
-            levels.push(Level { stride, pixels, spans });
+            let solid = pixels.chunks_exact(stride * LAYERS).map(|rows| solid(&rows[..stride])).collect();
+            levels.push(Level { stride, pixels, spans, solid });
             if let Some(disc) = &mut disc {
                 labels.push(Label { left: disc.left, top: disc.top, wide: disc.width, spots: disc.spots.clone() });
                 *disc = disc.half();
@@ -168,27 +217,46 @@ fn paint(p: u32, f: u32) -> u32 {
 }
 
 impl Renderer {
-    // 手に持った物を描く。shift は画面の高さに対する割合でのずれ、zoom は大きさ。turn は、絵の中のレコードが回った角度（1 周 256）
-    pub fn held(&mut self, gun: &Held, shift: (f32, f32), zoom: f32, shine: &Shine, turn: u8) {
+    // 手に持った物を置く所と、使う絵の段
+    fn place(&self, gun: &Held, shift: (f32, f32), zoom: f32) -> (Place, usize) {
         let tall = self.height as f32;
         let place = |at: f32, shift: f32, size: usize| size as f32 * 0.5 + at * tall * zoom / gun.sprite.unit + shift * tall;
         let (left, top) = (place(gun.sprite.at.0, shift.0, self.width), place(gun.sprite.at.1, shift.1, self.height));
-        // 絵の 1 画素が、画面で何画素になるか。縮めすぎない段を選ぶ
+        // 縮めすぎない段を選ぶ
         let (mut scale, mut level) = (tall * zoom / gun.sprite.unit, 0);
         while scale < 0.71 && level + 1 < gun.levels.len() {
             (scale, level) = (scale * 2.0, level + 1);
         }
+        (Place { left, top, scale }, level)
+    }
+
+    // 次に描くマップで、手に持った物の裏に隠れる所を塗らないようにする。その後で、同じ値で held を呼ぶこと
+    pub fn covered(&mut self, gun: &Held, shift: (f32, f32), zoom: f32) {
+        let (place, level) = self.place(gun, shift, zoom);
+        let solid = framed((0, 0), &gun.levels[level].solid);
+        self.sight.shut.clear();
+        self.sight.shut.extend((0..self.height).map(|y| {
+            let (from, to) = place.solid(&solid, (place.row(y, solid.len()) >> 16) as usize, self.width);
+            // 短い範囲は、区間が増える分、かえって遅くなる
+            if to - from < 32 { (0, 0) } else { (from as u16, to as u16) }
+        }));
+    }
+
+    // 手に持った物を描く。shift は画面の高さに対する割合でのずれ、zoom は大きさ。turn は、絵の中のレコードが回った角度（1 周 256）
+    pub fn held(&mut self, gun: &Held, shift: (f32, f32), zoom: f32, shine: &Shine, turn: u8) {
+        let (place, level) = self.place(gun, shift, zoom);
         let mixed = self.mixed(&gun.levels[level], shine);
         // 色は 3 乗根で詰めてあるので、掛ける明るさも 3 乗根にする
         let (layer, tint) = (&mixed.layer, [shine.all.x, shine.all.y, shine.all.z].map(|v| (libm::cbrtf(v.clamp(0.0, 3.0)) * 256.0) as u32));
-        self.stamp(layer, (left, top), scale, tint);
+        self.stamp(layer, place, tint);
         if let Some(label) = gun.labels.get(level) {
             // ラベルの画素は、回った分だけずらした模様の色にする
             let Label { left: x, top: y, wide, spots } = label;
             let pixels: Vec<u32> = spots.iter().enumerate().map(|(i, spot)| {
                 gun.pattern(*spot, turn).map_or(0, |color| paint(layer.pixels[(y + 1 + i / wide) * layer.stride + PAD + x + i % wide], color))
             }).collect();
-            self.stamp(&Layer::new(&pixels, *wide, spots.len() / wide), (left + *x as f32 * scale, top + *y as f32 * scale), scale, tint);
+            let place = Place { left: place.left + *x as f32 * place.scale, top: place.top + *y as f32 * place.scale, ..place };
+            self.stamp(&Layer::new(&pixels, *wide, spots.len() / wide), place, tint);
         }
         // 盤と手のように、2 つを続けて描くことがある
         self.held.insert(0, mixed);
@@ -216,22 +284,27 @@ impl Renderer {
             return mixed;
         }
         let rows = level.spans.len();
-        let none = (level.stride as u16, level.stride as u16);
-        let spans: Vec<(u16, u16)> = [none].iter().chain(&level.spans).chain(level.spans.last()).copied().collect();
-        let mut layer = Layer { stride: level.stride, pixels: vec![0; level.stride * (rows + 2)], spans, deep: true };
+        let spans = framed((level.stride as u16, level.stride as u16), &level.spans);
+        let mut layer = Layer { stride: level.stride, pixels: vec![0; level.stride * (rows + 2)], spans, solid: framed((0, 0), &level.solid), deep: true };
         (0..TURNS).for_each(|from| cpu.run(Mix { level, layer: &mut layer, weights: &weights, from }));
         Mixed { key, used: [weights; TURNS], turn: 0, layer }
     }
 
-    fn stamp(&mut self, layer: &Layer, (left, top): (f32, f32), scale: f32, tint: [u32; 3]) {
+    fn stamp(&mut self, layer: &Layer, place: Place, tint: [u32; 3]) {
+        let Place { left, top, scale } = place;
         let (wide, rows, own) = (layer.stride - PAD * 2, layer.spans.len() - 2, self.stride());
         let bottom = if layer.deep { self.height } else { first(top + rows as f32 * scale + scale, self.height) };
         let (from, to) = (first(left - scale, self.width), first(left + (wide + 1) as f32 * scale, self.width));
         let from_y = first(top - scale, self.height);
         if from < to && from_y < bottom {
-            self.cpu.run(Stamp { layer, left, top, scale, tint, pixels: &mut self.pixels, stride: own, columns: (from, to), rows: (from_y, bottom) });
+            self.cpu.run(Stamp { layer, place, tint, pixels: &mut self.pixels, stride: own, columns: (from, to), rows: (from_y, bottom) });
         }
     }
+}
+
+// 絵の上に 1 行、下に 1 行（一番下の行の繰り返し）を足した、行ごとの範囲
+fn framed(none: (u16, u16), rows: &[(u16, u16)]) -> Vec<(u16, u16)> {
+    [none].iter().chain(rows).chain(rows.last()).copied().collect()
 }
 
 // 向きごとの絵を、今の光で混ぜる。from から TURNS 行おき
@@ -291,9 +364,7 @@ impl Job for Mix<'_> {
 // 絵を拡大か縮小して重ねる
 struct Stamp<'a> {
     layer: &'a Layer,
-    left: f32,
-    top: f32,
-    scale: f32,
+    place: Place,
     tint: [u32; 3], // 赤、緑、青に掛ける割合（256 で等倍）
     pixels: &'a mut [u32],
     stride: usize,
@@ -305,42 +376,53 @@ impl Job for Stamp<'_> {
     type Out = ();
     #[inline(always)]
     fn run<L: Lanes>(self) {
-        let Stamp { layer, left, top, scale, tint, pixels, stride, columns, rows } = self;
-        let (own, last) = (layer.stride, layer.spans.len() as i32 - 2);
-        assert!(layer.pixels.len() == own * layer.spans.len() && last >= 0 && scale >= 0.5);
+        let Stamp { layer, place, tint, pixels, stride, columns, rows } = self;
+        let Place { left, scale, .. } = place;
+        let own = layer.stride;
+        assert!(layer.pixels.len() == own * layer.spans.len() && layer.spans.len() >= 2 && scale >= 0.5);
         assert!(columns.1 <= stride && stride % 4 == 0 && pixels.len() >= (rows.1 - 1) * stride + columns.1.next_multiple_of(4));
         let zero = L::zero();
         let order = L::order();
         let step = 65536.0 / scale;
         let ramp = L::set32([0, 1, 2, 3].map(|i| (step * i as f32) as i32 >> 9));
+        let step = (step * 4.0) as i32;
         let (limit, across) = (L::all32(511), L::all32((own as i32) << 16 | 1));
         let [red, green, blue] = tint;
         let tint = L::set32([(green << 16 | blue) as i32, (256 << 16 | red) as i32, (green << 16 | blue) as i32, (256 << 16 | red) as i32]);
-        // 絵の上の位置（余白を含めた番号、65536 倍）
-        let spot = |pixel: usize, edge: f32, pad: usize| (((pixel as f32 + 0.5 - edge) / scale - 0.5 + pad as f32) * 65536.0) as i32;
         for y in rows.0..rows.1 {
-            let v = spot(y, top, 1).clamp(0, last << 16);
+            let v = place.row(y, layer.spans.len());
             let row = (v >> 16) as usize;
             let (a, b) = (layer.spans[row], layer.spans[row + 1]);
-            // 透けていない範囲に掛かる画素
+            // 何か描いてある範囲に掛かる画素と、その中の、少しも透けない画素
             let edge = |at: u16| (at as f32 - PAD as f32) * scale + left;
             let from = (first(edge(a.0.min(b.0)) - scale, columns.1)).max(columns.0) & !3;
             let to = first(edge(a.1.max(b.1)) + scale, columns.1);
+            let (start, stop) = place.solid(&layer.solid, row, columns.1);
+            let (start, stop) = (start.next_multiple_of(4), stop & !3);
             let down = L::all32((v >> 9 & 127) << 16);
+            let mut u = Place::spot(from, left, scale, PAD);
             unsafe {
                 let line = pixels.as_mut_ptr().add(y * stride);
                 let texels = layer.pixels.as_ptr().add(row * own);
-                for x in (from..to).step_by(4) {
-                    let u = spot(x, left, PAD);
+                // 絵の色
+                let mut next = || {
                     let base = (u >> 16).clamp(0, own as i32 - PAD as i32) as usize;
                     let at = L::or(L::add32(L::all32(u >> 9 & 127), ramp), down);
-                    let color = L::four(texels.add(base), texels.add(base + own), at, limit, across, order);
-                    let cover = L::shr32::<24>(color);
-                    let (low, up) = wide::<L>(L::sub32(L::all32(256), L::add32(cover, L::shr32::<7>(cover))));
-                    let to = line.add(x).cast();
-                    let old = L::load_a(to);
-                    let blend = |old: L::V, color: L::V, keep: L::V| L::add16(L::shr16::<8>(L::mul16(old, keep)), L::high16(color, tint));
-                    L::store_a(to, L::pack16(blend(L::low8(old, zero), L::low8(zero, color), low), blend(L::up8(old, zero), L::up8(zero, color), up)));
+                    u += step;
+                    L::four(texels.add(base), texels.add(base + own), at, limit, across, order)
+                };
+                let shine = |color: L::V| L::high16(color, tint);
+                for x in (from..to).step_by(4) {
+                    let (color, to) = (next(), line.add(x).cast());
+                    let (low, up) = (shine(L::low8(zero, color)), shine(L::up8(zero, color)));
+                    if x >= start && x < stop {
+                        L::store_a(to, L::pack16(low, up));
+                        continue;
+                    }
+                    let (cover, old) = (L::shr32::<24>(color), L::load_a(to));
+                    let keep = wide::<L>(L::sub32(L::all32(256), L::add32(cover, L::shr32::<7>(cover))));
+                    let blend = |old: L::V, color: L::V, keep: L::V| L::add16(L::shr16::<8>(L::mul16(old, keep)), color);
+                    L::store_a(to, L::pack16(blend(L::low8(old, zero), low, keep.0), blend(L::up8(old, zero), up, keep.1)));
                 }
             }
         }

@@ -33,6 +33,7 @@ impl Page {
 // 面 1 つのページの並び
 pub(crate) struct Sheet {
     pub size: (i32, i32), // 一番細かい段での大きさ（小数は SUB ビット）の、1 つ手前
+    pub last: (f32, f32), // size を超えない、一番大きい f32
     levels: [(u32, u32); LEVELS], // 段ごとの、最初のページの番号と、横に並ぶ数
 }
 
@@ -53,7 +54,9 @@ impl Sheet {
             }
             (first, width.div_ceil(PAGE) as u32)
         });
-        Sheet { size, levels }
+        // f32 にすると切り上がって、無いページを指すことがある
+        let last = |size: i32| if (size as f32) as i64 > size as i64 { (size as f32).next_down() } else { size as f32 };
+        Sheet { size, last: (last(size.0), last(size.1)), levels }
     }
 }
 

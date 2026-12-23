@@ -228,20 +228,20 @@ impl Show {
         (self.renderer.filter, self.renderer.sharp, self.post.glow) = (filter, sharp, glow);
     }
 
-    // 時刻 t の場面を描き、仕上げて out（縦横が scale 倍、1 行 stride 画素）に書く
+    // 時刻 t の場面を描き、仕上げて out（size の大きさ、1 行 stride 画素）に書く
     #[allow(clippy::too_many_arguments)]
-    pub fn draw(&mut self, opening: &Opening, scene: &Scene, art: &Art, t: f32, seconds: f32, out: &mut [u32], stride: usize, scale: usize, workers: &impl Workers) {
+    pub fn draw(&mut self, opening: &Opening, scene: &Scene, art: &Art, t: f32, seconds: f32, out: &mut [u32], stride: usize, size: (usize, usize), workers: &impl Workers) {
         let Show { renderer, post, fresh } = self;
         let fresh = core::mem::take(fresh);
         let mut paint = |renderer: &mut Renderer| {
             post.grade = Some(Self::render(renderer, opening, scene, art, t, fresh, workers));
             post.develop(renderer, seconds, workers);
         };
-        if scale == 1 && renderer.fits(out, stride) {
+        if size == (renderer.width, renderer.height) && renderer.fits(out, stride) {
             renderer.on(out, stride, paint);
         } else {
             paint(renderer);
-            post.enlarge(renderer, out, stride, scale, workers);
+            post.enlarge(renderer, out, stride, size, workers);
         }
     }
 

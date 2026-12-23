@@ -215,7 +215,7 @@ fn main() {
     let (width, height) = kingy::screen_size();
     let scale = kingy::display().1 as u64;
     if let Some((outer_width, outer_height)) = kingy::window_size() {
-        let logical = |pixels: usize| (pixels as u64 * 2 * 100).div_ceil(scale.max(1));
+        let logical = |pixels: usize| (pixels as u64 * 100).div_ceil(scale.max(1));
         kingy::resize_window(logical(WIDTH) + outer_width - width, logical(HEIGHT) + outer_height - height);
     }
     let mut size = kingy::screen_size();
@@ -224,7 +224,6 @@ fn main() {
     let art = Art::new(GUNS.map(|gun| Sprite::read(gun).expect("gun.bin is broken")), scratch, Models::read(&whole(&format!("{MAPS}{MODELS}")).expect("appdata/bomb/models.bin is missing")).expect("models.bin is broken"));
     let lang = if kingy::language() == Language::Japanese { Lang::Ja } else { Lang::En };
     let mut app = App::new(maps(), art, Font::read(FONT).expect("font.ttf is broken"), lang, PICTURES, View::fit(surface.width, surface.height));
-    app.quality_off();
     if let Some(text) = whole(LADDER).and_then(|data| String::from_utf8(data).ok()) {
         app.restore(&text);
     }

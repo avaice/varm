@@ -20,7 +20,6 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 pub const HALF_WIDTH: f32 = 1.2572; // 横の視野の半分の tan。横は画面の比に関係なく 103 度
-const TEXELS: usize = 50_000; // 1 枚の間に作る、面の絵の画素の数の目安
 
 // 縦の視野の半分の tan
 pub fn half_height(width: usize, height: usize) -> f32 {
@@ -68,6 +67,8 @@ impl core::ops::DerefMut for Canvas {
 
 // ゲームとオープニングが共用する描画命令。OS 版では従来の Renderer に静的に解決する。
 pub trait Draw {
+    // 次の begin で、手に持った物の裏に隠れて見えない所を塗らないようにする。同じ値で held を呼ぶこと
+    fn covered(&mut self, _gun: &Held, _shift: (f32, f32), _zoom: f32) {}
     fn begin(&mut self, scene: &Scene, camera: &Camera, zoom: f32, workers: &impl Workers);
     fn settled(&self) -> bool { true }
     fn quality(&mut self, _filter: bool, _fine: bool, _glow: bool) {}
@@ -91,6 +92,7 @@ pub trait Draw {
 }
 
 impl Draw for Renderer {
+    fn covered(&mut self, gun: &Held, shift: (f32, f32), zoom: f32) { Renderer::covered(self, gun, shift, zoom) }
     fn begin(&mut self, scene: &Scene, camera: &Camera, zoom: f32, workers: &impl Workers) {
         self.half = half_height(self.width, self.height) / zoom;
         self.draw(scene, camera, workers);
@@ -121,6 +123,7 @@ pub struct Renderer {
     pub sharp: bool,  // 人物の輪郭をなめらかにする
     pub all: bool, // 見える面の一覧を使わずに、全部の面を調べる
     pub half: f32, // 縦の視野の半分の tan
+    pub texels: usize, // 1 枚の間に作る、面の絵の画素の数の目安
     pub pixels: Canvas, // 0xAARRGGBB（色は light::encode した値。上の 8 ビットは、つやの強さの 3 乗根）。1 行は stride() 画素
     pub(crate) sight: Sight,
     pub(crate) shapes: Shapes,
@@ -130,6 +133,7 @@ pub struct Renderer {
     pub(crate) batch: Batch,
     pub(crate) held: Vec<Mixed>, // 手に持った物の、今の明るさで混ぜた絵。新しい順
     pub(crate) closeups: Closeups, // 目の前の人物に使う、細かい模様
+    past: Option<(Camera, f32)>, // 前の絵の、目と視野
 }
 
 impl Renderer {
@@ -144,6 +148,7 @@ impl Renderer {
             sharp: true,
             all: false,
             half: 0.0,
+            texels: 50_000,
             pixels: Canvas::default(),
             sight: Sight::new(scene.faces.len()),
             shapes: Shapes::new(scene),
@@ -153,6 +158,7 @@ impl Renderer {
             batch: Batch::default(),
             held: Vec::new(),
             closeups: Closeups::default(),
+            past: None,
         };
         renderer.resize(width, height);
         renderer
@@ -164,8 +170,7 @@ impl Renderer {
         (self.width, self.height) = (width, height);
         self.half = half_height(width, height);
         self.sight.resize(width, height);
-        self.mirror.resize(width, height);
-        self.pixels.own = Aligned::default(); // 描くときに作る
+        self.mirror.resize(width, height); // 自分の画素は、描くときに作る
     }
 
     // 画面の中心から見た 1 画素あたりの傾き
@@ -203,7 +208,7 @@ impl Renderer {
 
     // 見えている所が、全部できあがっているか
     pub fn settled(&self) -> bool {
-        self.store.settled() && self.closeups.settled()
+        self.store.settled() && self.closeups.settled() && !self.sight.skipped && !self.mirror.sight.skipped
     }
 
     // 面に弾痕を付ける
@@ -222,7 +227,11 @@ impl Renderer {
     pub fn draw(&mut self, scene: &Scene, camera: &Camera, workers: &impl Workers) {
         self.store.begin();
         self.closeups.begin();
+        // 目が動いている間は、小さな物が見えるようになるのが何枚か遅れてもよい
+        let hurry = self.past.replace((*camera, self.half)) != Some((*camera, self.half));
+        self.sight.hurry = hurry;
         self.look(scene, camera);
+        self.sight.shut.clear();
         self.pixels.fit(self.width * self.height);
         let stride = self.stride();
         let mut pixels = core::mem::take(&mut self.pixels);
@@ -235,12 +244,13 @@ impl Renderer {
             self.sight.level(y, &mut above[(y - 1) * stride..], below);
         }
         self.pixels = pixels;
-        self.reflect(scene, camera, workers);
-        self.store.fill(scene, TEXELS, self.cpu, workers);
+        self.reflect(scene, camera, hurry, workers);
+        self.store.fill(scene, self.texels, self.cpu, workers);
     }
 
     // camera から見えている面の印を、bits（面 1 つが 1 ビット）に足す。絵は描かない
     pub fn seen(&mut self, scene: &Scene, camera: &Camera, bits: &mut [u32]) {
+        self.sight.hurry = false;
         self.look(scene, camera);
         self.sight.spot(bits);
     }
@@ -281,7 +291,10 @@ impl Paint<'_> {
             let mut cuts = None; // この行での、空の絵の面の区切り
             for (from, to, face) in stretches(row) {
                 if face == WALL as usize {
-                    line[from..to].fill(0);
+                    // 画面では、この後ろに隠れる所。床に映る側では、ぼかすときに混ざるので消しておく
+                    if !edges {
+                        line[from..to].fill(0);
+                    }
                     continue;
                 }
                 if face == SKY as usize && domes.is_none() {
@@ -308,11 +321,11 @@ impl Paint<'_> {
             }
             // 縦に近いふちは、左か右の画素と混ぜる
             for span in &row[1..row.len() - 1] {
-                let at = span.from as usize;
-                if span.part > 0 {
-                    line[at] = mix(line[at], line[at - 1], span.part as u32);
-                } else if span.part < 0 {
-                    line[at - 1] = mix(line[at - 1], line[at], -span.part as u32);
+                let (at, part) = (span.from() as usize, span.part() as i32);
+                if part > 0 {
+                    line[at] = mix(line[at], line[at - 1], part as u32);
+                } else if part < 0 {
+                    line[at - 1] = mix(line[at - 1], line[at], -part as u32);
                 }
             }
             if i > 0 {
@@ -386,7 +399,7 @@ impl<'a, L: Lanes, const SMOOTH: bool> Brush<'a, L, SMOOTH> {
         let mut before_x = all(from as f32);
         let (_, mut before_s, mut before_t) = place(before_x);
         let sheet = &self.store.sheets[face];
-        let (size_u, size_v) = (all(sheet.size.0 as f32), all(sheet.size.1 as f32));
+        let (size_u, size_v) = (all(sheet.last.0), all(sheet.last.1));
         let low = L::all32(0xFFFF);
         let round = L::all32(if SMOOTH { 1 << (SUB - 8) } else { 1 << (SUB - 1) }); // 四捨五入の分。混ぜないときは半画素
         // 左端は、4 の倍数の所から塗って、はみ出した分を元に戻す
@@ -464,7 +477,10 @@ impl<'a, L: Lanes, const SMOOTH: bool> Brush<'a, L, SMOOTH> {
     #[inline(always)]
     unsafe fn stretch(&mut self, face: usize, level: u32, line: *mut u32, (mut x, end): (usize, usize), mut walk: Walk) {
         const SIZE: i32 = 1 << SHIFT;
+        let size = self.store.sheets[face].size;
         loop {
+            // 計算の誤差で、面の端をわずかに越えることがある
+            (walk.u, walk.v) = (walk.u.clamp(0, size.0 >> level), walk.v.clamp(0, size.1 >> level));
             let left = (end - x) as i32;
             let spot = level << 28 | ((walk.v >> SHIFT) as u32) << 14 | (walk.u >> SHIFT) as u32;
             // 今のページの中にいる画素の数

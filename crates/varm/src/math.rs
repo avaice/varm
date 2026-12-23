@@ -67,7 +67,7 @@ pub fn ceil(v: f32) -> f32 {
 }
 
 // 視点。y が上、yaw = 0 で +z を向く
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct Camera {
     pub eye: Vec3,
     pub right: Vec3,

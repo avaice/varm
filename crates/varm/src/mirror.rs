@@ -7,7 +7,7 @@ use crate::math::{Camera, Vec3, v3};
 use crate::render::{Canvas, Paint, Renderer};
 use crate::scene::Scene;
 use crate::sight::{KEEP, Sight, TILE, stretches};
-use crate::work::{BAND, Workers};
+use crate::work::{BAND, Blank, Shelf, Workers};
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -34,7 +34,14 @@ pub(crate) struct Mirror {
     fresh: bool,      // まだ 1 枚も描いていない
     pub ready: bool,  // 今の絵で、映る側を描いたか
     glass: Aligned,   // ぼかした絵。映る割合を掛けてある
+    shelf: Shelf<Ring>,
 }
+
+// ぼかすときに使い回す行。絵の 5 行分と、縦に足したもの。左右に 1 画素ずつ余分に持つ
+struct Ring([[[f32; 4]; WIDE + 2]; 6]);
+
+// Safety: 中身は数だけ
+unsafe impl Blank for Ring {}
 
 impl Mirror {
     pub fn new(scene: &Scene) -> Mirror {
@@ -51,16 +58,16 @@ impl Mirror {
             *which = (found + 1).min(255) as u8;
         }
         let sight = if floors.is_empty() { Sight::default() } else { Sight::new(scene.faces.len()) };
-        Mirror { width: 0, height: 0, half: 0.0, sharp: false, pixels: Canvas::default(), sight, batch: Batch::default(), gloss: vec![0.0; floors.len()], floors, which, now: 0, power: 0.0, fresh: true, ready: false, glass: Aligned::default() }
+        Mirror { width: 0, height: 0, half: 0.0, sharp: false, pixels: Canvas::default(), sight, batch: Batch::default(), gloss: vec![0.0; floors.len()], floors, which, now: 0, power: 0.0, fresh: true, ready: false, glass: Aligned::default(), shelf: Shelf::default() }
     }
 
     // 画面の大きさに合わせる
     pub fn resize(&mut self, width: usize, height: usize) {
         if !self.floors.is_empty() {
+            self.fresh |= self.width == 0;
             (self.width, self.height) = (width.div_ceil(SHRINK * 4) * 4, height.div_ceil(SHRINK));
             self.sight.resize(self.width, self.height);
             self.glass.resize(self.width * self.height);
-            self.fresh = true;
         }
     }
 
@@ -139,7 +146,7 @@ impl Renderer {
     }
 
     // 床に映るマップを描く。draw が、画面のマップを描いた後に呼ぶ
-    pub(crate) fn reflect(&mut self, scene: &Scene, camera: &Camera, workers: &impl Workers) {
+    pub(crate) fn reflect(&mut self, scene: &Scene, camera: &Camera, hurry: bool, workers: &impl Workers) {
         self.mirror.ready = false;
         if self.mirror.floors.is_empty() {
             return;
@@ -151,8 +158,8 @@ impl Renderer {
         let camera = below(camera, floor);
         self.mirror.half = self.half * (self.mirror.height * SHRINK) as f32 / self.height as f32;
         self.turn();
-        (self.sight.half, self.sight.floor) = (self.half, Some(floor));
-        self.sight.look(scene, &self.shapes, &camera, None);
+        (self.sight.half, self.sight.floor, self.sight.hurry) = (self.half, Some(floor), hurry);
+        self.sight.look(scene, &self.shapes, &camera, None); // 目から見える面の一覧は使えない。物の裏や陰も映る
         self.pixels.fit(self.width * self.height);
         let (width, cpu) = (self.width, self.cpu);
         let mut pixels = core::mem::take(&mut self.pixels);
@@ -211,7 +218,8 @@ impl Job for Blur<'_> {
         let all = L::allf;
         let zero = L::zero();
         // 縦に 5 行、横に 3 画素をぼかす。床のざらつきで、映ったものは縦に伸びて見える
-        let mut ring = vec![[[0u32; 4]; WIDE + 2]; 6];
+        let mut bench = mirror.shelf.take();
+        let ring = &mut bench.0;
         let mut held = [usize::MAX; 5];
         let step = camera.right.y * pitch;
         for (i, line) in to.chunks_exact_mut(width).enumerate() {
@@ -263,6 +271,7 @@ impl Job for Blur<'_> {
                 }
             }
         }
+        mirror.shelf.put(bench);
     }
 }
 

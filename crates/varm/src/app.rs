@@ -17,6 +17,7 @@ use crate::screen::{Font, Screen, Side};
 use crate::simd::mix;
 use crate::weapon::{ALL, Weapon};
 use crate::wire::Wire;
+use crate::tempo::Tempo;
 use crate::{View, work::Workers};
 use alloc::format;
 use alloc::rc::Rc;
@@ -169,8 +170,8 @@ const SPIN: f32 = 1.4; // カーソルが一回りする秒数
 const LINEUP_TIME: f32 = 5.0; // 試合前に両チームを見せる最低秒数
 const FADE: f32 = 1.2; // タイトル、読み込み画面、ゲームの画面が入れ替わる秒数
 // 画質の項目。App::quality の番号
-const FINE: usize = 0; // 細かく描く。近くの人物は、さらに 2 倍で描く
-const SMOOTH: usize = 1; // 模様を周りの 4 点を混ぜて塗り、拡大するときは画素の間をなめらかにつなぐ
+const FINE: usize = 0; // 画面と同じ細かさで描く。外すと、縦横半分の大きさで描いて広げる
+const SMOOTH: usize = 1; // 模様を、周りの 4 点を混ぜて塗る
 const GLOW: usize = 2; // にじみと粒子を足す
 
 #[derive(Clone, Copy, PartialEq)]
@@ -290,6 +291,7 @@ pub struct App {
     logo: Logo,
     limit: usize, // 面の絵に使うメモリ（byte）
     view: View,
+    tempo: Tempo, // 描く細かさ
     safe: (usize, usize), // 文字やボタンを置かない、左右の帯の画素
     hole: Option<[f32; 4]>, // 画面の端のカメラの穴の [左, 上, 右, 下]。出す画面の画素
     quality: [bool; 3], // 画質の項目ごとの、入っているか。外すと軽い
@@ -411,6 +413,7 @@ impl App {
             safe: (0, 0),
             hole: None,
             quality: [true; 3],
+            tempo: Tempo::default(),
             stage: Stage::Title,
             kind: 0,
             focus: Button::Kind(0),
@@ -585,28 +588,18 @@ impl App {
         self.view
     }
 
-    // 描く大きさ。出す画面は view より小さいことがあり、そのときは view の真ん中に出す
+    // 描く大きさ。重い場面では、少し小さくする
     fn drawn(&self) -> View {
-        if self.quality[FINE] { self.view } else { self.view.coarse() }
+        let share = self.tempo.share();
+        self.view.shrink(if self.quality[FINE] { share } else { share.min(0.5) })
     }
 
-    // 画質の項目を全部外す（保存した設定がなければ、この状態で始まる）
-    pub fn quality_off(&mut self) {
-        for item in 0..self.quality.len() {
-            if self.quality[item] {
-                self.toggle(item);
-            }
-        }
-    }
-
-    fn toggle(&mut self, item: usize) {
-        self.quality[item] ^= true;
-        (self.post.smooth, self.post.glow) = (self.quality[SMOOTH], self.quality[GLOW]);
-        self.still = None;
-        let view = self.drawn();
+    // 描く大きさを、描く道具に伝える
+    fn fit(&mut self) {
+        let (view, texels) = (self.drawn(), self.tempo.texels());
         if let Some(renderer) = self.world.as_mut().and_then(|w| w.renderer.as_mut()) {
-            (renderer.filter, renderer.sharp) = (self.quality[SMOOTH], self.quality[FINE]);
-            if item == FINE {
+            renderer.texels = texels;
+            if (view.width, view.height) != (renderer.width, renderer.height) {
                 renderer.resize(view.width, view.height);
             }
         }
@@ -615,22 +608,34 @@ impl App {
         }
     }
 
+    fn toggle(&mut self, item: usize) {
+        self.quality[item] ^= true;
+        self.post.glow = self.quality[GLOW];
+        self.still = None;
+        self.fit();
+    }
+
     // ボタンの配置を変えたいと押されたか。OS の側が配置を変える画面を出す
     pub fn arrange(&mut self) -> bool {
         core::mem::take(&mut self.arranging)
     }
 
-    // 1 枚の進行と描画にかかった時間（ms）。OS の側が毎枚入れると、Show Statistics に出る
+    // 1 枚の進行と描画にかかった時間（ms）。OS の側が毎枚入れると、Show Statistics に出て、描く細かさもこれに合わせて変わる
     pub fn spent(&mut self, ms: f32) {
         self.meter.2 += ms;
         self.meter.3 += 1;
+        // 止まっている画面の絵は、描き直さないので変えない
+        if self.stage != Stage::Pause {
+            self.tempo.spent(ms);
+            self.fit();
+        }
     }
 
     // 書き残す ladder と設定。前に書いてから変わっていなければ None
     pub fn saved(&mut self) -> Option<String> {
         let quality = self.quality.map(|on| on as u8);
         core::mem::take(&mut self.changed)
-            .then(|| format!("{}sense {}\nquality {} {} {}\nbgm {}\nfov {}\nstats {}\nhaptics {}\n", self.ladder.write(), self.sense, quality[0], quality[1], quality[2], self.mixer.bgm, self.fov, self.stats as u8, self.haptics as u8))
+            .then(|| format!("{}sense {}\ngraphics {} {} {}\nbgm {}\nfov {}\nstats {}\nhaptics {}\n", self.ladder.write(), self.sense, quality[0], quality[1], quality[2], self.mixer.bgm, self.fov, self.stats as u8, self.haptics as u8))
     }
 
     // 書き残してあった ladder と設定を使う。前に抜けたランクマッチがあれば、負けにする
@@ -652,7 +657,8 @@ impl App {
                 (Some("haptics"), [on @ 0..=1]) => self.haptics = *on == 1,
                 (Some("stats"), [on @ 0..=1]) => self.stats = *on == 1,
                 (Some("fov"), [fov]) if FOVS.contains(fov) => self.fov = *fov,
-                (Some("quality"), on) if on.len() == self.quality.len() => {
+                // 前の版の quality は、項目の意味が違うので読まない
+                (Some("graphics"), on) if on.len() == self.quality.len() => {
                     for (item, on) in on.iter().enumerate() {
                         if self.quality[item] != (*on != 0) {
                             self.toggle(item);
@@ -700,13 +706,7 @@ impl App {
         if self.view != view {
             self.still = None;
             self.view = view;
-            let view = self.drawn();
-            if let Some(renderer) = self.world.as_mut().and_then(|w| w.renderer.as_mut()) {
-                renderer.resize(view.width, view.height);
-            }
-            if let Some(show) = &mut self.show {
-                show.resize(view.width, view.height);
-            }
+            self.fit();
         }
     }
 
@@ -1693,15 +1693,6 @@ impl App {
         } else if let Some(world) = &mut self.world {
             let renderer = world.renderer.get_or_insert_with(|| Renderer::new(&world.scene, drawn.width, drawn.height, self.limit));
             (renderer.filter, renderer.sharp) = (self.quality[SMOOTH], self.quality[FINE]);
-            // 描く大きさが出す画面より小さければ、真ん中に出して、まわりを黒くする
-            let (inner, tall) = drawn.out();
-            let (left, top) = ((width - inner) / 2, (height - tall) / 2);
-            for (y, line) in out.chunks_mut(stride).take(height).enumerate() {
-                let inside = if (top..top + tall).contains(&y) { left..left + inner } else { 0..0 };
-                line[..inside.start].fill(0);
-                line[inside.end..width].fill(0);
-            }
-            let out = &mut out[top * stride + left..];
             let (post, clock) = (&mut self.post, self.clock);
             let (fresh, spent) = (core::mem::take(&mut self.fresh), &mut self.drawn);
             let mut paint = |renderer: &mut Renderer| {
@@ -1718,24 +1709,17 @@ impl App {
                 post.develop(renderer, seconds, workers);
             };
             // 実寸なら、出す画面にそのまま描く
-            if drawn.scale == 1 && renderer.fits(out, stride) {
+            if (drawn.width, drawn.height) == drawn.out() && renderer.fits(out, stride) {
                 renderer.on(out, stride, paint);
             } else {
                 paint(renderer);
-                self.post.enlarge(renderer, out, stride, drawn.scale, workers);
+                self.post.enlarge(renderer, out, stride, drawn.out(), workers);
             }
         } else if let (Backdrop::Ready { scene, opening, .. }, true) = (&self.backdrop, self.stage == Stage::Title && !self.starting) {
             let show = self.show.get_or_insert_with(|| Show::new(scene, drawn.width, drawn.height, self.limit));
             show.quality(self.quality[SMOOTH], self.quality[FINE], self.quality[GLOW]);
-            let (inner, tall) = drawn.out();
-            let (left, top) = ((width - inner) / 2, (height - tall) / 2);
-            for (y, line) in out.chunks_mut(stride).take(height).enumerate() {
-                let inside = if (top..top + tall).contains(&y) { left..left + inner } else { 0..0 };
-                line[..inside.start].fill(0);
-                line[inside.end..width].fill(0);
-            }
             let t = opening.time(self.mixer.played().unwrap_or(0), self.latency);
-            show.draw(opening, scene, &self.art, t, seconds, &mut out[top * stride + left..], stride, drawn.scale, workers);
+            show.draw(opening, scene, &self.art, t, seconds, out, stride, drawn.out(), workers);
         } else {
             out.chunks_mut(stride).take(height).for_each(|line| line[..width].fill(0x000C_0F14));
         }
