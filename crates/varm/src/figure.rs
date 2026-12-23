@@ -33,7 +33,7 @@ struct Piece {
 }
 
 // 塗る三角形。上の行から順に、下の 20 ビットが頂点の番号で、残りのビットは
-//   どう塗るか（FLAT、SHRINK）と、掛かる行の数（ROWS から 6 ビット。HUGE を越える大きい物は 0）、横に掛かる 4 画素の組が 2 つか（PAIR）
+//   どう塗るか（FLAT、SHRINK）と、掛かる行の数（ROWS から 6 ビット。大きい物は 0）、横に掛かる 4 画素の組の数から 1 を引いたもの（GROUPS から 2 ビット）
 //   掛かる最初の行
 //   掛かる最初の 4 画素の組
 //   頂点の中で一番手前の w（ビットのまま）
@@ -44,8 +44,8 @@ const INDEX: u32 = (1 << HIGH) - 1;
 const FLAT: u32 = 1 << 31; // 三角形の全部を、最初の頂点の色で塗る
 const SHRINK: u32 = 29; // このビットからの 2 ビットは、模様の段を Piece より何段粗くするか
 const ROWS: u32 = HIGH;
-const PAIR: u32 = ROWS + 6;
-const HUGE: i32 = 12; // これより多い行に掛かる三角形は、隠れているかを先に調べない。たいてい見えていて、調べる分だけ遅くなる
+const GROUPS: u32 = ROWS + 6;
+const LOW: usize = 32; // 行の数がこれ以下で、横が 4 画素の組 4 つまでの三角形は、small で塗る
 const QUEUE: usize = 32; // 先に調べて、模様を読み始めておく三角形の数
 const TALL: usize = BAND * 8; // 三角形を分ける帯の行の数。境目をまたぐ小さな三角形を、2 回塗らないように広くする
 const LONGEST: i32 = 1400 * 16; // これより長い三角形は、桁があふれるので塗らない
@@ -89,18 +89,16 @@ impl Batch {
             core::mem::swap(faces, spare);
         }
     }
-}
 
-impl Batch {
-    // 三角形が使う模様を、先に読み始める
+    // 三角形の頂点。1 つ目は色を代表する頂点で、残りは上から順に並べたもの
     #[inline(always)]
-    fn fetch(&self, face: &Face) {
-        let dots = [0, 1, 2].map(|i| &self.dots[(face[i] & INDEX) as usize]);
-        let Sheet { texels, wide, shrink, .. } = self.pieces[dots[0].piece as usize].sheet(face[0] >> SHRINK & 3);
-        for dot in dots {
-            let at = |k: usize| (dot.uv[k] >> shrink >> 4) as isize;
-            soon(texels.as_ptr().wrapping_offset(at(1) * wide as isize + at(0)));
-        }
+    fn corners(&self, face: &Face) -> (&Dot, [&Dot; 3]) {
+        let [a, b, c] = [0, 1, 2].map(|i| &self.dots[(face[i] & INDEX) as usize]);
+        let whose = a;
+        let (a, b) = if b.y < a.y { (b, a) } else { (a, b) };
+        let (b, c) = if c.y < b.y { (c, b) } else { (b, c) };
+        let (a, b) = if b.y < a.y { (b, a) } else { (a, b) };
+        (whose, [a, b, c])
     }
 }
 
@@ -256,8 +254,8 @@ impl Renderer {
                 if !mixed { [i, j, k] } else if stuff[1] == stuff[2] { [j | FLAT, k, i] } else { [i | FLAT, j, k] }
             };
             let (group, groups) = (left / 4, (right - 1) / 4 - left / 4);
-            let rows = if groups < 2 && bottom - top <= HUGE as usize { (bottom - top) as u32 } else { 0 };
-            let face = [i | rows << ROWS | (groups as u32 & 1) << PAIR, j | (top as u32) << HIGH, k | (group as u32) << HIGH, near.to_bits()];
+            let size = if groups < 4 && bottom - top <= LOW { (bottom - top) as u32 | (groups as u32) << 6 } else { 0 };
+            let face = [i | size << ROWS, j | (top as u32) << HIGH, k | (group as u32) << HIGH, near.to_bits()];
             bands[top / TALL..=(bottom - 1) / TALL].iter_mut().for_each(|band| band.push(face));
         }
         if !self.sharp {
@@ -459,41 +457,54 @@ impl Job for Strip<'_> {
         let (pixels, depth) = (pixels.as_mut_ptr(), depth.as_mut_ptr());
         let line = |y: usize| unsafe { (pixels.add(y * stride), depth.add(y * across)) };
         let mut queue = [[0; 4]; QUEUE];
+        let mut wait = Wait::<L::V>::new();
         for faces in batch.bands[band].chunks(QUEUE) {
             // 手前の物に全部隠れる三角形は、塗る準備をせずに捨てる。分かれ道の読み違いを減らすため、いつも列に書いて、見える物だけ数える
             let mut count = 0;
             for face in faces {
                 queue[count] = *face;
-                let rows = face[0] >> ROWS & 63;
-                if rows == 0 {
-                    count += 1;
-                    continue;
-                }
+                let rows = (face[0] >> ROWS & 63) as usize;
                 let from = (face[1] >> HIGH) as usize;
-                let (from, to) = (from.max(base as usize), (from + rows as usize).min(base as usize + self.rows));
+                let (from, to) = (from.max(base as usize), (from + rows).min(base as usize + self.rows));
                 let near = L::whole(L::allf(f32::from_bits(face[3])));
-                let both = L::all32(-((face[0] >> PAIR & 1) as i32));
-                let mut seen = L::zero();
+                let groups = face[0] >> GROUPS & 3;
+                let within = [1, 3].map(|k| L::all32(-((groups >= k) as i32)));
+                let mut seen = [L::zero(); 2];
                 let mut wall = unsafe { line(from - base as usize).1.add((face[2] >> HIGH) as usize * 4).cast::<u8>() };
                 for _ in from..to {
-                    unsafe {
-                        seen = L::or(seen, L::or(L::more32(near, L::load_a(wall)), L::and(L::more32(near, L::load_a(wall.add(16))), both)));
-                        wall = wall.add(across * 4);
+                    let test = |k: usize| unsafe { L::more32(near, L::load_a(wall.add(k * 16))) };
+                    seen[0] = L::or(seen[0], L::or(test(0), L::and(test(1), within[0])));
+                    if groups >= 2 {
+                        seen[1] = L::or(seen[1], L::or(test(2), L::and(test(3), within[1])));
+                    }
+                    wall = unsafe { wall.add(across * 4) };
+                }
+                count += (rows == 0 || L::signs(L::or(seen[0], seen[1])) != 0) as usize;
+            }
+            for face in &queue[..count] {
+                unsafe {
+                    if face[0] >> ROWS & 63 != 0 {
+                        small::<L>(batch, face, (base, base + rows as i32), (stride, across), line(0), &mut wait);
+                        if wait.count >= WAITING {
+                            wait.paint::<L>();
+                        }
+                    } else {
+                        // 待っている物より手前かもしれないので、待っている物を先に塗る
+                        wait.paint::<L>();
+                        triangle::<L>(batch, face, (base, base + rows as i32), width as i32, line);
                     }
                 }
-                count += (L::signs(seen) != 0) as usize;
-            }
-            // 模様がメモリから届くのを、まとめて待つ
-            for face in &queue[..count] {
-                batch.fetch(face);
-            }
-            for face in &queue[..count] {
-                unsafe { triangle::<L>(batch, face, (base, base + rows as i32), width as i32, line) };
             }
         }
+        unsafe { wait.paint::<L>() };
         // 手前の物から足してあるので、逆の順に、奥の物から重ねる
-        for ends in batch.lines[band].iter().rev() {
-            unsafe { edge::<L>(batch, ends, (base, base + rows as i32), width as i32, line) };
+        for some in batch.lines[band].rchunks(4) {
+            // 4 本に足りない分は、最後の辺で埋める
+            let ends: [&[u32; 3]; 4] = core::array::from_fn(|i| &some[(some.len() - 1).saturating_sub(i)]);
+            let bare = unsafe { bare::<L>(batch, ends, (base, rows as i32), width as i32, (depth, across)) };
+            for (_, ends) in ends.into_iter().enumerate().take(some.len()).filter(|(i, _)| bare >> i & 1 != 0) {
+                unsafe { edge::<L>(batch, ends, (base, base + rows as i32), width as i32, (stride, across), (pixels, depth)) };
+            }
         }
     }
 }
@@ -505,16 +516,253 @@ static UNTIL: Keep5 = Keep5([[0; 4], [!0, 0, 0, 0], [!0, !0, 0, 0], [!0, !0, !0,
 #[repr(align(16))]
 struct Keep5([[u32; 4]; 5]);
 
-// 三角形を 1 つ塗る。line は、帯の中の行の、画素と奥行きの始まり
+// 三角形の辺の、行ごとの横の位置（1/65536 画素）と、1 行ごとの進み方。となりの三角形と同じ式で求めるので、隙間も重なりもできない。
+// 順に、a から c、a から b（ここまで行 top での位置）、b から c（行 turn での位置）
+#[inline(always)]
+fn slopes<L: Lanes>([a, b, c]: [&Dot; 3], top: i32, turn: i32) -> (L::V, L::V) {
+    let all = L::allf;
+    let (bx, by, cx, cy) = (b.x - a.x, b.y - a.y, c.x - a.x, c.y - a.y);
+    let slopes = L::divf(L::small(L::set32([cx, bx, cx - bx, 0])), L::maxf(L::small(L::set32([cy, by, cy - by, 1])), all(1.0)));
+    let from = L::small(L::set32([top * 16 + 8 - a.y, top * 16 + 8 - a.y, turn * 16 + 8 - b.y, 0]));
+    let starts = L::addf(L::small(L::set32([a.x - 8, a.x - 8, b.x - 8, 0])), L::mulf(from, slopes));
+    (L::whole(L::mulf(starts, all(4096.0))), L::whole(L::mulf(slopes, all(65536.0))))
+}
+
+// 三角形の中での、色と模様の位置の変わり方。それぞれ、行 top の画素 side での値と、1 画素右、1 行下への変わり方
+struct Tilt<V> {
+    color: [V; 3],
+    spot: [V; 3],
+    look: Look<V>,
+}
+
+// 三角形ごとに決まる、塗るときに使う物
+#[derive(Clone, Copy)]
+struct Look<V> {
+    next: V, // 左の画素との、明るさの差（2 画素ずつ）
+    two: V,  // 右の 2 画素の明るさとの差
+    ramp: V, // 4 画素の、模様の位置の差
+    limit: V,
+    texels: V,
+    above: *const u32, // 模様は、ここからの位置で読む
+    below: *const u32,
+}
+
+// side と top は、値を求める画素。画面の左端から求めると、細い三角形で桁が足りなくなるので、三角形のすぐ近くにする
+#[inline(always)]
+fn tilt<L: Lanes>(batch: &Batch, face: &Face, whose: &Dot, [a, b, c]: [&Dot; 3], turned: f32, (side, top): (i32, i32)) -> Tilt<L::V> {
+    let all = L::allf;
+    let (bx, by, cx, cy) = (b.x - a.x, b.y - a.y, c.x - a.x, c.y - a.y);
+    let read = |dot: &Dot| unsafe { L::load_a(dot.color.as_ptr().cast()) };
+    let own = read(a);
+    let (first, second) = (L::sub16(read(b), own), L::sub16(read(c), own));
+    let (first, second, own) = if face[0] & FLAT != 0 { (L::zero(), L::zero(), read(whose)) } else { (first, second, own) };
+    let (kx, ky) = (L::all32((-by) << 16 | cy & 0xFFFF), L::all32(bx << 16 | (-cx) & 0xFFFF));
+    let lean = |pairs: L::V, scale: f32| {
+        let part = |k: L::V| L::mulf(L::small(L::pairs16(pairs, k)), all(turned * scale));
+        (part(kx), part(ky))
+    };
+    let Sheet { texels, wide, tall, shrink } = batch.pieces[a.piece as usize].sheet(face[0] >> SHRINK & 3);
+    // 色は 8 ビット、模様の位置は 7 ビットの小数にする
+    let fine = 8.0 / (1 << shrink) as f32;
+    let ((color_x, color_y), (spot_x, spot_y)) = (lean(L::low16(first, second), 2.0), lean(L::up16(first, second), fine));
+    // 模様は、三角形の掛かる所の左上（1 点の余裕を持つ）からの位置で読む
+    let corner = |k: usize| (((a.uv[k].min(b.uv[k]).min(c.uv[k]) >> shrink) as i32 - 8) >> 4) - 1;
+    let (u, v) = (corner(0).clamp(0, wide - 2), corner(1).clamp(0, tall - 2));
+    let above = unsafe { texels.as_ptr().add((v * wide + u) as usize) };
+    let (left, down) = (all((side * 16 + 8 - a.x) as f32 / 16.0), all((top * 16 + 8 - a.y) as f32 / 16.0));
+    let long = |v: L::V| L::small(L::sar32::<16>(v));
+    let begin = |own: L::V, x: L::V, y: L::V| L::addf(L::addf(own, L::mulf(x, left)), L::mulf(y, down));
+    let one = L::pack32(narrow::<L>(color_x), narrow::<L>(spot_x));
+    let (color, spot) = (L::low64(one, one), L::up32s(one, one));
+    Tilt {
+        color: [begin(L::addf(L::mulf(long(L::low16(own, own)), all(2.0)), all(128.0 - 32768.0)), color_x, color_y), color_x, color_y],
+        spot: [begin(L::subf(L::mulf(long(L::up16(own, own)), all(fine)), L::setf([(u * 128 + 64) as f32, (v * 128 + 64) as f32, 0.0, 0.0])), spot_x, spot_y), spot_x, spot_y],
+        look: Look {
+            next: L::low64(L::zero(), color),
+            two: L::add16(color, color),
+            ramp: L::add16(L::low32s(L::zero(), L::low64(spot, spot)), L::low64(L::zero(), L::add16(spot, spot))),
+            limit: L::all32((tall - 2 - v) << 16 | (wide - 2 - u)),
+            texels: L::all32(wide << 16 | 1),
+            above,
+            below: unsafe { above.add(wide as usize) },
+        },
+    }
+}
+
+// 下の 16 ビットだけを残す。細い三角形では、外の画素の値があふれるが、中の画素まで進めれば元に戻る
+#[inline(always)]
+fn narrow<L: Lanes>(v: L::V) -> L::V {
+    L::sar32::<16>(L::shl32::<16>(L::whole(v)))
+}
+
+// 4 画素の組の、左の 2 画素の明るさと、模様の位置
+#[inline(always)]
+fn place<L: Lanes>(color: L::V, spot: L::V, look: &Look<L::V>) -> (L::V, L::V) {
+    let both = L::pack32(narrow::<L>(color), narrow::<L>(spot));
+    let spot = L::up32s(both, both);
+    (L::add16(L::xor(L::low64(both, both), L::all16(i16::MIN)), look.next), L::add16(L::low64(spot, spot), look.ramp))
+}
+
+// 4 画素の組のうち、hit の所を塗る
+#[inline(always)]
+unsafe fn dye<L: Lanes>(pixel: *mut u8, hit: L::V, (low, at): (L::V, L::V), look: &Look<L::V>, order: L::Order, ahead: Option<*const u32>) {
+    unsafe {
+        let texel = L::four(look.above, look.below, at, look.limit, look.texels, order, ahead);
+        let paint = L::pack16(L::high16(L::low8(texel, L::zero()), low), L::high16(L::up8(texel, L::zero()), L::add16(low, look.two)));
+        L::store_a(pixel, L::pick(hit, paint, L::load_a(pixel)));
+    }
+}
+
+const WAITING: usize = 64; // 4 画素の組がこれだけたまったら塗る
+
+// 見えると分かって、塗るのを待っている物。模様がメモリから届くのを、まとめて待つため
+struct Wait<V> {
+    fours: [MaybeUninit<Patch<V>>; WAITING + LOW * 4],
+    looks: [MaybeUninit<Look<V>>; WAITING],
+    count: usize, // fours の数
+    faces: usize, // looks の数
+}
+
+// 4 画素の組
+#[derive(Clone, Copy)]
+struct Patch<V> {
+    hit: V, // 塗る画素
+    low: V, // place で求める明るさと、模様の位置
+    at: V,
+    pixel: *mut u8,
+    look: u32,
+    place: u32, // 三角形の一番上の行から何行下かの 4 倍に、左から何番目の組かを足したもの
+}
+
+impl<V: Copy> Wait<V> {
+    #[inline(always)]
+    fn new() -> Wait<V> {
+        Wait { fours: [const { MaybeUninit::uninit() }; WAITING + LOW * 4], looks: [const { MaybeUninit::uninit() }; WAITING], count: 0, faces: 0 }
+    }
+
+    // Safety: count と faces の数だけ、書いてあること
+    #[inline(always)]
+    unsafe fn paint<L: Lanes<V = V>>(&mut self) {
+        let order = L::order();
+        for four in &self.fours[..self.count] {
+            unsafe {
+                let four = four.assume_init_ref();
+                dye::<L>(four.pixel, four.hit, (four.low, four.at), self.looks.get_unchecked(four.look as usize).assume_init_ref(), order, None);
+            }
+        }
+        (self.count, self.faces) = (0, 0);
+    }
+}
+
+// 辺と奥行きの、行ごとの進み方
+struct Slide<V> {
+    long: [V; 2], // 一番上の頂点から一番下の頂点への辺の、横の位置（1/65536 画素）と、1 行ごとの進み方
+    short: [V; 2], // 残りの 2 つの辺の、上の方
+    later: [V; 2], // 下の方。行 turn から使う
+    near: [V; 3],  // 奥行きと、1 行ごと、4 画素ごとの進み方
+}
+
+// 三角形の、行 rows と、左端の画素 left からの N 組の奥行きを比べて書き、見える組を fours に足して、その数を返す。
+// 行ごとに端を求めて分かれると、読み違いが多く遅いので、全部の画素を比べる
+#[inline(always)]
+unsafe fn cover<L: Lanes, const N: usize>(slide: Slide<L::V>, left: i32, rows: i32, turn: i32, (mut wall, across): (*mut u8, usize), fours: *mut Patch<L::V>) -> usize {
+    let Slide { long: [mut long, long_step], short: [mut short, mut short_step], later, near: [mut near, near_y, near_four] } = slide;
+    let places: [L::V; N] = core::array::from_fn(|k| L::add32(L::all32((left + k as i32 * 4) << 16), L::set32([0, 1 << 16, 2 << 16, 3 << 16])));
+    let ahead: [L::V; N] = core::array::from_fn(|k| L::mulf(near_four, L::allf(k as f32)));
+    let mut count = 0;
+    for row in 0..rows {
+        if row == turn {
+            [short, short_step] = later;
+        }
+        for k in 0..N {
+            unsafe {
+                // 左の辺より右で、右の辺より左の画素
+                let inside = L::xor(L::more32(long, places[k]), L::more32(short, places[k]));
+                let wall = wall.add(k * 16);
+                let (here, old) = (L::whole(L::addf(near, ahead[k])), L::load_a(wall));
+                let hit = L::and(inside, L::more32(here, old));
+                L::store_a(wall, L::pick(hit, here, old));
+                // 分かれ道の読み違いを減らすため、いつも書いて、見える組だけ数える
+                let four = fours.add(count);
+                (&raw mut (*four).hit).write(hit);
+                (&raw mut (*four).place).write(row as u32 * 4 + k as u32);
+                count += (L::signs(hit) != 0) as usize;
+            }
+        }
+        (long, short, near) = (L::add32(long, long_step), L::add32(short, short_step), L::addf(near, near_y));
+        wall = unsafe { wall.add(across * 4) };
+    }
+    count
+}
+
+// 小さい三角形。先に奥行きだけを比べ、見える所を wait に足す
+#[inline(always)]
+unsafe fn small<L: Lanes>(batch: &Batch, face: &Face, (base, end): (i32, i32), (stride, across): (usize, usize), (pixels, depths): (*mut u32, *mut u32), wait: &mut Wait<L::V>) {
+    let (whose, dots) = batch.corners(face);
+    let [a, b, c] = dots;
+    let from = (face[1] >> HIGH) as i32;
+    let (top, bottom) = (from.max(base), (from + (face[0] >> ROWS & 63) as i32).min(end));
+    let turn = first(b.y).clamp(top, bottom); // ここから下は、短い辺が替わる
+    let left = (face[2] >> HIGH) as i32 * 4;
+    let (bx, by, cx, cy) = (b.x - a.x, b.y - a.y, c.x - a.x, c.y - a.y);
+    let turned = 16.0 / (bx * cy - cx * by) as f32;
+
+    let (starts, steps) = slopes::<L>(dots, top, turn);
+    let each = |v: L::V| {
+        let (two, last) = (L::low32s(v, v), L::up32s(v, v));
+        [L::low64(two, two), L::up64(two, two), L::low64(last, last)]
+    };
+    let (starts, steps) = (each(starts), each(steps));
+    let all = L::allf;
+    let (wb, wc) = (b.w - a.w, c.w - a.w);
+    let (near_x, near_y) = ((wb * cy as f32 - wc * by as f32) * turned, (wc * bx as f32 - wb * cx as f32) * turned);
+    let own = a.w + near_x * ((left * 16 + 8 - a.x) as f32 / 16.0) + near_y * ((top * 16 + 8 - a.y) as f32 / 16.0);
+    let near = L::addf(all(own), L::mulf(all(near_x), L::setf([0.0, 1.0, 2.0, 3.0])));
+    let slide = Slide { long: [starts[0], steps[0]], short: [starts[1], steps[1]], later: [starts[2], steps[2]], near: [near, all(near_y), all(near_x * 4.0)] };
+    let start = (top - base) as usize;
+    unsafe {
+        let wall = (depths.add(start * across + left as usize).cast::<u8>(), across);
+        let fours = wait.fours.as_mut_ptr().add(wait.count).cast::<Patch<L::V>>();
+        let (rows, turn) = (bottom - top, turn - top);
+        let count = match face[0] >> GROUPS & 3 {
+            0 => cover::<L, 1>(slide, left, rows, turn, wall, fours),
+            1 => cover::<L, 2>(slide, left, rows, turn, wall, fours),
+            2 => cover::<L, 3>(slide, left, rows, turn, wall, fours),
+            _ => cover::<L, 4>(slide, left, rows, turn, wall, fours),
+        };
+        if count == 0 {
+            return;
+        }
+
+        let Tilt { color: [color, color_x, color_y], spot: [spot, spot_x, spot_y], look } = tilt::<L>(batch, face, whose, dots, turned, (left, top));
+        let pixel = pixels.add(start * stride + left as usize).cast::<u8>();
+        for k in 0..count {
+            let four = fours.add(k);
+            let (row, group) = ((*four).place as usize >> 2, (*four).place as usize & 3);
+            let (down, along) = (all(row as f32), all((group * 4) as f32));
+            let at = |own: L::V, x: L::V, y: L::V| L::addf(L::addf(own, L::mulf(y, down)), L::mulf(x, along));
+            let (low, at) = place::<L>(at(color, color_x, color_y), at(spot, spot_x, spot_y), &look);
+            let pixel = pixel.add((row * stride + group * 4) * 4);
+            (&raw mut (*four).low).write(low);
+            (&raw mut (*four).at).write(at);
+            (&raw mut (*four).pixel).write(pixel);
+            (&raw mut (*four).look).write(wait.faces as u32);
+            // 使う模様を、先に読み始める
+            soon(pixel);
+            let index = L::get32(L::pairs16(L::min16(L::shr16::<7>(at), look.limit), look.texels));
+            index.into_iter().for_each(|i| soon(look.above.wrapping_add(i as usize)));
+            soon(look.below.wrapping_add(index[3] as usize));
+        }
+        wait.looks.get_unchecked_mut(wait.faces).write(look);
+        (wait.count, wait.faces) = (wait.count + count, wait.faces + 1);
+    }
+}
+
+// 大きい三角形を塗る。line は、帯の中の行の、画素と奥行きの始まり
 #[inline(always)]
 unsafe fn triangle<L: Lanes>(batch: &Batch, face: &Face, (base, end): (i32, i32), width: i32, line: impl Fn(usize) -> (*mut u32, *mut u32)) {
-    let flat = face[0] & FLAT != 0;
-    let whose = &batch.dots[(face[0] & INDEX) as usize];
-    // 上から順に並べる
-    let (a, b, c) = (whose, &batch.dots[(face[1] & INDEX) as usize], &batch.dots[(face[2] & INDEX) as usize]);
-    let (a, b) = if b.y < a.y { (b, a) } else { (a, b) };
-    let (b, c) = if c.y < b.y { (c, b) } else { (b, c) };
-    let (a, b) = if b.y < a.y { (b, a) } else { (a, b) };
+    let (whose, dots) = batch.corners(face);
+    let [a, b, c] = dots;
     let (top, bottom) = (first(a.y).max(base), first(c.y).min(end));
     if top >= bottom {
         return;
@@ -522,67 +770,29 @@ unsafe fn triangle<L: Lanes>(batch: &Batch, face: &Face, (base, end): (i32, i32)
     let turn = first(b.y).clamp(top, bottom); // ここから下は、短い辺が替わる
     let (bx, by, cx, cy) = (b.x - a.x, b.y - a.y, c.x - a.x, c.y - a.y);
     let area = bx * cy - cx * by; // b が、a と c を結ぶ辺の右にあれば正
-
-    // 辺の、行ごとの横の位置（1/65536 画素）。となりの三角形と同じ式で求めるので、隙間も重なりもできない。
-    // 順に、a から c、a から b、b から c
-    let all = L::allf;
-    let slopes = L::divf(L::small(L::set32([cx, bx, cx - bx, 0])), L::maxf(L::small(L::set32([cy, by, cy - by, 1])), all(1.0)));
-    let from = L::small(L::set32([top * 16 + 8 - a.y, top * 16 + 8 - a.y, turn * 16 + 8 - b.y, 0]));
-    let starts = L::addf(L::small(L::set32([a.x - 8, a.x - 8, b.x - 8, 0])), L::mulf(from, slopes));
-    let starts = L::get32(L::whole(L::mulf(starts, all(4096.0))));
-    let steps = L::get32(L::whole(L::mulf(slopes, all(65536.0))));
+    let (starts, steps) = slopes::<L>(dots, top, turn);
+    let (starts, steps) = (L::get32(starts), L::get32(steps));
     let short = (area > 0) as usize; // 短い辺が右なら 1
     let (mut x, mut step) = ([starts[0] as i32; 2], [steps[0] as i32; 2]);
     (x[short], step[short]) = (starts[1] as i32, steps[1] as i32);
 
-    // 1 画素ごとの、奥行きと色と模様の位置の変わり方
-    let turned = 16.0 / area as f32;
-    let read = |dot: &Dot| unsafe { L::load_a(dot.color.as_ptr().cast()) };
-    let own = read(a);
-    let (first, second) = (L::sub16(read(b), own), L::sub16(read(c), own));
-    let (first, second, own) = if flat { (L::zero(), L::zero(), read(whose)) } else { (first, second, own) };
-    let (kx, ky) = (L::all32((-by) << 16 | cy & 0xFFFF), L::all32(bx << 16 | (-cx) & 0xFFFF));
-    let lean = |pairs: L::V, scale: f32| {
-        let part = |k: L::V| L::mulf(L::small(L::pairs16(pairs, k)), all(turned * scale));
-        (part(kx), part(ky))
-    };
-    let Sheet { texels: picture, wide: width_u, tall: height_v, shrink } = batch.pieces[a.piece as usize].sheet(face[0] >> SHRINK & 3);
-    // 色は 8 ビット、模様の位置は 7 ビットの小数にする
-    let fine = 8.0 / (1 << shrink) as f32;
-    let ((color_x, color_y), (spot_x, spot_y)) = (lean(L::low16(first, second), 2.0), lean(L::up16(first, second), fine));
+    let all = L::allf;
+    let (turned, side) = (16.0 / area as f32, a.x >> 4 & !3);
+    let Tilt { color: [mut color, color_x, color_y], spot: [mut spot, spot_x, spot_y], look } = tilt::<L>(batch, face, whose, dots, turned, (side, top));
+    let (color_four, spot_four) = (L::add16(look.two, look.two), {
+        let one = narrow::<L>(spot_x);
+        let one = L::pack32(one, one);
+        let one = L::low32s(one, one);
+        L::shl16::<2>(L::low64(one, one))
+    });
     let (wb, wc) = (b.w - a.w, c.w - a.w);
-    let (near_x, near_y) = (all((wb * cy as f32 - wc * by as f32) * turned), all((wc * bx as f32 - wb * cx as f32) * turned));
-    // 模様は、三角形の掛かる所の左上（1 点の余裕を持つ）からの位置で読む
-    let corner = |k: usize| (((a.uv[k].min(b.uv[k]).min(c.uv[k]) >> shrink) as i32 - 8) >> 4) - 1;
-    let (u, v) = (corner(0).clamp(0, width_u - 2), corner(1).clamp(0, height_v - 2));
-    let above = unsafe { picture.as_ptr().add((v * width_u + u) as usize) };
-    let below = unsafe { above.add(width_u as usize) };
-    let (limit, texels) = (L::all32((height_v - 2 - v) << 16 | (width_u - 2 - u)), L::all32(width_u << 16 | 1));
-
-    // 一番上の行での、三角形のすぐ近くの画素の値。画面の左端から求めると、細い三角形で桁が足りなくなる
-    let side = a.x >> 4 & !3;
-    let (left, down) = (all((side * 16 + 8 - a.x) as f32 / 16.0), all((top * 16 + 8 - a.y) as f32 / 16.0));
-    let wide = |v: L::V| L::small(L::sar32::<16>(v));
-    let begin = |own: L::V, x: L::V, y: L::V| L::addf(L::addf(own, L::mulf(x, left)), L::mulf(y, down));
-    let mut color = begin(L::addf(L::mulf(wide(L::low16(own, own)), all(2.0)), all(128.0 - 32768.0)), color_x, color_y);
-    let mut spot = begin(L::subf(L::mulf(wide(L::up16(own, own)), all(fine)), L::setf([(u * 128 + 64) as f32, (v * 128 + 64) as f32, 0.0, 0.0])), spot_x, spot_y);
-    let mut near = L::addf(begin(all(a.w), near_x, near_y), L::mulf(near_x, L::setf([0.0, 1.0, 2.0, 3.0])));
-    // 下の 16 ビットだけを残す。細い三角形では、外の画素の値があふれるが、中の画素まで進めれば元に戻る
-    let narrow = |v: L::V| {
-        let v = L::sar32::<16>(L::shl32::<16>(L::whole(v)));
-        L::pack32(v, v)
-    };
-    // 4 画素分に広げた、色（2 画素ずつ）と模様の位置の進み方
-    let one = narrow(color_x);
-    let color_next = L::low64(L::zero(), one);
-    let color_two = L::add16(one, one);
-    let color_four = L::add16(color_two, color_two);
-    let one = narrow(spot_x);
-    let one = L::low32s(one, one);
-    let two = L::add16(one, one);
-    let spot_ramp = L::add16(L::low32s(L::zero(), one), L::low64(L::zero(), two));
-    let spot_four = L::add16(L::low64(two, two), L::low64(two, two));
-    let (near_four, flip, order) = (L::mulf(near_x, all(4.0)), L::all16(i16::MIN), L::order());
+    let (near_x, near_y) = ((wb * cy as f32 - wc * by as f32) * turned, (wc * bx as f32 - wb * cx as f32) * turned);
+    let own = a.w + near_x * ((side * 16 + 8 - a.x) as f32 / 16.0) + near_y * ((top * 16 + 8 - a.y) as f32 / 16.0);
+    let mut near = L::addf(all(own), L::mulf(all(near_x), L::setf([0.0, 1.0, 2.0, 3.0])));
+    let (near_x, near_y, near_four, order) = (all(near_x), all(near_y), all(near_x * 4.0), L::order());
+    // 2 行下で使う模様の場所
+    let [u, v, ..] = L::getf(spot_y).map(|step| libm::roundf(step / 64.0) as isize);
+    let ahead = Some(look.above.wrapping_offset(v * unsafe { look.below.offset_from(look.above) } + u));
 
     for y in top..bottom {
         if y == turn {
@@ -594,23 +804,18 @@ unsafe fn triangle<L: Lanes>(batch: &Batch, face: &Face, (base, end): (i32, i32)
             let mut at_x = from & !3;
             let along = all((at_x - side) as f32);
             let mut w = L::addf(near, L::mulf(near_x, along));
-            let mut low = L::add16(L::xor(narrow(L::addf(color, L::mulf(color_x, along))), flip), color_next);
-            let start = narrow(L::addf(spot, L::mulf(spot_x, along)));
-            let start = L::low32s(start, start);
-            let mut at = L::add16(L::low64(start, start), spot_ramp);
+            let (mut low, mut at) = place::<L>(L::addf(color, L::mulf(color_x, along)), L::addf(spot, L::mulf(spot_x, along)), &look);
             let (pixels, depths) = line((y - base) as usize);
             let mut mask = unsafe { L::load_a(SINCE.0[(from & 3) as usize].as_ptr().cast()) };
             loop {
                 unsafe {
-                    let (pixel, wall) = (pixels.add(at_x as usize).cast::<u8>(), depths.add(at_x as usize).cast::<u8>());
+                    let wall = depths.add(at_x as usize).cast::<u8>();
                     let (here, old) = (L::whole(w), L::load_a(wall));
                     let mask = L::and(mask, L::load_a(UNTIL.0[(to - at_x).min(4) as usize].as_ptr().cast()));
                     let hit = L::and(mask, L::more32(here, old));
                     if L::signs(hit) != 0 {
-                        let texel = L::four(above, below, at, limit, texels, order, None);
-                        let paint = L::pack16(L::high16(L::low8(texel, L::zero()), low), L::high16(L::up8(texel, L::zero()), L::add16(low, color_two)));
                         L::store_a(wall, L::pick(hit, here, old));
-                        L::store_a(pixel, L::pick(hit, paint, L::load_a(pixel)));
+                        dye::<L>(pixels.add(at_x as usize).cast(), hit, (low, at), &look, order, ahead);
                     }
                 }
                 at_x += 4;
@@ -628,100 +833,161 @@ unsafe fn triangle<L: Lanes>(batch: &Batch, face: &Face, (base, end): (i32, i32)
 const GAP: f32 = 0.012; // 後ろの物がこれより（m）離れていれば、輪郭とみなす
 const INSIDE: f32 = 5.0; // 輪郭の色を取る所の、縁からの距離（画素）
 
+// 4 本の辺のうち、すぐ外側に、同じくらいか手前の物がない物。輪郭として描くのは、これだけ
+#[inline(always)]
+unsafe fn bare<L: Lanes>(batch: &Batch, ends: [&[u32; 3]; 4], (base, rows): (i32, i32), width: i32, (depths, across): (*const u32, usize)) -> u32 {
+    let all = L::allf;
+    // 4 つの頂点の（x, y, w, 番号）を、x と y と w に分ける
+    let split = |k: usize| {
+        let [a, b, c, d] = ends.map(|ends| unsafe { L::load_a((&raw const batch.dots[(ends[k] & !FLAT) as usize]).cast()) });
+        let (xy, more, w, last) = (L::low32s(a, b), L::low32s(c, d), L::up32s(a, b), L::up32s(c, d));
+        (L::small(L::low64(xy, more)), L::small(L::up64(xy, more)), L::low64(w, last))
+    };
+    let ((ax, ay, aw), (bx, by, bw)) = (split(0), split(1));
+    let (dx, dy) = (L::subf(bx, ax), L::subf(by, ay));
+    let long = L::sqrtf(L::addf(L::mulf(dx, dx), L::mulf(dy, dy)));
+    // 調べるのは、1.2 画素外側
+    let out = L::divf(all(1.2 * 16.0), L::maxf(long, all(0.5)));
+    let mean = L::mulf(L::addf(aw, bw), all(0.5));
+    let limit = L::divf(mean, L::addf(all(1.0), L::mulf(mean, all(GAP / DEPTH))));
+    let (most, turn) = (L::pack32(L::all32(width - 1), L::all32(rows - 1)), L::all32((across as i32) << 16 | 1));
+    let beyond = |t: L::V| {
+        let x = L::addf(L::addf(ax, L::mulf(dx, t)), L::mulf(dy, out));
+        let y = L::subf(L::addf(ay, L::mulf(dy, t)), L::mulf(dx, out));
+        let [x, y] = [x, y].map(|v| L::whole(L::mulf(v, all(1.0 / 16.0))));
+        let xy = L::max16(L::min16(L::pack32(x, L::sub32(y, L::all32(base))), most), L::zero());
+        let index = L::get32(L::pairs16(L::low16(xy, L::up64(xy, xy)), turn));
+        L::moref(limit, L::small(L::set32(index.map(|i| unsafe { *depths.add(i as usize) as i32 }))))
+    };
+    // 短い辺は真ん中の 1 か所で、長い辺は両端に近い 2 か所で調べる
+    let shift = L::and(L::moref(long, all(5.99 * 16.0)), all(0.3));
+    let open = L::or(beyond(L::subf(all(0.5), shift)), beyond(L::addf(all(0.5), shift)));
+    L::signs(L::and(open, L::moref(long, all(0.05 * 16.0))))
+}
+
 // 輪郭の辺を、まわりになじませる。辺が画素を横切る割合だけ、外側の画素には縁の色を、内側の画素には外の色を混ぜる。
 // 三角形は、a から b へ進む向きの右にある
 #[inline(always)]
-unsafe fn edge<L: Lanes>(batch: &Batch, ends: &[u32; 3], (base, end): (i32, i32), width: i32, line: impl Fn(usize) -> (*mut u32, *mut u32)) {
-    let (a, b) = (&batch.dots[(ends[0] & !FLAT) as usize], &batch.dots[ends[1] as usize]);
+unsafe fn edge<L: Lanes>(batch: &Batch, ends: &[u32; 3], (base, end): (i32, i32), width: i32, (stride, across): (usize, usize), (pixels, depths): (*mut u32, *const u32)) {
+    let [a, b, c] = [ends[0] & !FLAT, ends[1], ends[2]].map(|i| &batch.dots[i as usize]);
     let place = |v: i32| v as f32 / 16.0;
     let (ax, ay, dx, dy) = (place(a.x), place(a.y), place(b.x - a.x), place(b.y - a.y));
     let long = libm::sqrtf(dx * dx + dy * dy);
-    if long < 0.05 {
-        return;
-    }
     let (tx, ty) = (dx / long, dy / long);
-    // 辺のすぐ外側に、同じくらいか手前の物があれば、輪郭ではない
-    let mean = (a.w + b.w) * 0.5;
-    let gap = 1.0 / (1.0 + GAP / DEPTH * mean);
-    let beyond = |t: f32| {
-        let (x, y) = ((ax + dx * t + ty * 1.2) as i32, (ay + dy * t - tx * 1.2) as i32);
-        let wall = unsafe { *line((y.clamp(base, end - 1) - base) as usize).1.add(x.clamp(0, width - 1) as usize) };
-        (wall as f32) < mean * gap
-    };
-    if if long < 6.0 { !beyond(0.5) } else { !beyond(0.2) && !beyond(0.8) } {
-        return;
-    }
     let piece = &batch.pieces[a.piece as usize];
     let dark = if ends[0] & FLAT != 0 { 0.0 } else { piece.line };
-    let Sheet { texels: picture, wide, tall, .. } = piece.sheet(0);
+    let all = L::allf;
+
     // 両端の色の平均。髪の束の縁には、模様に濃い影が描いてあることが多く、そのまま取ると黒い線になるので、少し面の内側の色を取る
-    let c = &batch.dots[ends[2] as usize];
     let tall_face = ((place(c.x) - ax) * ty - (place(c.y) - ay) * tx).abs();
     let inside = (INSIDE / tall_face.max(1.0)).min(0.35);
-    let mut color = piece.code;
-    for shift in [0, 8, 16] {
-        let sum: u32 = [a, b].iter().map(|dot| {
-            let at = |k: usize| (dot.uv[k] as f32 + (c.uv[k] as f32 - dot.uv[k] as f32) * inside) as i32 >> 4;
-            let (u, v) = (at(0).clamp(0, wide - 1), at(1).clamp(0, tall - 1));
-            (picture[(v * wide + u) as usize] >> shift & 255) * dot.color[shift as usize / 8] as u32
-        }).sum();
-        color |= ((sum as f32 * (1.0 - dark) / (2.0 * 255.0 * 128.0)) as u32).min(255) << shift;
-    }
-    let all = L::allf;
-    let (zero, one, color) = (L::zero(), all(1.0), L::all32(color as i32));
+    let Sheet { texels, wide, tall, .. } = piece.sheet(0);
+    let color = unsafe {
+        let (a_uv, b_uv, c_uv) = (L::load8(a.uv.as_ptr().cast()), L::load8(b.uv.as_ptr().cast()), L::load8(c.uv.as_ptr().cast()));
+        let uv = L::low32s(a_uv, b_uv);
+        let uv = L::add16(uv, L::mulr16(L::sub16(L::low32s(c_uv, c_uv), uv), L::all16((inside * 32768.0) as i16)));
+        let spot = L::max16(L::min16(L::sar16::<4>(uv), L::all32((tall - 1) << 16 | (wide - 1))), L::zero());
+        let index = L::get32(L::pairs16(spot, L::all32(wide << 16 | 1)));
+        let [first, second] = [index[0], index[1]].map(|i| texels[i as usize]);
+        let paint = L::low8(L::set32([first as i32, second as i32, 0, 0]), L::zero());
+        let (one, two) = (L::load8(a.color.as_ptr().cast()), L::load8(b.color.as_ptr().cast()));
+        let sum = L::pairs16(L::low16(paint, L::up64(paint, paint)), L::low16(one, two));
+        let mean = L::whole(L::mulf(L::small(sum), all((1.0 - dark) / (2.0 * 255.0 * 128.0))));
+        let mean = L::pack32(mean, mean);
+        L::all32((L::low32(L::pack16(mean, mean)) & 0xFF_FFFF | piece.code) as i32)
+    };
+
     let reach = 0.5 + dark * 0.5; // 近くの物では、線の分だけ太くする
     // 内側の画素から見て、外の画素がある向き（縦か横の、近い方）
     let (ox, oy) = if ty.abs() > tx.abs() { (if ty > 0.0 { 1 } else { -1 }, 0) } else { (0, if tx > 0.0 { -1 } else { 1 }) };
     let (top, bottom) = (((ay.min(ay + dy) - reach).max(0.0) as i32).max(base), ((ay.max(ay + dy) + reach).max(0.0) as i32 + 1).min(end));
-    let (left, right) = (ax.min(ax + dx) - reach, ax.max(ax + dx) + reach);
-    // 行ごとの、線に近い所。横に寝た線では、全部を調べる
+    let (left, right) = ((ax.min(ax + dx) - reach).max(0.0) as i32 & !3, ((ax.max(ax + dx) + reach).max(0.0) as i32 + 4 & !3).min(width));
+    if top >= bottom || left >= right {
+        return;
+    }
+    // 1 行で調べる 4 画素の組の数。長い辺では、行ごとに、辺に近い所だけにする
+    let whole = (right - left) / 4;
     let (lean, side) = if ty.abs() > 0.2 { (dx / dy, reach / ty.abs()) } else { (0.0, 1e6) };
-    let ramp = L::setf([0.5, 1.5, 2.5, 3.5]);
-    let deeper = (b.w - a.w) / long;
-    for y in top..bottom {
-        let py = y as f32 + 0.5 - ay;
-        let middle = ax + py * lean;
-        let (left, right) = (left.max(middle - side), right.min(middle + side));
-        let (pixels, depths) = line((y - base) as usize);
-        // 帯の外の画素は読めないので、代わりに自分自身を見る。外の画素がなければ、下の奥行きの比べで外れて、内側の画素には混ぜない
-        let beside = |x: i32, step: i32| {
-            let (nx, ny) = (x + ox * step, y + oy * step);
-            let inside = nx >= 0 && nx + 4 <= width && (base..end).contains(&ny);
-            let (pixels, depths) = if inside { line((ny - base) as usize) } else { (pixels, depths) };
-            let at = if inside { nx } else { x } as usize;
-            unsafe { (pixels.add(at).cast::<u8>(), depths.add(at).cast::<u8>()) }
-        };
-        let (left, right) = ((left.max(0.0) as i32) & !3, (right.max(0.0) as i32 + 1).min(width));
-        for x in (left..right).step_by(4) {
-            let px = L::addf(all(x as f32 - ax), ramp);
-            let along = L::addf(L::mulf(px, all(tx)), all(py * ty));
-            let far = L::subf(L::mulf(px, all(ty)), all(py * tx));
-            let far = L::maxf(far, L::subf(zero, far));
-            // 辺のうち、この画素の幅に入る長さ。短い辺が続く所でも、足して 1 を越えない
-            let within = L::subf(L::minf(L::addf(along, all(0.5)), all(long)), L::maxf(L::subf(along, all(0.5)), zero));
-            let within = L::maxf(within, zero);
-            let out = L::mulf(L::subf(all(reach), far), within);
-            if L::signs(L::moref(out, zero)) == 0 {
-                continue;
+    let few = libm::ceilf(side * 0.5).min(1e6) as i32 + 1;
+    let groups = whole.min(few);
+    // 辺の真ん中から、辺に沿った位置と、辺からの離れ方
+    let (half, ramp) = (long * 0.5, L::setf([0.5, 1.5, 2.5, 3.5]));
+    let start = |x: f32, y: f32, across: f32, down: f32| L::addf(L::mulf(ramp, all(across)), all((x - ax) * across + (y - ay) * down));
+    let first_y = top as f32 + 0.5;
+    let mut row_along = L::subf(start(left as f32, first_y, tx, ty), all(half));
+    let mut row_far = start(left as f32, first_y, ty, -tx);
+    let (along_four, far_four, along_down, far_down) = (all(tx * 4.0), all(ty * 4.0), all(ty), all(-tx));
+    let (zero, point) = (L::zero(), all(0.5));
+    let (near_reach, near_half, bits) = (all(reach), all(half + 0.5), L::all32(i32::MAX));
+    // 辺の奥行き。これより GAP だけ奥にある物は、後ろの物
+    let gap = 1.0 / (1.0 + GAP / DEPTH * (a.w + b.w) * 0.5);
+    let (near, deeper) = (all((a.w + b.w) * 0.5 * gap), all((b.w - a.w) / long * gap));
+    let half = all(half);
+
+    // となりの画素の場所。帯の外の画素は読めないので、代わりに自分自身を見る。外の画素がなければ、下の奥行きの比べで外れて、内側の画素には混ぜない
+    let step = [ox as isize + oy as isize * stride as isize, ox as isize + oy as isize * across as isize];
+    let inside = top > base && bottom < end && left > 0 && right < width;
+
+    let mut marks = [const { MaybeUninit::<Mark<L::V>>::uninit() }; MARKS];
+    let mut y = top;
+    while y < bottom {
+        // 掛かる組を集める。分かれ道の読み違いを減らすため、いつも書いて、掛かる組だけ数える
+        let mut count = 0;
+        while y < bottom && count + groups as usize <= MARKS {
+            let (mut x, mut along, mut far) = (left, row_along, row_far);
+            let row = (y - base) as u32;
+            if groups < whole {
+                let near = ax + (y as f32 + 0.5 - ay) * lean - side;
+                x = (near.max(0.0) as i32 & !3).clamp(left, right - groups * 4);
+                let moved = (x - left) as f32;
+                (along, far) = (L::addf(along, all(moved * tx)), L::addf(far, all(moved * ty)));
             }
-            let inner = L::mulf(L::subf(all(0.5), far), within);
-            unsafe {
-                let (to, wall) = (pixels.add(x as usize).cast::<u8>(), depths.add(x as usize).cast::<u8>());
-                let ((outer, outer_wall), (_, inner_wall)) = (beside(x, 1), beside(x, -1));
-                let near = L::mulf(L::addf(all(a.w), L::mulf(along, all(deeper))), all(gap));
-                let open = |wall: *const u8| L::moref(near, L::small(L::load(wall)));
-                // 1 画素の幅しかない細い束は、内側から削ると点線に見えるので、もう 1 つ内側まで物がある所だけ混ぜる
-                let edge = L::without(open(outer_wall), open(inner_wall));
-                let open = open(wall);
-                let part = L::minf(L::maxf(L::pick(open, out, L::and(inner, edge)), zero), one);
-                if L::signs(L::moref(part, zero)) == 0 {
-                    continue;
+            for k in 0..groups {
+                unsafe {
+                    let hit = L::and(L::moref(near_reach, L::and(far, bits)), L::moref(near_half, L::and(along, bits)));
+                    marks.get_unchecked_mut(count).write(Mark { along, far, x: (x + k * 4) as u32, row });
+                    count += (L::signs(hit) != 0) as usize;
                 }
-                let other = L::pick(open, color, L::load(outer));
+                (along, far) = (L::addf(along, along_four), L::addf(far, far_four));
+            }
+            (row_along, row_far) = (L::addf(row_along, along_down), L::addf(row_far, far_down));
+            y += 1;
+        }
+        for mark in &marks[..count] {
+            unsafe {
+                let Mark { along, far, x, row } = mark.assume_init();
+                let (to, wall) = (pixels.add(row as usize * stride + x as usize), depths.add(row as usize * across + x as usize));
+                let (mut outer, mut inner) = (step, step[1]);
+                if !inside {
+                    let there = |step: i32| (0..=width - 4).contains(&(x as i32 + ox * step)) && (0..end - base).contains(&(row as i32 + oy * step));
+                    (outer, inner) = (outer.map(|step| step * there(1) as isize), inner * there(-1) as isize);
+                }
+                let (away, slip) = (L::and(far, bits), L::and(along, bits));
+                // 辺のうち、この画素の幅に入る長さ。短い辺が続く所でも、足して 1 を越えない
+                let within = L::maxf(L::addf(L::minf(half, L::addf(slip, point)), L::minf(half, L::subf(point, slip))), zero);
+                let near = L::whole(L::addf(near, L::mulf(along, deeper)));
+                let open = |step: isize| L::more32(near, L::load(wall.offset(step).cast()));
+                // 1 画素の幅しかない細い束は、内側から削ると点線に見えるので、もう 1 つ内側まで物がある所だけ混ぜる
+                let rim = L::without(open(outer[1]), open(-inner));
+                let open = L::more32(near, L::load_a(wall.cast()));
+                let part = L::mulf(L::subf(L::pick(open, near_reach, point), away), within);
+                let part = L::and(L::maxf(part, zero), L::or(open, rim));
+                let other = L::pick(open, color, L::load(to.offset(outer[0]).cast()));
                 let part = L::whole(L::mulf(part, all(256.0)));
                 let part = L::or(part, L::shl32::<16>(part));
-                L::store_a(to, L::mix(L::load_a(to), other, L::low32s(part, part), L::up32s(part, part)));
+                L::store_a(to.cast(), L::mix(L::load_a(to.cast()), other, L::low32s(part, part), L::up32s(part, part)));
             }
         }
     }
+}
+
+const MARKS: usize = 512; // 一度に集める数。画面の幅が 2048 画素でも、1 行分が入る
+
+// 輪郭の辺に掛かる、4 画素の組
+#[derive(Clone, Copy)]
+struct Mark<V> {
+    along: V, // 辺の真ん中から、辺に沿った位置（画素）
+    far: V,   // 辺からの離れ方
+    x: u32,
+    row: u32, // 帯の中の行
 }
