@@ -363,8 +363,8 @@ impl Job for Tone<'_> {
     fn run<L: Lanes>(self) {
         let Tone { post, top, width, height, stride, pixels } = self;
         let (across, down) = post.size;
-        let Glows { cells, places, quads, .. } = &post.glows;
-        assert!(width % 4 == 0 && width <= across * CELL && post.across.len() >= width && cells.len() >= across * down * 4 && places.len() == (across + 1) * (down + 1));
+        let Glows { cells, places, .. } = &post.glows;
+        assert!(width % 4 == 0 && width <= across * CELL && post.across.len() == width && cells.len() >= across * down * 4 && places.len() == (across + 1) * (down + 1));
         // 曲線の係数を、10 ビットの小数で持つ。最後の 2 は、8 ビットに直すときの四捨五入
         let all = |v: [f32; 3]| {
             let [blue, green, red] = v.map(|v| (v * 1024.0 + if v < 0.0 { -0.5 } else { 0.5 }) as i16 as u16 as i32);
@@ -372,90 +372,115 @@ impl Job for Tone<'_> {
         };
         let curve = CURVE.map(|c| all(LIFT.map(|lift| -c * (1.0 - lift))));
         let white = all([1.0 + 2.0 / 1024.0; 3]);
-        let one = L::all16(32767);
-        let (grain, seed) = (&post.grain[..], post.seed);
-        for (i, line) in pixels.chunks_mut(stride).enumerate() {
-            let y = top + i;
-            if y >= height {
-                break;
+        let film = Film::<L> { curve, white, one: L::all16(32767) };
+        // 明るさに掛ける割合と、にじみと霞は、縦にはゆっくりとしか変わらないので、2 行ずつ同じ値で塗る
+        for (i, pair) in pixels.chunks_mut(stride * 2).enumerate() {
+            let y = top + i * 2;
+            if y + 1 < height {
+                film.rows::<2>(post, y, height, pair, stride);
+            } else if y < height {
+                film.rows::<1>(post, y, height, pair, stride);
             }
-            let line = line[..width].as_mut_ptr();
-            let dim = L::all16((dim(post.look.corner, y, height as f32) * 65535.0) as u16 as i16);
-            // 粒子の模様は、1 枚ごとに違う所から始める
-            let noise = grain[((y + (seed >> 8) as usize) % GRAIN) * GRAIN * 2 + (seed >> 20) as usize % (GRAIN / 4) * 4..][..GRAIN].as_ptr();
-            // 升の真ん中 4 つを角とする四角の行と、その中での位置
-            let row = (y + CELL / 2) / CELL;
-            let part = L::all16((((y + CELL / 2) % CELL * 2 + 1) * 16384 / CELL) as i16);
-            let (above, below) = (cells[row.saturating_sub(1) * across * 4..][..across * 4].as_ptr(), cells[row.min(down - 1) * across * 4..][..across * 4].as_ptr());
-            unsafe {
-                let lerp = |a: *const u8, b: *const u8| {
-                    let (a, b) = (L::load_a(a), L::load_a(b));
-                    L::add16(a, L::mulr16(L::sub16(b, a), part))
-                };
-                // 2 画素ずつの 2 組を、そろえて進める
-                let both = |f: &dyn Fn(usize) -> L::V| L::abreast([f(0), f(1)]);
-                let group = |x: usize, p: L::V, rise: [L::V; 2], bend: [L::V; 2]| {
-                    let noise = L::load_a(noise.add(x % GRAIN).cast());
-                    let scale = L::high16(L::load_a(post.across.as_ptr().add(x).cast()), dim);
-                    let v = [L::low8(noise, p), L::up8(noise, p)];
-                    let t = both(&|k| L::subs16(one, L::high16(v[k], scale)));
-                    let part = both(&|k| L::sub16(rise[k], L::mulr16(bend[k], t[k])));
-                    let t = both(&|k| L::add16(t[k], L::mulr16(t[k], part[k])));
-                    let mut sum = [curve[3]; 2];
-                    for c in [curve[2], curve[1], curve[0], white] {
-                        sum = both(&|k| L::add16(L::mulr16(sum[k], t[k]), c));
-                    }
-                    L::store_a(line.add(x).cast(), L::pack16(L::sar16::<2>(sum[0]), L::sar16::<2>(sum[1])));
-                };
-                // 四角の左端の値と右端の値を、直線でつなぐ。rise と bend それぞれの、2 画素ずつの値と、その進み方
-                let ramp = |left: L::V, right: L::V| {
-                    let step = L::sar16::<4>(L::sub16(right, left));
-                    let first = L::add16(left, L::sar16::<1>(step));
-                    let (second, two) = (L::add16(first, step), L::add16(step, step));
-                    [(L::low64(first, second), L::low64(two, two)), (L::up64(first, second), L::up64(two, two))]
-                };
-                let plain = |from: usize, to: usize, left: L::V, right: L::V| {
-                    let [(mut rise, up), (mut bend, by)] = ramp(left, right);
+        }
+    }
+}
+
+// 明るさの曲線。t から白までの係数
+struct Film<L: Lanes> {
+    curve: [L::V; 4],
+    white: L::V,
+    one: L::V,
+}
+
+impl<L: Lanes> Film<L> {
+    // 4 画素 p に粒子 noise を足して、画面の色に直す。rise と bend は、2 画素ずつの値
+    #[inline(always)]
+    fn four(&self, p: L::V, noise: L::V, scale: L::V, rise: [L::V; 2], bend: [L::V; 2]) -> L::V {
+        // 2 画素ずつの 2 組を、そろえて進める
+        let both = |f: &dyn Fn(usize) -> L::V| L::abreast([f(0), f(1)]);
+        let v = [L::low8(noise, p), L::up8(noise, p)];
+        let t = both(&|k| L::subs16(self.one, L::high16(v[k], scale)));
+        let part = both(&|k| L::sub16(rise[k], L::mulr16(bend[k], t[k])));
+        let t = both(&|k| L::add16(t[k], L::mulr16(t[k], part[k])));
+        let mut sum = [self.curve[3]; 2];
+        for c in [self.curve[2], self.curve[1], self.curve[0], self.white] {
+            sum = both(&|k| L::add16(L::mulr16(sum[k], t[k]), c));
+        }
+        L::pack16(L::sar16::<2>(sum[0]), L::sar16::<2>(sum[1]))
+    }
+
+    // y から N 行を塗る
+    #[inline(always)]
+    fn rows<const N: usize>(&self, post: &Post, y: usize, height: usize, pixels: &mut [u32], stride: usize) {
+        let ((across, down), width) = (post.size, post.across.len());
+        let Glows { cells, places, quads, .. } = &post.glows;
+        assert!(pixels.len() >= (N - 1) * stride + width && stride >= width);
+        let lines: [*mut u32; N] = core::array::from_fn(|k| pixels[k * stride..].as_mut_ptr());
+        // 粒子の模様は、1 枚ごとに違う所から始める
+        let noise: [*const u32; N] = core::array::from_fn(|k| {
+            post.grain[((y + k + (post.seed >> 8) as usize) % GRAIN) * GRAIN * 2 + (post.seed >> 20) as usize % (GRAIN / 4) * 4..][..GRAIN].as_ptr()
+        });
+        let dim = (dim(post.look.corner, y, height as f32) + dim(post.look.corner, y + N - 1, height as f32)) * 0.5;
+        let [dim, one] = L::abreast([L::all16((dim * 65535.0) as u16 as i16), self.one]);
+        let scales = post.across.as_ptr();
+        // 升の真ん中 4 つを角とする四角の行と、その中での位置
+        let row = (y + CELL / 2) / CELL;
+        let part = L::all16((((y + CELL / 2) % CELL * 2 + N) * 16384 / CELL) as i16);
+        let (above, below) = (cells[row.saturating_sub(1) * across * 4..][..across * 4].as_ptr(), cells[row.min(down - 1) * across * 4..][..across * 4].as_ptr());
+        unsafe {
+            let lerp = |a: *const u8, b: *const u8| {
+                let (a, b) = (L::load_a(a), L::load_a(b));
+                L::add16(a, L::mulr16(L::sub16(b, a), part))
+            };
+            // 四角の左端の値と右端の値を、直線でつなぐ。rise と bend それぞれの、2 画素ずつの値と、その進み方
+            let ramp = |left: L::V, right: L::V| {
+                let step = L::sar16::<4>(L::sub16(right, left));
+                let first = L::add16(left, L::sar16::<1>(step));
+                let (second, two) = (L::add16(first, step), L::add16(step, step));
+                [(L::low64(first, second), L::low64(two, two)), (L::up64(first, second), L::up64(two, two))]
+            };
+            let cell = |i: usize| lerp(above.add(i * 4).cast(), below.add(i * 4).cast());
+            let mut left = cell(0);
+            for (i, place) in places[row * (across + 1)..][..across + 1].iter().enumerate() {
+                let right = if i < across { cell(i) } else { left };
+                let (from, to) = ((i * CELL).saturating_sub(CELL / 2), (i * CELL + CELL / 2).min(width));
+                let quad = (*place != 0).then(|| &quads[*place as usize - 1]);
+                let side = |corners: &[[i16; 8]; 4], k: usize| lerp(corners[k].as_ptr().cast(), corners[k + 2].as_ptr().cast());
+                let (a, b) = quad.map_or((left, right), |quad| (side(&quad.near, 0), side(&quad.near, 1)));
+                let [(mut rise, up), (mut bend, by)] = ramp(a, b);
+                if let Some(quad) = quad.filter(|quad| quad.far != quad.low) {
+                    let [(mut rise_more, up_more), (mut bend_more, by_more)] = ramp(side(&quad.more, 0), side(&quad.more, 1));
+                    let (low, wide, curve) = (L::all16(quad.low as i16), L::all16(32767 / (quad.far - quad.low) as i16), L::all16(quad.curve));
                     for x in (from..to).step_by(4) {
+                        let scale = L::high16(L::load_a(scales.add(x).cast()), dim);
+                        for k in 0..N {
+                            let p = L::load_a(lines[k].add(x).cast());
+                            // 画素ごとの、一番手前から一番奥までの間での位置
+                            let code = L::shr32::<24>(p);
+                            let u = L::mul16(L::subs16(L::or(code, L::shl32::<16>(code)), low), wide);
+                            let u = L::add16(u, L::mulr16(L::mulr16(u, curve), L::sub16(u, one)));
+                            let (first, second) = (L::low32s(u, u), L::up32s(u, u));
+                            let toward = |near: L::V, more: L::V, up: L::V, up_more: L::V| {
+                                [L::add16(near, L::mulr16(more, first)), L::add16(L::add16(near, up), L::mulr16(L::add16(more, up_more), second))]
+                            };
+                            let out = self.four(p, L::load_a(noise[k].add(x % GRAIN).cast()), scale, toward(rise, rise_more, up, up_more), toward(bend, bend_more, by, by_more));
+                            L::store_a(lines[k].add(x).cast(), out);
+                        }
+                        (rise, rise_more) = (L::add16(rise, L::add16(up, up)), L::add16(rise_more, L::add16(up_more, up_more)));
+                        (bend, bend_more) = (L::add16(bend, L::add16(by, by)), L::add16(bend_more, L::add16(by_more, by_more)));
+                    }
+                } else {
+                    for x in (from..to).step_by(4) {
+                        let scale = L::high16(L::load_a(scales.add(x).cast()), dim);
                         let (next, more) = (L::add16(rise, up), L::add16(bend, by));
-                        group(x, L::load_a(line.add(x).cast()), [rise, next], [bend, more]);
+                        for k in 0..N {
+                            let p = L::load_a(lines[k].add(x).cast());
+                            L::store_a(lines[k].add(x).cast(), self.four(p, L::load_a(noise[k].add(x % GRAIN).cast()), scale, [rise, next], [bend, more]));
+                        }
                         (rise, bend) = (L::add16(next, up), L::add16(more, by));
                     }
-                };
-                let cell = |i: usize| lerp(above.add(i * 4).cast(), below.add(i * 4).cast());
-                let mut left = cell(0);
-                for (i, place) in places[row * (across + 1)..][..across + 1].iter().enumerate() {
-                    let right = if i < across { cell(i) } else { left };
-                    let (from, to) = ((i * CELL).saturating_sub(CELL / 2), (i * CELL + CELL / 2).min(width));
-                    if *place == 0 {
-                        plain(from, to, left, right);
-                    } else {
-                        let quad = &quads[*place as usize - 1];
-                        let side = |corners: &[[i16; 8]; 4], k: usize| lerp(corners[k].as_ptr().cast(), corners[k + 2].as_ptr().cast());
-                        let (a, b) = (side(&quad.near, 0), side(&quad.near, 1));
-                        if quad.far == quad.low {
-                            plain(from, to, a, b);
-                        } else {
-                            let ([(mut rise, up), (mut bend, by)], [(mut rise_more, up_more), (mut bend_more, by_more)]) = (ramp(a, b), ramp(side(&quad.more, 0), side(&quad.more, 1)));
-                            let (low, scale, curve) = (L::all16(quad.low as i16), L::all16(32767 / (quad.far - quad.low) as i16), L::all16(quad.curve));
-                            for x in (from..to).step_by(4) {
-                                let p = L::load_a(line.add(x).cast());
-                                // 画素ごとの、一番手前から一番奥までの間での位置
-                                let code = L::shr32::<24>(p);
-                                let u = L::mul16(L::subs16(L::or(code, L::shl32::<16>(code)), low), scale);
-                                let u = L::add16(u, L::mulr16(L::mulr16(u, curve), L::sub16(u, one)));
-                                let (first, second) = (L::low32s(u, u), L::up32s(u, u));
-                                let toward = |near: L::V, more: L::V, up: L::V, up_more: L::V| {
-                                    [L::add16(near, L::mulr16(more, first)), L::add16(L::add16(near, up), L::mulr16(L::add16(more, up_more), second))]
-                                };
-                                group(x, p, toward(rise, rise_more, up, up_more), toward(bend, bend_more, by, by_more));
-                                (rise, rise_more) = (L::add16(rise, L::add16(up, up)), L::add16(rise_more, L::add16(up_more, up_more)));
-                                (bend, bend_more) = (L::add16(bend, L::add16(by, by)), L::add16(bend_more, L::add16(by_more, by_more)));
-                            }
-                        }
-                    }
-                    left = right;
                 }
+                left = right;
             }
         }
     }
