@@ -34,6 +34,8 @@ struct File {
     #[serde(default)]
     light: BTreeMap<String, f32>, // このマップでだけ、光る強さを変える材質
     solids: Vec<serde_json::Value>, // 何番目が間違っているかを言えるように、後で 1 つずつ読む
+    #[serde(default)]
+    decor: Vec<serde_json::Value>, // 見えるだけの飾り。書き方は solids と同じで、当たり判定はない
 }
 
 #[derive(Deserialize)]
@@ -190,8 +192,9 @@ fn sixteen() -> usize {
 #[derive(Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct Material {
-    pub size: usize,         // 使うときの一辺の画素数
+    pub size: usize,         // 使うときの、長い方の辺の画素数
     pub meters: Option<f32>, // 模様 1 枚が何 m か。なければ、面 1 つに 1 枚をぴったり貼る
+    pub tall: Option<f32>,   // 模様 1 枚の縦が何 m か。なければ、横（meters）と同じ
     pub bump: f32,           // 凹凸の強さ
     pub edge_tile: Option<String>, // 端をなじませる下地。半分の周期で2回繰り返す
     #[serde(default)]
@@ -237,6 +240,9 @@ pub fn materials(path: &Path) -> Result<Materials, String> {
     for (name, m) in &list {
         if !m.size.is_power_of_two() || m.size > 2048 || m.meters.is_some_and(|v| v <= 0.0) {
             return Err(format!("{}: {name}: size は 2048 までの 2 の累乗、meters は正の数で書きます", path.display()));
+        }
+        if m.tall.is_some_and(|v| v <= 0.0 || m.meters.is_none() || m.edge_tile.is_some()) {
+            return Err(format!("{}: {name}: tall は、meters のある材質に、正の数で書きます。edge_tile とは一緒に使えません", path.display()));
         }
         if let Some(tile) = &m.edge_tile {
             let base = list.get(tile).ok_or_else(|| format!("{name}: 下地 {tile} がありません"))?;
@@ -288,10 +294,16 @@ fn build(file: File, materials: &Materials) -> Result<Level, String> {
     for area in &file.areas {
         level.areas.push(ordered(area.min, area.max).map_err(|e| format!("areas の {}: {e}", area.name))?);
     }
-    for (i, value) in file.solids.into_iter().enumerate() {
-        let text = value.to_string();
-        let shape = serde_json::from_value(value).map_err(|e| e.to_string());
-        shape.and_then(|shape| add(&mut level, shape)).map_err(|e| format!("solids[{i}]: {e}\n  {text}"))?;
+    for (list, values) in [("solids", file.solids), ("decor", file.decor)] {
+        let before = level.solids.len();
+        for (i, value) in values.into_iter().enumerate() {
+            let text = value.to_string();
+            let shape = serde_json::from_value(value).map_err(|e| e.to_string());
+            shape.and_then(|shape| add(&mut level, shape)).map_err(|e| format!("{list}[{i}]: {e}\n  {text}"))?;
+        }
+        if list == "decor" {
+            level.loose += level.solids.len() - before;
+        }
     }
     if let Some(part) = level.parts.iter().find(|part| part.face.width.max(part.face.height) > MAX_LENGTH) {
         return Err(format!("solids の中に、{MAX_LENGTH} m を超える面があります: {:?}", part.face.points));
@@ -469,8 +481,9 @@ mod tests {
                 "spawns": {{"attack": [{{"at": [1, 0, 1], "yaw": 0}}], "defend": []}}, "solids": [{solids}]}}"#
         );
         let materials = [
-            ("wall".to_string(), Material { size: 256, meters: Some(2.0), bump: 1.0, edge_tile: None, grain: Grain::None, gloss: 0.0, light: 0.0, picture: None }),
-            ("panel".to_string(), Material { size: 256, meters: None, bump: 0.0, edge_tile: None, grain: Grain::None, gloss: 0.0, light: 0.0, picture: None }),
+            ("wall".to_string(), Material { size: 256, meters: Some(2.0), tall: None, bump: 1.0, edge_tile: None, grain: Grain::None, gloss: 0.0, light: 0.0, picture: None }),
+            ("panel".to_string(), Material { size: 256, meters: None, tall: None, bump: 0.0, edge_tile: None, grain: Grain::None, gloss: 0.0, light: 0.0, picture: None }),
+            ("poster".to_string(), Material { size: 1024, meters: Some(8.0), tall: Some(2.0), bump: 0.0, edge_tile: None, grain: Grain::None, gloss: 0.0, light: 0.0, picture: None }),
         ].into();
         build(serde_json::from_str(&text).map_err(|e| e.to_string())?, &materials)
     }
@@ -494,6 +507,17 @@ mod tests {
             }
             assert_eq!(panels, 1);
         }
+    }
+
+    // 横長の絵は、横と縦の長さのとおりに貼って、画素の数も横長にする。飾り（decor）には、当たり判定がない
+    #[test]
+    fn wide_pictures_and_decor() {
+        let map = level(r#"{"type": "box", "material": "poster", "min": [0, 0, 0], "max": [9, 3, 1]}],
+            "decor": [{"type": "box", "material": "wall", "min": [3, 3, 0], "max": [4, 4, 1]}"#).unwrap();
+        assert_eq!((map.solids.len(), map.firm().len()), (2, 1));
+        let front = &map.parts.iter().find(|part| part.face.normal.z < -0.9).unwrap().face;
+        assert_eq!((front.uv[1], front.uv[3]), (0.125, 0.5));
+        assert_eq!(map.shape(front.texture, 1024), (1024, 256));
     }
 
     #[test]

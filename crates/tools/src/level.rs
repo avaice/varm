@@ -161,7 +161,7 @@ impl Level {
         self.materials.get(&self.used[material])
     }
 
-    // 長い方が size 画素の模様の、横と縦の画素の数。横長や縦長の面に引き伸ばして貼る絵は、細かくなりすぎる方を減らし、
+    // 長い方が size 画素の模様の、横と縦の画素の数。横長や縦長の絵と、面に引き伸ばして貼る絵は、細かくなりすぎる方を減らし、
     // 一番広い面の上で、縦横の細かさをそろえる。看板の箱の上と下のように、横を向いた面のついでに貼った面では決めない
     pub fn shape(&self, material: usize, size: usize) -> (usize, usize) {
         let faces = self.parts.iter().map(|part| &part.face).filter(|face| face.texture == material);
@@ -179,7 +179,8 @@ impl Level {
         let (mut min, mut max) = (v3(1e9, 1e9, 1e9), v3(-1e9, -1e9, -1e9));
         for (index, (points, round)) in rings.into_iter().enumerate() {
             let material = panel.filter(|&(i, _)| index == i).map_or(material, |(_, id)| id);
-            let meters = self.settings(material).map_or(Some(1.0), |m| m.meters);
+            // 模様 1 枚の、横と縦の長さ
+            let meters = self.settings(material).map_or(Some((1.0, 1.0)), |m| m.meters.map(|wide| (wide, m.tall.unwrap_or(wide))));
             let normal = (points[1] - points[0]).cross(points[2] - points[0]).unit();
             for p in &points {
                 min = v3(min.x.min(p.x), min.y.min(p.y), min.z.min(p.z));
@@ -204,7 +205,7 @@ impl Level {
             let (width, height) = (s1 - s0, t1 - t0);
             let uv = match meters {
                 // 同じ模様が隣で続くよう、世界の座標から決める
-                Some(m) => [s0 / m, 1.0 / m, t0 / m, 1.0 / m],
+                Some((wide, tall)) => [s0 / wide, 1.0 / wide, t0 / tall, 1.0 / tall],
                 // 丸い柱の横には、1 枚を 1 周巻く
                 None if round.is_some() => {
                     // s の向きが面の並ぶ順と逆なら、後ろから数えて隣とつなぐ

@@ -8,9 +8,12 @@
 #   m.write()                 crates/tools/maps/<名前>.json
 #   m.plan()                  docs/<名前>-layout.svg（平面図）
 # 東が +x、北が +z、上が +y。長さは m。yaw は度で、0 が +z、90 が +x
+from contextlib import contextmanager
+import itertools
 import json
 import math
 import os
+import random
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.normpath(os.path.join(HERE, "../../.."))
@@ -28,6 +31,61 @@ def span(a):
     return lo, hi
 
 
+# 塊の元にする、正多面体の面の向き。どの角にも 3 枚の面が集まる形なので、少しずつずらしても、短い辺ができにくい
+_A, _B, _C = 0.525731, 0.850651, 3 ** -0.5
+FACETS = {
+    4: [(_C, _C, _C), (_C, -_C, -_C), (-_C, _C, -_C), (-_C, -_C, _C)],
+    6: [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)],
+    12: [p for s, t in itertools.product((-1, 1), repeat=2) for p in ((0, s * _A, t * _B), (s * _A, t * _B, 0), (t * _B, 0, s * _A))],
+}
+
+
+# 平面で切り出した、丸い塊の角と面。面は必ず平らになる
+def lump(reach, turn, tilt, sides, seed, rough):
+    rng = random.Random(seed)
+    dot = lambda a, b: sum(x * y for x, y in zip(a, b))
+    cross = lambda a, b: (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
+    for _ in range(200):
+        # 向きを、でたらめに回してから、少しずつずらす
+        q = [rng.gauss(0, 1) for _ in range(4)]
+        size = sum(v * v for v in q) ** 0.5
+        w, x, y, z = (v / size for v in q)
+        spin = ((1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)), (2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)), (2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)))
+        planes = []
+        for way in FACETS[sides]:
+            way = [dot(row, way) + rng.gauss(0, rough) for row in spin]
+            size = dot(way, way) ** 0.5
+            planes.append(([v / size for v in way], rng.uniform(1 - rough, 1 + rough * 0.4) * (0.5 if sides == 4 else 1)))
+        corners, faces = [], [[] for _ in planes]
+        for (i, (a, d)), (j, (b, e)), (k, (c, f)) in itertools.combinations(enumerate(planes), 3):
+            volume = dot(a, cross(b, c))
+            if abs(volume) < 1e-6:
+                continue
+            p = [(d * u + e * v + f * w) / volume for u, v, w in zip(cross(b, c), cross(c, a), cross(a, b))]
+            if all(dot(way, p) < far + 1e-9 for way, far in planes):
+                for face in (i, j, k):
+                    faces[face].append(len(corners))
+                corners.append(p)
+        # 尖りすぎた角や、短すぎる辺のある形は、作り直す
+        close = min((math.dist(p, q) for p, q in itertools.combinations(corners, 2)), default=0)
+        if corners and close > 0.16 and max(math.hypot(*p) for p in corners) < (1.45 if sides > 6 else 2.1) and all(len(face) > 2 for face in faces):
+            break
+    else:
+        raise ValueError(f"塊を作れない: sides {sides}, seed {seed}")
+    for (way, _), face in zip(planes, faces):                # 面のまわりを回る順に並べる
+        middle = [sum(corners[i][n] for i in face) / len(face) for n in range(3)]
+        side = [a - b for a, b in zip(corners[face[0]], middle)]
+        other = cross(way, side)
+        face.sort(key=lambda i: math.atan2(dot([a - b for a, b in zip(corners[i], middle)], other), dot([a - b for a, b in zip(corners[i], middle)], side)))
+    (sin, cos), (dip, flat) = ((math.sin(math.radians(v)), math.cos(math.radians(v))) for v in (turn, tilt))
+    points = []
+    for p in corners:
+        x, y, z = (v * k for v, k in zip(p, reach))
+        x, y = x * flat - y * dip, x * dip + y * flat
+        points.append((x * cos + z * sin, y, z * cos - x * sin))
+    return points, faces
+
+
 class Map:
     def __init__(self, name):
         self.name = name
@@ -43,6 +101,7 @@ class Map:
         self.gloss = {}  # このマップでだけ変えるつや {材質: 値}
         self.shine = {}  # このマップでだけ変える、材質が自分で光る強さ {材質: 値}
         self.solids = []
+        self.decor = []  # 見えるだけの飾り。当たり判定はない
         self.notes = []  # 平面図に書く文字 (文字, x, z)
         self.routes = []  # 平面図に書く道 (側, [(x, z), ...])
 
@@ -112,6 +171,22 @@ class Map:
     # へこみのない立体。faces は、面ごとの、角の points の番号（回る向きはどちらでもよい）
     def convex(self, material, points, faces):
         self.solids.append({"type": "convex", "material": material, "points": [[r(v) for v in p] for p in points], "faces": [list(f) for f in faces]})
+
+    # この中で置いた立体は、見えるだけの飾りになる。当たり判定がなく、人も弾も通り抜ける
+    #   with m.dressing(): m.lump("hl_leaf", ...)
+    @contextmanager
+    def dressing(self):
+        solids, self.solids = self.solids, self.decor
+        try:
+            yield
+        finally:
+            self.solids = solids
+
+    # でこぼこした丸い塊（木の葉、岩など）。reach は 3 方向の半径、turn は縦の軸のまわりの角度（度）、
+    # tilt は傾き（度）、sides は面の数（12 なら五角形 12 枚の丸い塊、6 ならゆがんだ箱、4 なら三角の切れ端）。形は seed で決まる
+    def lump(self, material, center, reach, turn=0.0, tilt=0.0, sides=12, seed=0, rough=0.10):
+        points, faces = lump(reach, turn, tilt, sides, seed, rough)
+        self.solids.append({"type": "convex", "material": material, "points": [[round(c + v, 5) for c, v in zip(center, p)] for p in points], "faces": faces})
 
     def girder(self, material, start, end, width=0.2, height=0.3):
         self.solids.append({"type": "girder", "material": material, "from": [r(v) for v in start], "to": [r(v) for v in end], "width": r(width), "height": r(height)})
@@ -184,6 +259,8 @@ class Map:
         if self.strings:
             data["strings"] = self.strings
         data["solids"] = self.solids
+        if self.decor:
+            data["decor"] = self.decor
         return data
 
     def write(self):
