@@ -1,5 +1,5 @@
 // マップの上に重ねる、動く物の描画。Renderer::draw の後に呼ぶ
-use crate::air::code;
+use crate::air::{self, code};
 use crate::lanes::{Job, Lanes};
 use crate::light::{cbrt, pack};
 use crate::math::{Camera, Vec3, v3};
@@ -173,13 +173,14 @@ impl Job for Blot<'_> {
     }
 }
 
-// 画面の上の、雪か埃の 1 粒
+// 画面の上の、雪か埃か電球の 1 粒
 struct Speck {
     at: (f32, f32),
     size: f32,
     color: u32,
     cover: f32,
     light: bool,
+    front: i32, // 奥行きの番号がこれより小さい画素には、粒の手前に人物か枝先がある
 }
 
 pub const LEAST: f32 = 1.4; // 粒の半径の下限（画素）
@@ -200,10 +201,10 @@ impl Job for Specks<'_> {
         assert!(width % 4 == 0 && stride >= width && pixels.len() >= (height - 1) * stride + width);
         let all = L::allf;
         let zero = L::zero();
-        for Speck { at: (x, y), size, color, cover, light } in specks {
+        for Speck { at: (x, y), size, color, cover, light, front } in specks {
             let (left, right) = (first(x - size, width) & !3, first(x + size, width));
             let (top, bottom) = (first(y - size, height), first(y + size, height));
-            let (scale, color) = (1.0 / size, L::all32(*color as i32));
+            let (scale, color, front) = (1.0 / size, L::all32(*color as i32), L::all32(*front));
             let high = L::low8(zero, color);
             for row in top..bottom {
                 let dy = (row as f32 + 0.5 - y) * scale;
@@ -214,6 +215,7 @@ impl Job for Specks<'_> {
                     unsafe {
                         let to = pixels.as_mut_ptr().add(row * stride + column).cast();
                         let old = L::load_a(to);
+                        let part = L::without(part, L::more32(front, L::shr32::<24>(old)));
                         L::store_a(to, if *light {
                             L::glow(old, lit::<L>(high, part))
                         } else {
@@ -383,7 +385,9 @@ impl Renderer {
             let cover = mote.cover * (size * size * (1.0 / (LEAST * LEAST))).min(1.0);
             if cover > 0.01 {
                 let color = pack(mote.color) | if mote.light { 0 } else { code(1.0 / w) };
-                specks.push(Speck { at: (x, y), size: size.max(LEAST), color, cover, light: mote.light });
+                // 空の画素の番号は SKY なので、それより遠い粒も SKY とみなす
+                let front = (code((1.0 / w).min(air::SKY)) >> 24) as i32 - 1;
+                specks.push(Speck { at: (x, y), size: size.max(LEAST), color, cover, light: mote.light, front });
             }
         }
         cpu.run(Specks { specks: &specks, width, height, stride, pixels: &mut self.pixels });
@@ -393,6 +397,7 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lanes::Aligned;
     use crate::simd::Cpu;
 
     struct Lit([f32; 4]);
@@ -405,6 +410,24 @@ mod tests {
             let white = L::low8(L::zero(), L::all32(0xFF_FFFF));
             unsafe { L::store(out.as_mut_ptr().cast(), lit::<L>(white, L::setf(self.0))) };
             out
+        }
+    }
+
+    // 粒の手前に人物が立っている画素には、粒を描かない
+    #[test]
+    fn specks_stay_behind_people() {
+        let speck = |light| Speck { at: (4.0, 4.0), size: 3.0, color: 0x80_8080, cover: 1.0, light, front: (code(3.0) >> 24) as i32 - 1 };
+        for cpu in Cpu::every() {
+            for light in [false, true] {
+                let mut pixels = Aligned::default();
+                pixels.resize(8 * 8);
+                pixels.chunks_exact_mut(8).for_each(|row| {
+                    row[..4].fill(code(4.0));
+                    row[4..].fill(code(2.0));
+                });
+                cpu.run(Specks { specks: &[speck(light)], width: 8, height: 8, stride: 8, pixels: &mut pixels });
+                assert!(pixels[4 * 8 + 3] & 0xFF_FFFF != 0 && pixels[4 * 8 + 4] == code(2.0), "{cpu:?} {light}");
+            }
         }
     }
 

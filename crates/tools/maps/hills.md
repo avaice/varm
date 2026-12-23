@@ -11,11 +11,13 @@
 | [../textures/hills.swift](../textures/hills.swift) | 石、床、木、金物、荷さばき場、机まわり、館名の外の看板 |
 | [../textures/midtown.py](../textures/midtown.py) | 葉、ガラスの壁、窓、手すりのガラス、高層棟、となりと向かいのビル、店先、館名 |
 | [../textures/twigs.py](../textures/twigs.py) | 木と生け垣の表面に散らす枝先 |
+| [../textures/niwa.py](../textures/niwa.py) | 木の幹 |
 
 ```bash
 swiftc -O crates/tools/textures/hills.swift -o build/fps/hills-textures && build/fps/hills-textures crates/tools/textures
 python3 crates/tools/textures/midtown.py
 python3 crates/tools/textures/twigs.py hl_twig hl_hedge_twig
+python3 crates/tools/textures/niwa.py hl_bark
 python3 crates/tools/maps/hills.py
 ./dev.sh bake hills
 ```

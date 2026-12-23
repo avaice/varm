@@ -24,11 +24,25 @@
 
 ## 内装と館名
 
-専用材質は [materials.json](../textures/materials.json) の `ru_` で始まる24種類。玄関の `ru_name` は横幅10.05 m、高さ3.35 mの石壁用。画像はエンジン向けに正方形に格納し、面全体に伸ばして3対1に戻す。館名は「翠嶺グランドホテル」の一行。切り文字の陰影は画像に含む。
+専用材質は [materials.json](../textures/materials.json) の `ru_` で始まる27種類。玄関の `ru_name` は横幅10.05 m、高さ3.35 mの石壁用。画像はエンジン向けに正方形に格納し、面全体に伸ばして3対1に戻す。館名は「翠嶺グランドホテル」の一行。切り文字の陰影は画像に含む。
 
 宴会場の鶴、浴場の富士山、銀河の星図はそれぞれ一面貼り。床の柄が下階の天井に出ないように、回廊と温泉棟の床材と天井材を分けた。
 
 「銀河」の東壁、ロビーの南側、宴会場の西側では天井の一部が崩落。開口から日光が入り、床に天井材が散っている。「銀河」の `ru_torn` と `ru_silk` は腰壁上の区画ごとに貼る。天井の `ru_acoustic` は16列の板を9.6 m周期で貼る。床の `ru_rubble` は `edge_tile` で星柄の絨毯に接続する。
+
+## 庭の植物
+
+庭木22本は、色づいたもみじ。幹（`ru_bark`）と葉の茂み（`ru_maple`）は、元の庭木と同じ場所にあり、同じように弾と視線をさえぎる。茂みは高さ2.7 mより上にあるので、下は歩ける。
+
+塀と外壁のつた（`ru_ivy`）、崩れた天井から垂れるつる（`ru_vine`）は `decor` に置いた飾りで、当たり判定はない。庭の床（`ru_garden`）では、壁や石、荷物のきわだけにしだが生える。
+
+植物の置き場所は [ruins_plants.py](ruins_plants.py) が `ruins.json` に書き込む。ほかの立体には触れず、何度実行しても同じ結果になる。幹と葉の模様は [niwa.py](../textures/niwa.py)、葉の1枚ずつ見える枝先は [twigs.py](../textures/twigs.py) が描く。
+
+```sh
+python3 crates/tools/textures/niwa.py ru_maple ru_bark
+python3 crates/tools/textures/twigs.py ru_maple_twig ru_ivy_twig ru_fern_twig
+python3 crates/tools/maps/ruins_plants.py
+```
 
 ## 最後の披露宴をたどる
 

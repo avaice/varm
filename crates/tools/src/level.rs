@@ -360,8 +360,9 @@ impl Level {
             let (from, way) = (ends[0], ends[1] - ends[0]);
             let hang = |t: f32| from + way * t - v3(0.0, strand.sag * 4.0 * t * (1.0 - t), 0.0);
             let count = (way.length() / strand.gap).round().max(1.0) as usize;
-            // 太い線では、電球を下と横に散らす
-            let out = strand.wire.map_or(0.0, |(_, thick)| thick + strand.radius);
+            // 太い線では、電球を下と横に散らす。枝先の付く線では、葉に埋もれないように外へ出す
+            let leafy = |material: usize| self.settings(material).and_then(|m| m.twig.as_ref()).map_or(0.0, |twig| twig.long * 0.35);
+            let out = strand.wire.map_or(0.0, |(material, thick)| thick + strand.radius + leafy(material));
             let side = v3(way.z, 0.0, -way.x).unit() * out;
             spots.extend((0..count).map(|i| {
                 let (sin, cos) = (i as f32 * 2.4).sin_cos();

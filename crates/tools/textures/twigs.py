@@ -393,26 +393,28 @@ def tsuta(rng):
 AUTUMN = (((172, 44, 30), (214, 84, 34)), ((190, 66, 28), (226, 138, 48)), ((146, 32, 34), (196, 56, 32)), ((112, 108, 44), (206, 120, 44)))
 
 
+# 色づいた、もみじの枝
+def maple(seed, deep, bright):
+    spray = Spray(seed)
+    rng = spray.rng
+
+    def leaf(x, y, way, depth):
+        long = rng.uniform(0.125, 0.165) * (0.88 + 0.2 * depth)
+        inner = 0.62 + 0.42 * min(1, (1 - y) * 1.5)
+        light = (0.50 + 0.72 * depth ** 1.2) * inner * (1 + rng.normal(0, 0.10))
+        tone = mix(np.array(deep, float), np.array(bright, float), rng.uniform(0, 1) ** 1.4 * (0.4 + 0.6 * depth))
+        stalk = 0.045
+        end = (x + math.cos(way) * stalk, y + math.sin(way) * stalk)
+        spray.stem([(x, y), end], (0.0030, 0.0022), (124, 52, 40))
+        # 葉は、だいたい垂れて開く。横から見えるものは細い
+        spray.palm(*end, way * 0.7 + 0.3 * rng.uniform(-1, 1), long, momiji(rng), tone, light, squash=rng.uniform(0.72, 1.0), edge=tone * 0.8, vein=0.35)
+
+    branches(spray, 0.78, 7, 0.062, leaf, (84, 62, 52))
+    return spray
+
+
 def ru_maple_twig():
-    sprays = []
-    for seed in range(6):
-        spray = Spray(600 + seed)
-        rng, (deep, bright) = spray.rng, AUTUMN[(0, 1, 2, 3, 0, 1)[seed]]
-
-        def leaf(x, y, way, depth):
-            long = rng.uniform(0.125, 0.165) * (0.88 + 0.2 * depth)
-            inner = 0.62 + 0.42 * min(1, (1 - y) * 1.5)
-            light = (0.50 + 0.72 * depth ** 1.2) * inner * (1 + rng.normal(0, 0.10))
-            tone = mix(np.array(deep, float), np.array(bright, float), rng.uniform(0, 1) ** 1.4 * (0.4 + 0.6 * depth))
-            stalk = 0.045
-            end = (x + math.cos(way) * stalk, y + math.sin(way) * stalk)
-            spray.stem([(x, y), end], (0.0030, 0.0022), (124, 52, 40))
-            # 葉は、だいたい垂れて開く。横から見えるものは細い
-            spray.palm(*end, way * 0.7 + 0.3 * rng.uniform(-1, 1), long, momiji(rng), tone, light, squash=rng.uniform(0.72, 1.0), edge=tone * 0.8, vein=0.35)
-
-        branches(spray, 0.78, 7, 0.062, leaf, (84, 62, 52))
-        sprays.append(spray)
-    save("ru_maple_twig", sprays)
+    save("ru_maple_twig", [maple(600 + i, *AUTUMN[k]) for i, k in enumerate((0, 1, 2, 3, 0, 1))])
 
 
 def ru_ivy_twig():
@@ -443,34 +445,33 @@ def ru_ivy_twig():
     save("ru_ivy_twig", sprays)
 
 
-# しだの葉 1 枚。中心の軸の左右に、小さな葉の付いた枝が並び、先へ行くほど短い
+# しだの株。根元から、弓なりの葉が扇のように広がる。葉の左右には、細い小枝が並び、先へ行くほど短い
 def ru_fern_twig():
     sprays = []
     for seed in range(5):
         spray = Spray(800 + seed)
         rng = spray.rng
-        lean = rng.uniform(-0.18, 0.18)
-        main = curve((0.5, 1.0), (0.5 - lean * 0.2, 0.55), (0.5 + lean, 0.06), 40)
-        count = 21
-        tone = mix(np.array((70, 104, 48), float), np.array((124, 150, 66), float), rng.uniform(0.1, 0.8))
-        for i in range(count):
-            t = 0.12 + 0.88 * (i + 0.5) / count
-            k = min(38, int(t * 39))
-            (x, y), (x1, y1) = main[k], main[k + 1]
-            way = math.atan2(y1 - y, x1 - x)
-            long = 0.27 * min(1.0, (t - 0.02) * 3.4) * (1 - t) ** 0.72 * rng.uniform(0.9, 1.08) + 0.012
-            for flip in (-1, 1):
-                turn = way + flip * (1.22 - 0.35 * t) + rng.normal(0, 0.05)
-                light = (0.62 + 0.46 * t) * (1.08 if flip > 0 else 0.90) * rng.uniform(0.9, 1.1)
-                parts = max(3, int(long / 0.0135))
-                for j in range(parts):                                   # 小さな葉
-                    s = (j + 0.6) / parts
-                    px, py = x + math.cos(turn) * long * s, y + math.sin(turn) * long * s
-                    size = 0.027 * (1 - s) ** 0.6 * min(1, long / 0.12) + 0.006
-                    for side in (-1, 1):
-                        spray.leaf(px, py, turn + side * 0.95, size, size * 0.52, tone * rng.uniform(0.88, 1.1), light * (0.9 + 0.2 * s), shape=(1.8, 0.7, 0.2), vein=0, shadow=0.10)
-                spray.stem([(x, y), (x + math.cos(turn) * long, y + math.sin(turn) * long)], (0.0030, 0.0012), tone * 0.72)
-        spray.stem(main, np.linspace(0.0036, 0.0012, 40), (110, 104, 58))
+        fronds = [(a + rng.normal(0, 0.09), rng.uniform(0.40, 0.52)) for a in np.linspace(-1.32, 1.32, 9)]
+        order = rng.permutation(len(fronds))
+        for rank, k in enumerate(order):
+            turn, long = fronds[k]
+            depth = rank / (len(fronds) - 1)                                 # 0 が奥、1 が手前
+            long *= 1.05 - 0.20 * abs(turn)
+            middle = (0.5 + math.sin(turn * 0.62) * long * 0.62, 1 - math.cos(turn * 0.62) * long * 0.78)
+            end = (0.5 + math.sin(turn) * long * 1.02, 1 - max(0.05, math.cos(turn) * long * 0.94 - 0.06 * abs(turn)))
+            main = curve((0.5, 1.0), middle, end, 40)
+            tone = mix(np.array((62, 96, 44), float), np.array((122, 148, 66), float), rng.uniform(0.0, 0.7) * (0.3 + 0.7 * depth))
+            count = 19
+            for i in range(count):
+                t = 0.16 + 0.84 * (i + 0.5) / count
+                n = min(38, int(t * 39))
+                (x, y), (x1, y1) = main[n], main[n + 1]
+                way = math.atan2(y1 - y, x1 - x)
+                size = 0.104 * min(1.0, (t - 0.08) * 4.0) * (1 - t) ** 0.62 * rng.uniform(0.88, 1.1) + 0.010
+                for flip in (-1, 1):
+                    light = (0.46 + 0.62 * depth) * (0.66 + 0.44 * t) * (1.10 if (flip > 0) == (turn < 0) else 0.86) * rng.uniform(0.9, 1.1)
+                    spray.leaf(x, y, way + flip * (1.22 - 0.42 * t) + rng.normal(0, 0.05), size, 0.019 * min(1, size / 0.05), tone * rng.uniform(0.9, 1.1), light, shape=(1.9, 0.6, 0.35), fold=0.1 * flip, vein=0.3, shadow=0.25)
+            spray.stem(main, np.linspace(0.0050, 0.0016, 40), np.array((112, 100, 58)) * (0.55 + 0.5 * depth))
         sprays.append(spray)
     save("ru_fern_twig", sprays)
 

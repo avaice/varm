@@ -1,5 +1,5 @@
 // HILLS の模様（hl_*.png）を作る。手本は harbor.swift
-// 葉、ガラスの壁、窓、となりのビル、店先、建物の名前は midtown.py、木と生け垣の枝先は twigs.py が描く
+// 葉、ガラスの壁、窓、となりのビル、店先、建物の名前は midtown.py、木の幹は niwa.py、枝先は twigs.py が描く
 //   swiftc -O crates/tools/textures/hills.swift -o build/fps/hills-textures && build/fps/hills-textures crates/tools/textures
 import AppKit
 
@@ -549,16 +549,6 @@ tile("hl_fabric", 256, 1, bump: 0.7) { u, v, _ in
     let weave = ((a / 1 + b / 1) % 4 < 2) ? 1.0 : 0.82
     let t = hash(a, b, 291)
     return Color(54, 58, 72) * weave * (0.88 + t * 0.2) * (0.9 + cloud(u, v, 4, 293, 3) * 0.2)
-}
-
-// 木の幹
-tile("hl_bark", 256, 1, bump: 1.5) { u, v, _ in
-    let warp = (noise2(u, v, 4, 2, 315) - 0.5) * 0.04
-    let ridge = abs(noise2(u + warp, v, 36, 2, 311) * 2 - 1)
-    var c = Color(98, 84, 70) * (0.75 + ridge * 0.45)
-    c = c * (0.85 + noise2(u, v, 90, 6, 313) * 0.3)
-    if ridge < 0.1 { c = c * (0.55 + ridge * 4) }
-    return c
 }
 
 // 黄と黒のしま。1 枚は 0.8 m

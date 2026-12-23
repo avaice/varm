@@ -38,7 +38,7 @@ def star(center, radius, power=0.0):
 
 # もみの枝の 1 段。先の尖った枝を、まわりに tips 本並べる。y は枝先の高さ、top は軸の上の頂点の高さ。枝先の場所を返す
 # 枝の下の面は、軸へ向かって 1 m につき 0.8 m 上がる平らな面。keep より軸に近い所は、上の段に隠れるので作らない
-def boughs(x, z, y, top, radius, tips, rough=0.06, valley=0.8, keep=0.4):
+def boughs(x, z, y, top, radius, tips, rough=0.06, valley=0.8, keep=0.4, material="xm_bough"):
     turn = rng.random()
     under = y + 0.8 * radius
     # 面を平らにするため、枝先の高さは、谷（隣の枝との境目）の弦と軸の点を通る面の上に置く
@@ -52,19 +52,19 @@ def boughs(x, z, y, top, radius, tips, rough=0.06, valley=0.8, keep=0.4):
         left, right = (at(i + side, radius * valley, under - 0.8 * valley * radius) for side in (-0.5, 0.5))
         up = lambda p, end: tuple(a + (b - a) * keep for a, b in zip(p, end))
         apex, core = (x, top, z), (x, under, z)
-        m.convex("xm_bough", [left, tip, right, core, up(left, apex), up(tip, apex), up(right, apex), up(core, apex)],
+        m.convex(material, [left, tip, right, core, up(left, apex), up(tip, apex), up(right, apex), up(core, apex)],
                  [(0, 1, 5, 4), (1, 2, 6, 5), (0, 1, 2, 3), (0, 3, 7, 4), (2, 3, 7, 6), (4, 5, 6, 7)])
         ends.append(tip)
     return ends
 
 
-# もみの木に電球を付ける。枝の背に沿って、枝先から up の割合の所まで
-def candles(x, z, top, ends, up, gap, radius, power):
+# もみの木に電球を付ける。枝の背に沿って、枝先から up の割合の所まで。out は、葉に埋もれないように外へ出す長さ
+def candles(x, z, top, ends, up, gap, radius, power, out):
     for tip in ends:
         far = math.hypot(tip[0] - x, tip[2] - z)
-        out = [(tip[0] - x) / far * radius * 2.5, 0, (tip[2] - z) / far * radius * 2.5]
-        high = [t + (a - t) * up + o for t, a, o in zip(tip, (x, top, z), out)]
-        m.string([[t + o for t, o in zip(tip, out)], high], [GOLD, WHITE, WHITE, WHITE], gap=gap, radius=radius, power=power, wink=0.45)
+        shift = [(tip[0] - x) / far * out, out * 0.4, (tip[2] - z) / far * out]
+        high = [t + (a - t) * up + o for t, a, o in zip(tip, (x, top, z), shift)]
+        m.string([[t + o for t, o in zip(tip, shift)], high], [GOLD, WHITE, WHITE, WHITE], gap=gap, radius=radius, power=power, wink=0.45)
 
 
 FACADES = ["xm_facade_a", "xm_facade_b", "xm_facade_c"]
@@ -466,13 +466,13 @@ m.note("計量所の中庭", 0, 11)
 # ---- A：市庁舎前のツリーとステージ ----
 TREE = (20.5, 13.5)
 tx, tz = TREE
-# ツリー（高さ 22 m。refs のミュンヘン）。根元は木の囲い、枝は 5 段の八角柱で円錐に近づける
+# ツリー（高さ 22 m。refs のミュンヘン）。根元は木の囲い。枝は 9 段で、先の尖った枝が段ごとに並ぶ。針葉は、焼き込みのときに散らす（xm_bough の枝先）
 m.cylinder("xm_hut_wood", (tx, 0, tz), (tx, 0.95, tz), 4.2, 8)
 m.cylinder("xm_bough", (tx, 0.9, tz), (tx, 2.1, tz), 4.0, 12)
 m.cone("xm_bough", (tx, 2.1, tz), (tx, 3.4, tz), 4.0, top=3.1, sides=12)
 for y0, rad, tips in ((2.0, 4.2, 22), (4.1, 3.7, 20), (6.3, 3.15, 18), (8.5, 2.65, 16), (10.6, 2.2, 14), (12.6, 1.75, 12), (14.5, 1.35, 10), (16.3, 0.98, 9), (18.0, 0.62, 7)):
     top = y0 + rad * 1.95 + 0.2
-    candles(tx, tz, top, boughs(tx, tz, y0, top, rad, tips), 0.36, 0.72, 0.028, 0.03)
+    candles(tx, tz, top, boughs(tx, tz, y0, top, rad, tips), 0.36, 0.72, 0.028, 0.03, 0.2)
 m.cylinder("steel", (tx, 19.3, tz), (tx, 20.6, tz), 0.04, 6)
 star((tx, 21.3, tz), 1.0, power=3.0)
 m.note("ツリー", tx, tz - 5)
@@ -622,7 +622,7 @@ for fx, fz in ((-26.62, 4.8), (26.62, 2.3), (22.28, -16.68)):
     m.cylinder("xm_hut_wood", (fx, 0, fz), (fx, 0.6, fz), 0.45, 8)
     for y0, rad, tips in ((0.62, 0.58, 9), (1.05, 0.46, 8), (1.45, 0.32, 7)):
         top = y0 + rad * 1.7
-        candles(fx, fz, top, boughs(fx, fz, y0, top, rad, tips, 0.04, 0.84), 0.3, 0.3, 0.014, 0.0)
+        candles(fx, fz, top, boughs(fx, fz, y0, top, rad, tips, 0.04, 0.84, material="xm_fir"), 0.3, 0.3, 0.014, 0.0, 0.09)
 # 教会の控え壁（階段の両わき）
 m.box("xm_sandstone", (-23.4, -22), (0, 8), (20.5, 22))
 m.box("xm_sandstone", (-10, -6.9), (0, 8), (20.5, 22))
