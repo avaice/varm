@@ -1,10 +1,9 @@
-// 自分で光る材質（灯りの入った看板、自販機、ネオン、夜の窓）。焼いた光に足しておくので、描くときの手間は増えない
+// 自分で光る材質（灯りの入った看板、自販機、ネオン、夜の窓）と飾りの電球が、まわりを照らす光。面そのものの明るさは varm::glow
 use crate::level::Level;
-use crate::trace::{Grid, Tracer};
-use varm::baked::CELLS;
+use crate::trace::Tracer;
+use varm::glow::Glow;
 use varm::math::{Vec3, v3};
 
-pub const SIDE: usize = 64; // 光る強さを持つ細かさ。模様の一辺の点の数
 const ROUGH: usize = 8; // まわりを照らす光は、この細かさにならして持つ
 const PIECE: f32 = 1.0; // まわりを照らすときに、光る面を分ける大きさ（m）
 const DIM: f32 = 0.002; // これより暗い光は数えない
@@ -18,44 +17,25 @@ pub struct Coat {
 }
 
 #[derive(Clone)]
-pub struct Shine {
-    power: Vec<f32>,  // SIDE 四方。白い所の明るさ
-    color: Vec<Vec3>, // ROUGH 四方。模様の色も掛けた、出ていく光
-}
+pub struct Shine(Vec<Vec3>); // ROUGH 四方に分けた、出ていく光。模様の色も掛けてある
 
 impl Shine {
-    // colors は横と縦が (wide, tall) の模様の反射率。mask は SIDE 四方の、光る所の割合。なければ全部が光る
-    pub fn new(light: f32, colors: &[Vec3], (wide, tall): (usize, usize), mask: Option<Vec<f32>>) -> Shine {
-        let power = mask.map_or(vec![light; SIDE * SIDE], |mask| mask.into_iter().map(|part| part * light).collect());
+    // colors は横と縦が (wide, tall) の模様の反射率。glow は光る強さ
+    pub fn new(colors: &[Vec3], (wide, tall): (usize, usize), glow: &Glow) -> Shine {
+        let (across, down, power) = &glow.levels[0];
         let mut sums = vec![(Vec3::default(), 0.0f32); ROUGH * ROUGH];
         for (i, color) in colors.iter().enumerate() {
             let (x, y) = (i % wide, i / wide);
             let sum = &mut sums[y * ROUGH / tall * ROUGH + x * ROUGH / wide];
-            *sum = (sum.0 + *color * power[y * SIDE / tall * SIDE + x * SIDE / wide], sum.1 + 1.0);
+            *sum = (sum.0 + *color * power[y * down / tall * across + x * across / wide], sum.1 + 1.0);
         }
-        Shine { power, color: sums.into_iter().map(|(sum, count)| sum * (1.0 / count.max(1.0))).collect() }
-    }
-
-    // 模様の上の (u, v) を中心にした、幅 (wide, tall) の範囲の強さの平均
-    fn power(&self, (u, v): (f32, f32), (wide, tall): (f32, f32)) -> f32 {
-        let span = |at: f32, size: f32| {
-            let [from, to] = [at - size * 0.5, at + size * 0.5].map(|v| (v * SIDE as f32).floor() as i32);
-            from..=to.min(from + SIDE as i32 - 1)
-        };
-        let (mut sum, mut count) = (0.0, 0.0);
-        for y in span(v, tall) {
-            for x in span(u, wide) {
-                sum += self.power[y.rem_euclid(SIDE as i32) as usize * SIDE + x.rem_euclid(SIDE as i32) as usize];
-                count += 1.0;
-            }
-        }
-        sum / count
+        Shine(sums.into_iter().map(|(sum, count)| sum * (1.0 / count.max(1.0))).collect())
     }
 
     // 模様の上の (u, v) のあたりから出ていく光
     fn color(&self, u: f32, v: f32) -> Vec3 {
         let [x, y] = [u, v].map(|at| ((at.rem_euclid(1.0) * ROUGH as f32) as usize).min(ROUGH - 1));
-        self.color[y * ROUGH + x]
+        self.0[y * ROUGH + x]
     }
 }
 
@@ -183,23 +163,6 @@ impl Tracer<'_> {
                 if normal.is_none_or(|n| n.dot(dir) > 0.0) && !self.blocked(p, dir, distance - piece.thick) {
                     out(dir, piece.color * (part * -piece.normal.dot(dir) / (std::f32::consts::PI * distance * distance + part)));
                 }
-            }
-        }
-    }
-
-    // grids（level.parts の順）の、光る材質の面に、自分で出す光を足す
-    pub fn kindle(&self, grids: &mut [Option<Grid>]) {
-        for (part, grid) in self.level.parts.iter().zip(grids) {
-            let (face, Some(grid)) = (&part.face, grid) else { continue };
-            let Some(shine) = self.coats.get(face.texture).and_then(|coat| coat.shine.as_ref()) else { continue };
-            let step = 1.0 / CELLS as f32;
-            for (i, light) in grid.light.iter_mut().enumerate() {
-                // 面の端の点は、となりの面の模様を読まないように、少し内側で調べる
-                let [x, y] = [(i % grid.width, face.width), (i / grid.width, face.height)].map(|(at, length)| {
-                    (at as f32 * step).clamp((step * 0.5).min(length * 0.5), (length - step * 0.5).max(length * 0.5))
-                });
-                let power = shine.power((face.uv[0] + x * face.uv[1], face.uv[2] + y * face.uv[3]), (step * face.uv[1].abs() * 0.98, step * face.uv[3].abs() * 0.98));
-                light.iter_mut().for_each(|way| *way = *way + v3(power, power, power));
             }
         }
     }

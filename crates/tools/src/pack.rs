@@ -1,8 +1,9 @@
 // 焼いた光を、なだらかな所ほど点を減らして詰める
-use crate::trace::Grid;
+use crate::trace::{Cover, Grid};
 use varm::baked::{BLOCK, SHIFTS, points};
 use varm::light::squeeze;
 use varm::math::Vec3;
+use varm::scene::Face;
 
 const ROUGH: f32 = 0.025; // 点を減らしてよい、元の光との違い（明るさに対する割合）
 const STAIN: f32 = 0.045; // 汚れを掛けた後の光で、点を減らしてよい違い。汚れは、少しぼけても目立たない
@@ -26,7 +27,8 @@ fn halve(from: &Grid) -> Grid {
 }
 
 // stained は、light に汚れを掛けたもの。汚れがなければ None
-pub fn pack(light: Grid, stained: Option<Grid>, blocks: &mut Vec<u32>, out: &mut Vec<u32>) {
+pub fn pack(face: &Face, light: Grid, stained: Option<Grid>, blocks: &mut Vec<u32>, out: &mut Vec<u32>) {
+    let cover = Cover::new(face);
     let shrink = |grid: Grid| {
         let mut levels = vec![grid];
         (0..SHIFTS).for_each(|i| levels.push(halve(&levels[i as usize])));
@@ -37,7 +39,7 @@ pub fn pack(light: Grid, stained: Option<Grid>, blocks: &mut Vec<u32>, out: &mut
     let (wide, tall) = (levels[0].width - 1, levels[0].height - 1);
     for row in 0..tall.div_ceil(BLOCK) {
         for column in 0..wide.div_ceil(BLOCK) {
-            let near = |shift: u32| close(&clean, shift, column, row, ROUGH) && stained.as_ref().is_none_or(|stained| close(stained, shift, column, row, STAIN));
+            let near = |shift: u32| close(&clean, &cover, shift, column, row, ROUGH) && stained.as_ref().is_none_or(|stained| close(stained, &cover, shift, column, row, STAIN));
             let shift = (0..=SHIFTS).rev().find(|shift| *shift == 0 || near(*shift)).unwrap();
             let level = &levels[shift as usize];
             blocks.push((out.len() / 3) as u32 * 8 | shift);
@@ -51,13 +53,13 @@ pub fn pack(light: Grid, stained: Option<Grid>, blocks: &mut Vec<u32>, out: &mut
     }
 }
 
-// まとまりの光が、粗い点でも十分に近いか。limit は、許す違い
-fn close(levels: &[Grid], shift: u32, column: usize, row: usize, limit: f32) -> bool {
+// まとまりの光が、粗い点でも十分に近いか。面の外の点の違いは見ない。limit は、許す違い
+fn close(levels: &[Grid], cover: &Cover, shift: u32, column: usize, row: usize, limit: f32) -> bool {
     let (fine, rough) = (&levels[0], &levels[shift as usize]);
     let end = |at: usize, size: usize| ((at + 1) * BLOCK).min(size - 1);
     let (mut sum, mut count) = (0.0, 0.0);
     for y in row * BLOCK..=end(row, fine.height) {
-        for x in column * BLOCK..=end(column, fine.width) {
+        for x in (column * BLOCK..=end(column, fine.width)).filter(|x| cover.near(*x, y, 1.0)) {
             let part = |v: usize, size: usize| {
                 let f = (v & ((1 << shift) - 1)) as f32 / (1u32 << shift) as f32;
                 [(v >> shift, 1.0 - f), (((v >> shift) + 1).min(size - 1), f)]

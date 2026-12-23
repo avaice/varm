@@ -21,6 +21,7 @@ pub mod game;
 pub mod grenade;
 mod figure;
 mod flare;
+pub mod glow;
 pub mod held;
 mod hud;
 mod inspect;

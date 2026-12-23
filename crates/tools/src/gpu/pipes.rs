@@ -34,6 +34,7 @@ pub(super) struct Context {
     pub frame: w::BindGroupLayout,
     pub ground: w::BindGroupLayout,
     pub figure: w::BindGroupLayout,
+    pub coat: w::BindGroupLayout, // マップの材質。模様と、自分で光る強さ
     pub skin: w::BindGroupLayout,
     pub effect: w::BindGroupLayout,
     pub grip: w::BindGroupLayout,
@@ -175,7 +176,7 @@ impl Context {
         let frame = group(&[uniform, filter, flat, table, stack]);
         let ground = group(&[table, table, table, table, stack, stack, cube, filter, filter]);
         let figure = group(&[table, table]);
-        let skin = group(&[flat]);
+        let (coat, skin) = (group(&[flat, flat]), group(&[flat]));
         let effect = group(&[uniform, filter, table, flat, filter, flat, flat]);
         let grip = group(&[table, stack, flat]);
 
@@ -187,7 +188,7 @@ impl Context {
         let (place, look) = (w::vertex_attr_array![0 => Float32x3], w::vertex_attr_array![1 => Float32x3, 2 => Uint16x2, 3 => Uint8x4]);
         let parts = [slot(size_of::<[f32; 3]>(), &place), slot(size_of::<people::Look>(), &look)];
 
-        let ground_plan = |fragment, targets, depth| pipeline(&device, Plan { module: &map, enter: ["face", fragment], groups: &[&frame, &ground, &skin], buffers: &corner, targets, depth: Some(depth), front: None });
+        let ground_plan = |fragment, targets, depth| pipeline(&device, Plan { module: &map, enter: ["face", fragment], groups: &[&frame, &ground, &coat], buffers: &corner, targets, depth: Some(depth), front: None });
         let sky_plan = |fragment, targets, count| pipeline(&device, Plan { module: &map, enter: ["horizon", fragment], groups: &[&frame, &ground], buffers: &[], targets, depth: Some((false, count)), front: None });
         let body_plan = |fragment, targets, count| [w::FrontFace::Cw, w::FrontFace::Ccw].map(|front| {
             pipeline(&device, Plan { module: &body, enter: ["body", fragment], groups: &[&frame, &figure, &skin], buffers: &parts, targets, depth: Some((true, count)), front: Some(front) })
@@ -244,6 +245,7 @@ impl Context {
             frame,
             ground,
             figure,
+            coat,
             skin,
             effect,
             grip,

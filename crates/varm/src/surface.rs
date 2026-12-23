@@ -279,7 +279,11 @@ impl Job for Weave<'_> {
 
             // 光の点の列を画素ごとの値に広げて、行 y の値 now と、1 行ごとに足す量 step を求める
             while lamps <= spot(y) + 1 && !glowing {
-                baked::row::<L>(scene, face, place.column * PAGE / ratio * skip, skip, (place.row * PAGE / ratio + lamps).saturating_sub(1) * skip, kept, &mut dots[..count]);
+                let (left, row) = (place.column * PAGE / ratio * skip, (place.row * PAGE / ratio + lamps).saturating_sub(1) * skip);
+                baked::row::<L>(scene, face, left, skip, row, kept, &mut dots[..count]);
+                if let Some(glow) = &full.glow {
+                    glow.add::<L>(face, left, skip, row, &mut dots[..count]);
+                }
                 // 前の now は、点の列 lamps - 1 から past 行だけ先の値。新しい now は、そこから ahead 行だけ先の値にする
                 let (past, ahead) = match lamps {
                     0 => (0.0, ratio as f32),

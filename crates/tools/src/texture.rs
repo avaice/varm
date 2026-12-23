@@ -1,6 +1,7 @@
 // 模様の画像（textures/<材質>.jpg か .png）を読む
 use crate::map::Material;
-use crate::shine::{Coat, SIDE, Shine};
+use crate::shine::{Coat, Shine};
+use varm::glow::Glow;
 use varm::math::{Vec3, v3};
 use varm::scene::{Skin, Texture};
 use std::path::Path;
@@ -53,17 +54,23 @@ pub fn load(folder: &Path, name: &str, material: &Material, (wide, tall): (usize
             *color = ground + (*color - ground) * weight;
         }
     }
-    let shine = if material.light > 0.0 {
+    let glow = if material.light > 0.0 {
         // <名前>.glow.png があれば、その白い所だけが光る
-        let mask = folder.join(format!("{name}.glow.png"));
-        let mask = mask.exists().then(|| decode(&mask, (SIDE, SIDE)).map_err(|e| format!("{}: {e}", mask.display()))).transpose()?;
-        Some(Shine::new(material.light, &colors, (wide, tall), mask.map(|mask| mask.iter().map(|part| part.x).collect())))
+        let (mask, size) = (folder.join(format!("{name}.glow.png")), Glow::size((wide, tall)));
+        let power = match mask.exists() {
+            true => decode(&mask, size).map_err(|e| format!("{}: {e}", mask.display()))?.iter().map(|part| part.x * material.light).collect(),
+            false => vec![material.light; size.0 * size.1],
+        };
+        Some(Glow::new(size, power))
     } else {
         None
     };
+    let shine = glow.as_ref().map(|glow| Shine::new(&colors, (wide, tall), glow));
     let sum = colors.iter().fold(Vec3::default(), |sum, c| sum + *c);
     let bytes = colors.iter().map(|c| [c.x, c.y, c.z].map(|v| (v.clamp(0.0, 1.0).cbrt() * 255.0 + 0.5) as u8));
-    Ok((Texture::new((wide, tall), material.bump, material.skin(), bytes), Coat { mean: sum * (1.0 / (wide * tall) as f32), shine }))
+    let mut texture = Texture::new((wide, tall), material.bump, material.skin(), bytes);
+    texture.glow = glow;
+    Ok((texture, Coat { mean: sum * (1.0 / (wide * tall) as f32), shine }))
 }
 
 // 光っている面に貼る、真っ白な模様

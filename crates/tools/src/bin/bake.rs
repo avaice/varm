@@ -47,10 +47,8 @@ fn bake() -> Result<(), String> {
     stage(0.0, GLOW_PART);
     let glows = tracer.glow();
     stage(GLOW_PART, LIGHT_PART);
-    let mut grids = tracer.bake(&glows, samples);
-    let mut worn = tracer.wear(&grids);
-    tracer.kindle(&mut grids);
-    tracer.kindle(&mut worn);
+    let grids = tracer.bake(&glows, samples);
+    let worn = tracer.wear(&grids);
     stage(LIGHT_PART, AIR_PART);
     let air = air::bake(&tracer, &glows, samples);
 
@@ -58,9 +56,10 @@ fn bake() -> Result<(), String> {
     let (mut faces, mut solids) = (Vec::new(), Vec::new());
     for ((part, grid), worn) in level.parts.into_iter().zip(grids).zip(worn) {
         let Some(grid) = grid else { continue };
-        faces.push(Face { light: blocks.len(), ..part.face });
+        let first = blocks.len();
+        pack(&part.face, grid, worn, &mut blocks, &mut points);
+        faces.push(Face { light: first, ..part.face });
         solids.push(part.solid);
-        pack(grid, worn, &mut blocks, &mut points);
     }
     if faces.len() > MAX_FACES {
         return Err(format!("面が多すぎます（{}。{MAX_FACES} まで）", faces.len()));

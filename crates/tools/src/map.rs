@@ -455,8 +455,8 @@ mod tests {
     use varm::sunlit::Caster;
     use varm::player::{Input, Player};
     use crate::pack::pack;
-    use crate::shine::Coat;
-    use crate::trace::{Grid, Tracer};
+    use crate::shine::{Coat, Shine};
+    use crate::trace::{Cover, Grid, Tracer};
     use varm::baked::{CELLS, cells};
     use varm::math::Camera;
     use varm::render::Renderer;
@@ -503,9 +503,13 @@ mod tests {
                 r#"{{"type": "ramp", "material": "wall", "min": [3, 0, 3], "max": [5, 1, 6], "up": "{up}"}},
                    {{"type": "stairs", "material": "wall", "min": [3, 0, 3], "max": [5, 1, 6], "up": "{up}", "steps": 4}},
                    {{"type": "box", "material": "wall", "min": [3, 0, 3], "max": [5, 1, 6], "rotate": [10, 20, 30]}},
-                   {{"type": "cylinder", "material": "wall", "from": [3, 1, 3], "to": [5, 2, 6], "radius": 0.3}}"#
+                   {{"type": "cylinder", "material": "wall", "from": [3, 1, 3], "to": [5, 2, 6], "radius": 0.3}},
+                   {{"type": "cone", "material": "wall", "from": [3, 1, 3], "to": [5, 2, 6], "radius": 0.3, "sides": 5}},
+                   {{"type": "cone", "material": "wall", "from": [3, 1, 3], "to": [3, 2, 3], "radius": 0.2, "top": 0.4, "turn": 20}},
+                   {{"type": "convex", "material": "wall", "points": [[3, 0, 3], [5, 0, 3], [3, 0, 6], [3, 2, 3]], "faces": [[0, 1, 2], [0, 1, 3], [0, 2, 3], [1, 2, 3]]}},
+                   {{"type": "spot", "material": "wall", "center": [4, 3, 4], "aim": [5, 0, 5], "radius": 0.1, "depth": 0.3, "beam": 20, "color": [9, 9, 9]}}"#
             )).unwrap();
-            assert_eq!(level.solids.len(), 7);
+            assert_eq!(level.solids.len(), 11);
             for part in &level.parts {
                 let solid = &level.solids[part.solid];
                 assert!(part.face.points.iter().all(|p| solid.planes.iter().all(|(n, d)| n.dot(*p) < d + 1e-3)));
@@ -578,6 +582,50 @@ mod tests {
         assert!(sunny(v3(4.0, 1.5, 4.0)) > 100 && sunny(v3(1.5, 1.5, 4.0)) == 0 && sunny(v3(4.0, 1.5, 7.0)) == 0, "{} {}", sunny(v3(4.0, 1.5, 4.0)), sunny(v3(1.5, 1.5, 4.0)));
         assert!(at(v3(1.5, 1.5, 4.0)) & 0xFF > 0); // 日陰にも、照り返しは届く
         assert!(air.levels.len() > 1 && air.levels[1].1.iter().any(|texel| texel >> 24 > 50));
+    }
+
+    // 電球の連なりと、光る材質の面は、まわりの床を照らす。電球の付いた線には、当たり判定がない
+    #[test]
+    fn bulbs_and_glowing_faces_light_the_floor() {
+        let floor = r#"{"type": "box", "material": "wall", "min": [0, -1, 0], "max": [9, 0, 9]}"#;
+        // 床の上の点 (x, z) に届く光
+        let light = |scene: &Scene, x: f32, z: f32| {
+            let face = scene.faces.iter().find(|face| face.normal.y > 0.9 && face.width > 8.0).unwrap();
+            let at = v3(x, 0.0, z) - face.origin;
+            let ways = varm::baked::blend(scene, face, at.dot(face.s) * CELLS as f32, at.dot(face.t) * CELLS as f32);
+            [0, 1, 2].map(|c| (ways[0][c] + ways[1][c] + ways[2][c]) / 3.0)
+        };
+        let bulbs = r#"], "strings": [{"along": [[3, 2, 3], [6, 2, 3]], "gap": 0.5, "sag": 0.4, "radius": 0.02, "colors": [[4, 1, 0]], "power": 0.5, "wire": {"material": "wall", "radius": 0.01}}"#;
+        let strung = level(&format!("{floor}{bulbs}")).unwrap();
+        assert!((6..=8).contains(&strung.bulbs.len()) && strung.loose > 2 && strung.firm().len() == 1, "{} {}", strung.bulbs.len(), strung.loose);
+        assert!(strung.bulbs.iter().all(|bulb| (1.55..2.01).contains(&bulb.at.y)));
+        let scene = baked(strung, 0.5, 8);
+        let (under, away) = (light(&scene, 4.5, 3.0), light(&scene, 4.5, 8.0));
+        assert!(under[0] > away[0] + 0.3 && under[0] - away[0] > (under[1] - away[1]) * 3.0 && (under[2] - away[2]).abs() < 0.1, "{under:?} {away:?}");
+
+        let sign = r#"{"type": "box", "material": "wall", "min": [3, 0, 4], "max": [6, 2, 4.5], "panel": {"side": "+z", "material": "panel"}}"#;
+        let white = v3(0.5, 0.5, 0.5);
+        let shine = Shine::new(&[white; 64], (8, 8), &varm::glow::Glow::new((8, 8), vec![6.0; 64]));
+        let scene = painted(level(&format!("{floor}, {sign}")).unwrap(), vec![Coat { mean: white, shine: None }, Coat { mean: white, shine: None }, Coat { mean: white, shine: Some(shine) }], 8);
+        let (front, back) = (light(&scene, 4.5, 5.2), light(&scene, 4.5, 3.3));
+        assert!(front[0] > back[0] + 0.3, "{front:?} {back:?}");
+    }
+
+    // 三角の面では、面の外の点を見分ける
+    #[test]
+    fn covers_know_the_shape_of_the_face() {
+        let level = level(r#"{"type": "ramp", "material": "wall", "min": [3, 0, 3], "max": [7, 2, 7], "up": "+x"}, {"type": "box", "material": "wall", "min": [0, 0, 0], "max": [1, 1, 1]}"#).unwrap();
+        for part in &level.parts {
+            let (face, cover) = (&part.face, Cover::new(&part.face));
+            let (wide, tall) = (cells(face.width), cells(face.height));
+            let inside = (0..=tall).flat_map(|y| (0..=wide).map(move |x| (x, y))).filter(|(x, y)| cover.near(*x, *y, 0.01)).count();
+            let share = inside as f32 / ((wide + 1) * (tall + 1)) as f32;
+            assert!(if face.points.len() == 3 { (0.45..0.56).contains(&share) } else { share == 1.0 }, "{share}");
+            assert!(face.points.iter().all(|p| {
+                let p = *p - face.origin;
+                cover.near((p.dot(face.s) * CELLS as f32).round() as usize, (p.dot(face.t) * CELLS as f32).round() as usize, 1.0)
+            }));
+        }
     }
 
     // 汚れは壁ぎわの床に多く付き、光を消したり、明るくしすぎたりはしない
@@ -706,19 +754,24 @@ mod tests {
 
     // level を、材質の反射率 white で焼いたもの
     fn baked(level: Level, white: f32, samples: usize) -> Scene {
+        painted(level, vec![Coat { mean: v3(white, white, white), shine: None }; 2], samples)
+    }
+
+    fn painted(level: Level, coats: Vec<Coat>, samples: usize) -> Scene {
         let (grids, air) = {
-            let tracer = Tracer::new(&level, vec![Coat { mean: v3(white, white, white), shine: None }; 2]);
+            let tracer = Tracer::new(&level, coats);
             let glow = tracer.glow();
             (tracer.bake(&glow, samples), crate::air::bake(&tracer, &glow, 1))
         };
         let (mut faces, mut blocks, mut points) = (vec![], vec![], vec![]);
         for (part, grid) in level.parts.into_iter().zip(grids) {
             let Some(grid) = grid else { continue };
-            faces.push(Face { light: blocks.len(), ..part.face });
-            pack(grid, None, &mut blocks, &mut points);
+            let first = blocks.len();
+            pack(&part.face, grid, None, &mut blocks, &mut points);
+            faces.push(Face { light: first, ..part.face });
         }
         let texture = || Texture::new((4, 4), 1.0, Skin::default(), (0..16u8).map(|i| [i * 15, i * 9, i * 3]));
-        let scene = Scene { sun: level.sun, sky: level.sky, attack: level.attack, defend: vec![], sites: vec![], links: vec![], textures: vec![texture(), texture()], faces, solids: level.solids, blocks, points, vis: Default::default(), index: Default::default(), sunlit: Default::default(), minimap: None, dome: vec![], air: Default::default() };
+        let scene = Scene { sun: level.sun, sky: level.sky, attack: level.attack, defend: vec![], sites: vec![], links: vec![], textures: vec![texture(), texture(), texture()], faces, solids: level.solids, blocks, points, vis: Default::default(), index: Default::default(), sunlit: Default::default(), minimap: None, dome: vec![], air: Default::default() };
         Scene::read(&[scene.write(crate::texture::pack), air.tail()].concat()).unwrap()
     }
 

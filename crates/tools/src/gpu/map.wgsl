@@ -3,8 +3,9 @@
 struct Slab {
     plane: vec4f, // 法線と、法線 · 点
     uv: vec4f,    // Face::uv
-    emit: vec4f,  // 光る面の色の 3 乗根と、光る面なら 1
+    emit: vec4f,  // 照明なら、色の 3 乗根と 1。自分で光る材質なら、1 m に並ぶ glows の点の数（2 を底とする対数）、使う段、0、-1
     skin: vec4f,  // 高さの差を傾きにする割合、つやの強さ（高さ 0 での値と、1 までの増え方）、細かい凹凸の番号（なければ -1）
+    glow: vec4f,  // glows の読んでよい範囲（左、上、右、下）
     light: vec4u, // 焼いた光のまとまりの始まり、横に並ぶ数、光の点の間隔の数（横 | 縦 << 16）、つやのある床の番号
 }
 
@@ -31,6 +32,7 @@ struct Shade {
 @group(1) @binding(8) var even: sampler; // 高さと凹凸を読む
 
 @group(2) @binding(0) var picture: texture_2d<f32>; // 色と、模様の高さ
+@group(2) @binding(1) var glows: texture_2d<f32>;   // 自分で光る強さ
 
 struct Corner {
     @location(0) at: vec3f,
@@ -160,7 +162,12 @@ fn tile(in: Spot) -> vec3f {
     for (var i = 0.5; i < count; i += 1.0) {
         arriving += baked(slab.light, in.st + along * (i / count - 0.5));
     }
-    let light = arriving * (faces * faces * ((1.0 + grain.z) / (1.0 + dot(slope, slope)) / count));
+    let weight = faces * faces * ((1.0 + grain.z) / (1.0 + dot(slope, slope)));
+    var light = arriving * (weight / count);
+    if (slab.emit.w < 0.0) {
+        let level = max(slab.emit.y, slab.emit.x + log2(pixel * 2.0));
+        light += textureSampleLevel(glows, even, clamp(uv, slab.glow.xy, slab.glow.zw), level).r * (weight.x + weight.y + weight.z);
+    }
     let keep = struck(in.face, in.st, pixel);
     let color = texel.rgb * root(light * (1.0 / MAX)) * keep.x * shaded(in.list, in.place);
     if (slab.light.w == 0u || f32(slab.light.w) != view.floor.x) {

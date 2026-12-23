@@ -4,6 +4,7 @@ use varm::{
     air::{Mist, SLICES, COLUMNS},
     baked::{self, BLOCK},
     dome::{self, Dome},
+    glow::Glow,
     light::{MAX, pack},
     overlay::{Scout, Skins},
     scene::{Face, Texture},
@@ -30,6 +31,7 @@ struct Slab {
     uv: [f32; 4],
     emit: [f32; 4],
     skin: [f32; 4],
+    glow: [f32; 4],
     light: [u32; 4],
 }
 
@@ -56,10 +58,23 @@ impl Map {
             let texture = &scene.textures[face.texture];
             let ((grain, mean), gloss) = (skins.looks[face.texture], texture.skin.mirror());
             let columns = baked::cells(face.width).div_ceil(BLOCK);
+            // 自分で光る材質の、一番細かい段の 1 m に並ぶ升の数（2 を底とする対数）と、使う段と、読んでよい範囲
+            let (emit, glow) = texture.glow.as_ref().filter(|_| !lamp(face)).map_or((rgba(root(face.emit), lamp(face) as u8 as f32), [0.0; 4]), |glow| {
+                let (level, half) = glow.level(&face.uv, 1.0 / baked::CELLS as f32);
+                let (wide, tall, _) = glow.levels[0];
+                let many = wide as f32 * face.uv[1].abs() * tall as f32 * face.uv[3].abs();
+                let ends = |axis: usize, length: f32| {
+                    let [a, b] = [0.0, length].map(|at| face.uv[axis * 2] + Glow::inside(at, half[axis], length) * face.uv[axis * 2 + 1]);
+                    (a.min(b), a.max(b))
+                };
+                let ((left, right), (top, bottom)) = (ends(0, face.width), ends(1, face.height));
+                ([many.max(1e-9).log2() * 0.5, level as f32, 0.0, -1.0], [left, top, right, bottom])
+            });
             Slab {
                 plane: rgba(face.normal, face.distance),
                 uv: face.uv,
-                emit: rgba(root(face.emit), lamp(face) as u8 as f32),
+                emit,
+                glow,
                 skin: [
                     4.0 * texture.bump.max(0.01) / texels(&face.uv, (texture.wide, texture.tall)),
                     gloss * (1.0 - mean / 160.0),
@@ -252,7 +267,7 @@ fn grains(ctx: &Context, skins: &Skins) -> w::Texture {
     ctx.picture((GRAIN, GRAIN), skins.grains.len(), count, LIGHT, cast_slice(&data))
 }
 
-// 模様を、縮めた段まで送る。上の 8 ビットは高さ
+// 模様と、自分で光る強さを、縮めた段まで送る。模様の上の 8 ビットは高さ
 fn picture(ctx: &Context, texture: &Texture) -> w::BindGroup {
     let (size, mut data) = texture.finest();
     let mut mips = 1;
@@ -266,7 +281,13 @@ fn picture(ctx: &Context, texture: &Texture) -> w::BindGroup {
         mips += 1;
         small = level.half();
     }
-    skin(ctx, &ctx.picture(size, 1, mips, PICTURE, cast_slice(&data)))
+    let image = ctx.picture(size, 1, mips, PICTURE, cast_slice(&data));
+    let glow = texture.glow.as_ref().map_or(ctx.picture((1, 1), 1, 1, w::TextureFormat::R16Float, &[0; 2]), |glow| {
+        let data: Vec<u16> = glow.levels.iter().flat_map(|(_, _, power)| power.iter().map(|v| half_float(*v))).collect();
+        ctx.picture((glow.levels[0].0, glow.levels[0].1), 1, glow.levels.len(), w::TextureFormat::R16Float, cast_slice(&data))
+    });
+    let [image, glow] = [image, glow].map(|picture| picture.create_view(&Default::default()));
+    ctx.bind(&ctx.coat, &[w::BindingResource::TextureView(&image), w::BindingResource::TextureView(&glow)])
 }
 
 // 空を、立方体の 6 面の絵にする
@@ -294,7 +315,7 @@ fn sky(ctx: &Context, scene: &Scene) -> w::TextureView {
     ctx.picture((side, side), 6, 1, PICTURE, cast_slice(&data)).create_view(&w::TextureViewDescriptor { dimension: Some(w::TextureViewDimension::Cube), ..Default::default() })
 }
 
-// 絵 1 枚の束。マップの模様と、人物の模様に使う
+// 絵 1 枚の束。人物の模様に使う
 pub(super) fn skin(ctx: &Context, picture: &w::Texture) -> w::BindGroup {
     ctx.bind(&ctx.skin, &[w::BindingResource::TextureView(&picture.create_view(&Default::default()))])
 }

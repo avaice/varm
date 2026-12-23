@@ -285,10 +285,11 @@ impl<'a> Tracer<'a> {
         let [a, b] = [from, (to.0 - 1, to.1 - 1)].map(|(x, y)| self.place(face, x as f32, y as f32));
         let lights = self.lights((a + b) * 0.5, (b - a).length() * 0.5 + 0.2, part.round.is_none().then_some(face.normal));
         let list = || (from.1..to.1).flat_map(|y| (from.0..to.0).map(move |x| (x, y)));
+        let cover = Cover::new(face);
         // 点の場所と、そのまわりに立体に埋まった所があるか
         let dots: Vec<Option<(Vec3, bool)>> = list().map(|(x, y)| {
             let p = self.place(face, x as f32, y as f32);
-            if !self.level.playable(p) {
+            if !self.level.playable(p) || !cover.near(x, y, 2.0) {
                 return None;
             }
             let corners = [(-0.5, -0.5), (0.5, -0.5), (-0.5, 0.5), (0.5, 0.5)].map(|(dx, dy)| self.place(face, x as f32 + dx, y as f32 + dy));
@@ -583,6 +584,30 @@ impl Work {
         let mut light: Vec<Light> = soft.iter().zip(&sharp).map(|(a, b)| std::array::from_fn(|i| a[i] + b.unwrap_or_default()[i])).collect();
         spread(&mut light, &mut valid, width, height);
         Some(Grid { width, height, light })
+    }
+}
+
+// 面の形。光の点は、面を囲む長方形に並ぶので、斜めの面や三角の面では、面の外の点を見分ける
+pub(crate) struct Cover(Vec<(f32, f32, f32)>); // 辺ごとの、内側への向き（横と縦）と、辺の位置。長さは点の間隔を 1 とする。長方形の面なら空
+
+impl Cover {
+    pub fn new(face: &Face) -> Cover {
+        let points: Vec<(f32, f32)> = face.points.iter().map(|p| *p - face.origin).map(|p| (p.dot(face.s) * CELLS as f32, p.dot(face.t) * CELLS as f32)).collect();
+        let edges = || points.iter().zip(points.iter().cycle().skip(1));
+        let area = edges().map(|(a, b)| a.0 * b.1 - a.1 * b.0).sum::<f32>() * 0.5;
+        if area.abs() > face.width * face.height * (CELLS * CELLS) as f32 * 0.99 {
+            return Cover(Vec::new());
+        }
+        Cover(edges().filter_map(|(a, b)| {
+            let (x, y) = (b.0 - a.0, b.1 - a.1);
+            let long = x.hypot(y) * area.signum();
+            (long.abs() > 1e-4).then(|| (-y / long, x / long, (x * a.1 - y * a.0) / long))
+        }).collect())
+    }
+
+    // 点 (x, y) が、面の中か、面から margin 以内にあるか
+    pub fn near(&self, x: usize, y: usize, margin: f32) -> bool {
+        self.0.iter().all(|(across, down, at)| across * x as f32 + down * y as f32 - at > -margin)
     }
 }
 

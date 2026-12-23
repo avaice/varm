@@ -1,6 +1,7 @@
 // 焼いたマップのデータ。bake が書き、ゲームが読む
 use crate::air::Air;
 use crate::baked::{self, BLOCK, CELLS, SHIFTS, cells, points};
+use crate::glow::Glow;
 use crate::lanes::{Job, Lanes};
 use crate::light::{Sky, cbrt};
 use crate::detail::{Detail, SPAN};
@@ -16,7 +17,7 @@ use alloc::vec::Vec;
 use compression::deflate::Deflate;
 use compression::inflate::{Format, Inflate};
 
-const MAGIC: u32 = 0x4153_504B; // "KPSA"
+const MAGIC: u32 = 0x4253_504B; // "KPSB"
 
 // 材質の表面の様子
 #[derive(Clone, Copy, PartialEq, Debug, Default)]
@@ -58,6 +59,7 @@ pub struct Texture {
     pub tone: Vec3, // 平均の反射率
     pub texels: Vec<u32>,
     pub(crate) detail: Option<Detail>, // texels よりさらに 2 倍細かい段。目の前で見るときに使う
+    pub glow: Option<Glow>,            // 自分で光る材質の、光る強さ
 }
 
 const THIN: usize = 128; // 横がこれ以上の模様は、一番細かい段を Detail で持つ
@@ -73,7 +75,7 @@ impl Texture {
         let part = |v: u32| (v & 255) as f32 / 255.0;
         let some = texels.iter().step_by(67).map(|p| [p >> 16, p >> 8, *p].map(part)).map(|[r, g, b]| v3(r * r * r, g * g * g, b * b * b));
         let tone = some.fold(Vec3::default(), |sum, color| sum + color) * (1.0 / texels.len().div_ceil(67).max(1) as f32);
-        Texture { wide, tall, bump, skin, tone, texels, detail: None }
+        Texture { wide, tall, bump, skin, tone, texels, detail: None, glow: None }
     }
 
     pub fn colors(&self) -> impl Iterator<Item = [u8; 3]> + '_ {
@@ -90,6 +92,7 @@ impl Texture {
             tone: self.tone,
             texels: Cpu::detect().run(Half(self)),
             detail: None,
+            glow: None,
         })
     }
 
@@ -486,8 +489,15 @@ impl Scene {
             let size = (size & 0xFFFF, size >> 16);
             let (bump, gloss) = (r.f32()?, r.f32()?);
             let grain = *Grain::ALL.get(r.u32()? as usize)?;
+            let most = r.f32()?;
+            let glow = if most > 0.0 && size.0 * size.1 > 0 {
+                let size = Glow::size(size);
+                Some(Glow::new(size, r.bytes(size.0 * size.1)?.iter().map(|v| (*v as f32 / 255.0) * (*v as f32 / 255.0) * most).collect()))
+            } else {
+                None
+            };
             let len = r.u32()? as usize;
-            Some((size, bump, Skin { grain, gloss }, r.bytes(len)?))
+            Some((size, bump, Skin { grain, gloss }, glow, r.bytes(len)?))
         })?;
         let (size, len) = (r.u32()? as usize, r.u32()? as usize);
         let shape = unpack(r.bytes(len)?, size)?;
@@ -543,13 +553,13 @@ impl Scene {
             let finest = finest.get_mut(face.texture)?;
             *finest = finest.min(fineness(&face.uv, pictures[face.texture].0));
         }
-        for ((size, bump, skin, data), mut fine) in pictures.into_iter().zip(finest) {
+        for ((size, bump, skin, glow, data), mut fine) in pictures.into_iter().zip(finest) {
             let mut texture = Texture::read(size, bump, skin, data)?;
             // 一番細かいページでも使わない段は捨てる
             while fine >= core::f32::consts::SQRT_2 && let Some(half) = texture.half() {
                 (texture, fine) = (half, fine / 2.0);
             }
-            scene.textures.push(texture.thin());
+            scene.textures.push(Texture { glow, ..texture.thin() });
         }
         let vis = &scene.vis;
         let valid = !scene.attack.is_empty()
@@ -738,6 +748,13 @@ impl Scene {
             w.f32(t.bump);
             w.f32(t.skin.gloss);
             w.u32(t.skin.grain as usize);
+            // 光る強さは、一番強い所を 1 とした割合の平方根を 8 ビットにする
+            let glow = t.glow.as_ref().map(|glow| &glow.levels[0]);
+            let most = glow.map_or(0.0, |(_, _, power)| power.iter().fold(0.0f32, |most, v| most.max(*v)));
+            w.f32(most);
+            if let Some((_, _, power)) = glow.filter(|_| most > 0.0) {
+                w.data.extend(power.iter().map(|v| (libm::sqrtf(v / most) * 255.0 + 0.5) as u8));
+            }
             let data = pack(t);
             w.u32(data.len());
             w.data.extend_from_slice(&data);

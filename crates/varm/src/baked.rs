@@ -48,8 +48,9 @@ pub fn light(scene: &Scene, face: &Face, x: usize, y: usize) -> Light {
     sum.map(|v| (v >> 18).min(1 << 24) as i32)
 }
 
-// 面の上の場所（点の間隔を 1 とする）の光。3 方向それぞれの赤、緑、青
+// 面の上の場所（点の間隔を 1 とする）の光に、面が自分で出す光を足したもの。3 方向それぞれの赤、緑、青
 pub fn blend(scene: &Scene, face: &Face, x: f32, y: f32) -> [[f32; 3]; 3] {
+    let own = scene.textures[face.texture].glow.as_ref().map_or(0.0, |glow| glow.at(face, x / CELLS as f32, y / CELLS as f32));
     let (wide, tall) = (cells(face.width), cells(face.height));
     let (x, y) = (x.clamp(0.0, wide as f32), y.clamp(0.0, tall as f32));
     let (column, row) = ((x as usize).min(wide - 1) / BLOCK, (y as usize).min(tall - 1) / BLOCK);
@@ -63,7 +64,7 @@ pub fn blend(scene: &Scene, face: &Face, x: f32, y: f32) -> [[f32; 3]; 3] {
     };
     let ((x, fx), (y, fy)) = (place(x, column, across), place(y, row, down));
     let first = (block >> 3) as usize + y * across + x;
-    let mut sum = [[0.0; 3]; 3];
+    let mut sum = [[own; 3]; 3];
     for (at, weight) in [(0, (1.0 - fx) * (1.0 - fy)), (1, fx * (1.0 - fy)), (across, (1.0 - fx) * fy), (across + 1, fx * fy)] {
         for (sum, color) in sum.iter_mut().zip(&scene.points[(first + at) * 3..][..3]) {
             sum.iter_mut().zip(expand(*color)).for_each(|(sum, part)| *sum += part * weight);
