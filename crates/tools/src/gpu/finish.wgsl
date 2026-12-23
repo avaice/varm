@@ -1,13 +1,12 @@
-// 描いた絵の仕上げ。varm の air（霞）、flare（一瞬の明かり）、post（露出、にじみ、色の調子、角の暗さ、粒子）、mirror（ぼかし）と同じ計算
+// 描いた絵の仕上げ。varm の air（霞）、post（露出、にじみ、色の調子、角の暗さ、粒子）、mirror（ぼかし）と同じ計算
 
 @group(0) @binding(1) var soft: sampler;
 @group(0) @binding(2) var scene: texture_2d<f32>; // 描いた色
 @group(0) @binding(3) var near: texture_2d<f32>;  // 1/z と、霞の区切りの上での位置
-@group(0) @binding(4) var glow: texture_2d<f32>;  // 足す光と、霞や明かりの掛かる割合
+@group(0) @binding(4) var glow: texture_2d<f32>;  // 足す光と、霞の掛かる割合
 @group(0) @binding(5) var air: texture_3d<f32>;   // 目からそこまでに足される光と、奥の光が残る割合
 @group(0) @binding(6) var cells: texture_2d<f32>; // 画面を升に分けた明るさ
 @group(0) @binding(7) var wide: texture_2d<f32>;  // その半分の細かさのもの
-@group(0) @binding(8) var gain: texture_2d<f32>;  // 一瞬の明かりで、升ごとに何倍明るくなるか
 @group(0) @binding(9) var grains: texture_2d<f32>;
 @group(0) @binding(10) var hud: texture_2d<f32>;
 @group(0) @binding(11) var<storage, read> exposure: f32;
@@ -42,14 +41,14 @@ fn light(uv: vec2f) -> vec3f {
     return min(cube(textureSampleLevel(scene, soft, uv, 0.0).rgb) * MAX + textureSampleLevel(glow, soft, uv, 0.0).rgb, vec3f(MAX));
 }
 
-// 升ごとの明るさの平均と、1/z の平均
+// 升ごとの明るさの平均
 @fragment fn shrink(in: Spot) -> @location(0) vec4f {
-    var sum = vec4f(0.0);
+    var sum = vec3f(0.0);
     for (var i = 0u; i < 256u; i++) {
         let uv = in.uv + ((vec2f(vec2u(i % 16u, i / 16u)) + 0.5) / 16.0 - 0.5) / view.size.zw;
-        sum += vec4f(haze(uv, light(uv), textureSampleLevel(glow, soft, uv, 0.0).a), textureSampleLevel(near, soft, uv, 0.0).r);
+        sum += haze(uv, light(uv), textureSampleLevel(glow, soft, uv, 0.0).a);
     }
-    return sum / 256.0;
+    return vec4f(sum / 256.0, 1.0);
 }
 
 var<workgroup> sums: array<f32, 64>;
@@ -73,27 +72,6 @@ var<workgroup> sums: array<f32, 64>;
         let goal = clamp(view.look.z / max(sums[0] / f32(count), 0.01), EXPOSURE.x, EXPOSURE.y);
         adapting = mix(adapting, goal, select(view.eye.w, 1.0, adapting == 0.0));
     }
-}
-
-struct Lit {
-    @location(0) cell: vec4f,
-    @location(1) gain: vec4f,
-}
-
-// 撃った瞬間の火などが照らす分。暗い所ほど、同じ光でも大きく明るくなる
-@fragment fn kindle(in: Spot) -> Lit {
-    let cell = textureLoad(cells, vec2i(in.at.xy), 0);
-    var sum = vec3f(0.0);
-    if (cell.a > 0.0) {
-        let at = view.eye.xyz + way(vec2f(in.uv.x * 2.0 - 1.0, 1.0 - in.uv.y * 2.0)) / cell.a;
-        for (var i = 0u; i < u32(view.noise.z); i++) {
-            let gap = view.lamps[i * 2u].xyz - at;
-            sum += view.lamps[i * 2u + 1u].rgb / (dot(gap, gap) + 0.25);
-        }
-        sum *= PALE * 3.0 / (cell.r + cell.g + cell.b + 0.012);
-        sum *= MOST / max(max(sum.r, max(sum.g, sum.b)), MOST);
-    }
-    return Lit(vec4f(cell.rgb * (1.0 + sum), 1.0), vec4f(1.0 + sum, 1.0));
 }
 
 fn cell(at: vec2i) -> vec4f {
@@ -140,8 +118,7 @@ fn cell(at: vec2i) -> vec4f {
     if (ui.a == 0.0 || view.size.x == 0.0) {
         return vec4f(ui.rgb, 1.0);
     }
-    let share = textureSampleLevel(glow, soft, in.uv, 0.0).a;
-    var color = haze(in.uv, light(in.uv) * mix(vec3f(1.0), textureSampleLevel(gain, soft, in.uv, 0.0).rgb, share), share);
+    var color = haze(in.uv, light(in.uv), textureSampleLevel(glow, soft, in.uv, 0.0).a);
     color = mix(color, textureSampleLevel(cells, soft, in.uv, 0.0).rgb, view.look.x);
 
     // 画面の角を少し暗くし、粒子を足してから、色の調子を決める曲線に通す

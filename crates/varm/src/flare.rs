@@ -1,4 +1,4 @@
-// 撃った瞬間の火や爆発で、まわりが明るくなる。マップの面を塗った後、人物や煙を描く前に、画素の色を
+// 撃った瞬間の火や爆発で、まわりが明るくなる。マップの面を塗ってすぐ、となりの面とのふちを混ぜる前に、画素の色を
 // （焼いた光 + 明かりの光）÷ 焼いた光 の倍にする。面の色と、焦げ跡や凹凸はそのまま残る。
 // 倍率は、CELL 画素四方の升の四隅で面ごとに求めて、間をなめらかにつなぐ
 use crate::baked::{CELLS, cells, mean};
@@ -7,10 +7,8 @@ use crate::light::cbrt;
 use crate::math::{Camera, Vec3, small, v3};
 use crate::model::Bone;
 use crate::post::CELL;
-use crate::render::Renderer;
 use crate::scene::Scene;
 use crate::sight::{FOG, Linear, Sight};
-use crate::work::Workers;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -21,7 +19,7 @@ pub const WRAP: f32 = 0.35; // 同じ物の、人物での値。肌や布は、�
 pub const FAINT: f32 = 0.03; // 離れるほど弱まって、本当ならこの強さになる所で、ちょうど 0 にする
 pub const DIM: f32 = 0.004; // 焼いた光がこれより弱い所は、画素の色から面の色を求められない
 const ONE: f32 = 4096.0; // 倍率 1。色は 3 乗根で表しているので、倍率も 3 乗根にする
-const MOST: f32 = 500.0; // 倍率の上限。16 ビットに収める
+pub const MOST: f32 = 500.0; // 倍率の上限。16 ビットに収める
 const WAYS: usize = 4; // 1 つの升の中で、倍率を覚えておく面の数
 
 // 絵の 1 枚の間だけ点く明かり
@@ -210,26 +208,23 @@ pub fn arriving(lamps: &[Lamp], at: Vec3) -> Vec3 {
 }
 
 // 今の絵の中での、明かり 1 つ
-struct Bulb<'a> {
+pub(crate) struct Bulb<'a> {
     lamp: &'a Lamp,
     cells: [usize; 4], // 光の届く升の範囲（左、右、上、下）
 }
 
-impl Renderer {
-    // begin のすぐ後に呼ぶ。人物には、mesh と bent で当てる
-    pub fn lamps(&mut self, scene: &Scene, camera: &Camera, mut lamps: Vec<Lamp>, workers: &impl Workers) {
-        lamps.truncate(LAMPS);
-        self.lamps = lamps;
-        let (width, height, stride, cpu) = (self.width, self.height, self.stride(), self.cpu);
-        let half = (self.half * width as f32 / height as f32, self.half);
-        let count = (width as f32 / CELL as f32, height as f32 / CELL as f32);
-        let bulbs: Vec<Bulb> = self.lamps.iter().filter_map(|lamp| Some(Bulb { lamp, cells: lamp.cells(camera, half, count)? })).collect();
-        let (Some(top), Some(bottom)) = (bulbs.iter().map(|bulb| bulb.cells[2]).min(), bulbs.iter().map(|bulb| bulb.cells[3]).max()) else { return };
-        let (sight, bulbs) = (&self.sight, &bulbs[..]);
-        workers.each(self.pixels.chunks_mut(stride * CELL).enumerate().take(bottom).skip(top).collect(), |(band, pixels)| {
-            cpu.run(Kindle { scene, sight, bulbs, band, stride, pixels });
-        });
+impl Bulb<'_> {
+    // 上から band 番目の、升の行に届くか
+    #[inline(always)]
+    pub fn reaches(&self, band: usize) -> bool {
+        (self.cells[2]..self.cells[3]).contains(&band)
     }
+}
+
+// lamps のうち、映る所に光が届くもの。half は視野の半分の tan、size は絵の大きさ
+pub(crate) fn bulbs<'a>(lamps: &'a [Lamp], camera: &Camera, half: (f32, f32), size: (usize, usize)) -> Vec<Bulb<'a>> {
+    let count = (size.0 as f32 / CELL as f32, size.1 as f32 / CELL as f32);
+    lamps.iter().filter_map(|lamp| Some(Bulb { lamp, cells: lamp.cells(camera, half, count)? })).collect()
 }
 
 // 升の四隅での倍率。どこも 1 なら None。青、緑、赤、1 の順の 16 ビットを、左の角と右の角の順に並べる
@@ -278,15 +273,19 @@ fn gains<L: Lanes>(scene: &Scene, sight: &Sight, bulbs: &[Bulb], face: usize, (c
     }
     let (s, t) = (L::getf(L::mulf(s, all(CELLS as f32))), L::getf(L::mulf(t, all(CELLS as f32))));
     let count = (cells(shape.width), cells(shape.height));
-    let light = |i: usize| mean::<L>(scene, shape, count, s[i], t[i]);
-    let right = [light(1), light(3)];
-    let left = match before {
-        Some(left) => left,
-        None => [light(0), light(2)],
-    };
-    // 角ごとの (赤, 緑, 青, 0) を、色ごとに並べ替える
-    let (a, b) = (L::low32s(left[0], left[1]), L::low32s(right[0], right[1]));
-    let (c, d) = (L::up32s(left[0], left[1]), L::up32s(right[0], right[1]));
+    // 左の角は、左の升の右の角と同じなので、分かっていれば使い回す
+    let mut lights = [zero; 4]; // 左の上と下、右の上と下の角の、(赤, 緑, 青, 0)
+    let mut known = 0;
+    if let Some(left) = before {
+        ([lights[0], lights[1]], known) = (left, 2);
+    }
+    for (i, light) in lights.iter_mut().enumerate().skip(known) {
+        let k = i / 2 + i % 2 * 2;
+        *light = mean::<L>(scene, shape, count, s[k], t[k]);
+    }
+    // 色ごとに並べ替える
+    let (a, b) = (L::low32s(lights[0], lights[1]), L::low32s(lights[2], lights[3]));
+    let (c, d) = (L::up32s(lights[0], lights[1]), L::up32s(lights[2], lights[3]));
     let own = [L::low32s(a, b), L::up32s(a, b), L::low32s(c, d)]; // 上の左、上の右、下の左、下の右
     let gain = |c: usize| {
         let more = L::mulf(sum[c], L::over(L::addf(own[c], all(DIM))));
@@ -294,17 +293,17 @@ fn gains<L: Lanes>(scene: &Scene, sight: &Sight, bulbs: &[Bulb], face: usize, (c
     };
     let (blue_green, red) = (L::pack32(gain(2), gain(1)), L::pack32(gain(0), L::all32(ONE as i32)));
     let (blue_red, green) = (L::low16(blue_green, red), L::up16(blue_green, red));
-    (Some([L::low16(blue_red, green), L::up16(blue_red, green)]), Some(right))
+    (Some([L::low16(blue_red, green), L::up16(blue_red, green)]), Some([lights[2], lights[3]]))
 }
 
 // 1 つの帯（CELL 行）の画素に、倍率を掛ける
-struct Kindle<'a> {
-    scene: &'a Scene,
-    sight: &'a Sight,
-    bulbs: &'a [Bulb<'a>],
-    band: usize,
-    stride: usize,
-    pixels: &'a mut [u32],
+pub(crate) struct Kindle<'a> {
+    pub scene: &'a Scene,
+    pub sight: &'a Sight,
+    pub bulbs: &'a [Bulb<'a>],
+    pub band: usize,
+    pub stride: usize,
+    pub pixels: &'a mut [u32],
 }
 
 // 升の中の、面 1 つ分の倍率。画素 2 つずつ
@@ -323,7 +322,7 @@ impl Job for Kindle<'_> {
         let rows = &sight.rows[top..(top + CELL).min(sight.height)];
         let line = width.next_multiple_of(4);
         assert!(stride % 4 == 0 && stride >= line && !rows.is_empty() && pixels.len() + stride >= rows.len() * stride + line);
-        let here = |bulb: &&Bulb| (bulb.cells[2]..bulb.cells[3]).contains(&band);
+        let here = |bulb: &&Bulb| bulb.reaches(band);
         let (Some(first), Some(last)) = (bulbs.iter().filter(here).map(|bulb| bulb.cells[0]).min(), bulbs.iter().filter(here).map(|bulb| bulb.cells[1]).max()) else { return };
         let half = L::all8(0x80);
         // 1 行の中で、画素の色に倍率を掛ける。x は 4 の倍数、gain は x の画素での倍率、step は 2 画素進むごとの増え方

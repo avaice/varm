@@ -130,6 +130,7 @@ impl Post {
 
     // renderer の画素を、画面の色（0x00RRGGBB）に直す
     pub fn develop(&mut self, renderer: &mut Renderer, seconds: f32, workers: &impl Workers) {
+        renderer.outline();
         let (width, height, stride, cpu) = (renderer.width, renderer.height, renderer.stride(), renderer.cpu);
         self.resize(width, height);
         self.seed = self.seed.wrapping_mul(0x9E37_79B1).wrapping_add(0x85EB_CA6B);

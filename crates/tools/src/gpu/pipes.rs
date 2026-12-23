@@ -1,6 +1,6 @@
 // GPU への命令の型（パイプライン）と、絵や表を作る道具
 use super::*;
-use varm::{air, baked, light, overlay as own, shade::SIDE, sprite, surface};
+use varm::{air, baked, flare, light, muzzle, objects, overlay as own, puff, shade::SIDE, sprite, surface};
 
 pub(super) const COLOR: w::TextureFormat = w::TextureFormat::Rgb10a2Unorm; // 明るさの 3 乗根
 pub(super) const CLOSE: w::TextureFormat = w::TextureFormat::Rg16Float; // 1/z と、霞の区切りの上での位置
@@ -9,7 +9,7 @@ pub(super) const DEPTH: w::TextureFormat = w::TextureFormat::Depth32Float;
 pub(super) const PICTURE: w::TextureFormat = w::TextureFormat::Bgra8Unorm; // 0xAARRGGBB
 pub(super) const SAMPLES: u32 = 4; // 1 画素を何点で描くか。形のふちをなめらかにする
 pub(super) const NEAR: f32 = 0.05;
-pub(super) const LAMPS: usize = 24; // 一度に点く明かりの数
+pub(super) const LAMPS: usize = flare::LAMPS; // 一度に点く明かりの数
 pub(super) const SHADES: usize = 256; // 一度に影を落とす面の数。同じ面に 2 つ落ちれば 2 と数える
 pub(super) const SHEETS: usize = 96; // 影の絵の数。平らにつながった床では、1 枚を何枚もの面に使う
 pub(super) const GRIPS: usize = 4; // 一度に手に持つ物の数
@@ -19,7 +19,6 @@ pub(super) const GRIPS: usize = 4; // 一度に手に持つ物の数
 pub(super) enum Wash {
     Blur,
     Shrink,
-    Kindle,
     Halve,
     Spread,
     Develop,
@@ -38,22 +37,26 @@ pub(super) struct Context {
     pub skin: w::BindGroupLayout,
     pub effect: w::BindGroupLayout,
     pub grip: w::BindGroupLayout,
+    pub heap: w::BindGroupLayout, // 重ね終わった煙
     pub depths: w::RenderPipeline, // マップの奥行きだけを先に描く。隠れる所を塗らずに済む
     pub maps: [w::RenderPipeline; 2], // 画面と、床に映る側。下の 2 つも同じ
     pub skies: [w::RenderPipeline; 2],
     pub people: [[w::RenderPipeline; 2]; 2], // 中の 2 つは、右回りの面が表のものと、左回りの面が表のもの
-    pub strokes: [w::RenderPipeline; 5], // effects::Kind の順
+    pub strokes: [w::RenderPipeline; 4], // effects::Kind の順
+    pub daub: w::RenderPipeline, // 煙の塊を重ねておくもの
+    pub billow: w::RenderPipeline, // それを画面に重ねるもの
     pub glint: w::RenderPipeline, // 床に映る電球
     pub hand: w::RenderPipeline,
-    pub washes: [w::RenderPipeline; 6], // Wash の順
+    pub washes: [w::RenderPipeline; 5], // Wash の順
     pub expose: w::ComputePipeline,
-    pub cloud: w::TextureView,
-    pub flare: w::TextureView,
+    pub flare: w::TextureView, // 銃口の火
+    pub lumps: w::TextureView, // 煙の塊
     pub grains: w::TextureView,
-    pub air: w::Texture, // 目から見た霞。1 枚の絵ごとに書き換える。下の 3 つも同じ
+    pub air: w::Texture, // 目から見た霞。1 枚の絵ごとに書き換える。下の 4 つも同じ
     pub views: [w::Buffer; 2], // 画面と、床に映る側
     pub shades: w::Buffer,
     pub shadows: w::Texture,
+    pub dark: w::Texture, // 爆発の光の、物の陰
 }
 
 // シェーダーで使う定数。CPU の描画で使う値を、そのまま渡す
@@ -63,10 +66,10 @@ fn constants() -> String {
     let list = |kind: &str, v: Vec<String>| format!("array<{kind}, {}>({})", v.len(), v.join(", "));
     // CPU の側では、青、緑、赤の順
     let rgb = |v: [f32; 3]| vec(&[v[2], v[1], v[0]]);
-    let lumps = own::LUMPS.iter().flat_map(|(at, size, shade)| [vec(&[at.x, at.y, at.z, *size]), vec(&[*shade, 0.0, 0.0, 0.0])]).collect();
     [
         ("NEAR", f(NEAR)),
         ("LAMPS", format!("{LAMPS}")),
+        ("SAMPLES", format!("{SAMPLES}")),
         ("MAX", f(light::MAX)),
         ("CELLS", f(baked::CELLS as f32)),
         ("BLOCK", format!("{}u", baked::BLOCK)),
@@ -75,9 +78,17 @@ fn constants() -> String {
         ("BASE", f(own::BASE)),
         ("FAINT", f(own::FAINT)),
         ("CALM", f(own::CALM)),
-        ("FLARE", f(own::FLARE as f32)),
-        ("CLOUD", f(own::CLOUD as f32)),
-        ("LUMPS", list("vec4f", lumps)),
+        ("REST", f(flare::REST)),
+        ("WRAP", f(flare::WRAP)),
+        ("DIM", f(flare::DIM)),
+        ("MOST", f(flare::MOST)),
+        ("ROUND", f(flare::ROUND as f32)),
+        ("SOFT", vec(&[puff::SOFT.0, puff::SOFT.1])),
+        ("SOLID", f(puff::SOLID)),
+        ("SHUT", f(puff::SHUT)),
+        ("REACH", f(puff::REACH)),
+        ("DEEP", f(puff::DEEP)),
+        ("FADE", f(puff::FADE)),
         ("LAYERS", format!("{}u", sprite::LAYERS)),
         ("SIDE", f(SIDE as f32)),
         ("FAR", f(own::FAR)),
@@ -85,8 +96,6 @@ fn constants() -> String {
         ("SHIFT", f(own::SHIFT)),
         ("SLICES", f(air::SLICES as f32)),
         ("NODES", vec(&[air::COLUMNS.0 as f32, air::COLUMNS.1 as f32])),
-        ("PALE", f(own::PALE)),
-        ("MOST", f(own::MOST)),
         ("EXPOSURE", vec(&[own::EXPOSURE.0, own::EXPOSURE.1])),
         ("SHARE", list("f32", own::SHARE.map(f).to_vec())),
         ("CURVE", list("f32", own::CURVE.map(f).to_vec())),
@@ -100,7 +109,8 @@ fn constants() -> String {
 // シェーダーの全文
 pub fn sources() -> [String; 4] {
     let head = constants() + include_str!("common.wgsl");
-    [include_str!("map.wgsl"), include_str!("figure.wgsl"), include_str!("effects.wgsl"), include_str!("finish.wgsl")].map(|own| head.clone() + own)
+    let lamp = include_str!("lamp.wgsl");
+    [[lamp, include_str!("map.wgsl")], [lamp, include_str!("figure.wgsl")], ["", include_str!("effects.wgsl")], ["", include_str!("finish.wgsl")]].map(|own| head.clone() + &own.concat())
 }
 
 // 塗るパイプラインの、それぞれで違う所
@@ -173,12 +183,13 @@ impl Context {
             let entries: Vec<_> = types.iter().enumerate().map(|(i, ty)| w::BindGroupLayoutEntry { binding: i as u32, visibility: w::ShaderStages::VERTEX_FRAGMENT, ty: *ty, count: None }).collect();
             device.create_bind_group_layout(&w::BindGroupLayoutDescriptor { label: None, entries: &entries })
         };
-        let frame = group(&[uniform, filter, flat, table, stack]);
+        let frame = group(&[uniform, filter, flat, table, stack, flat]);
         let ground = group(&[table, table, table, table, stack, stack, cube, filter, filter]);
         let figure = group(&[table, table]);
         let (coat, skin) = (group(&[flat, flat]), group(&[flat]));
-        let effect = group(&[uniform, filter, table, flat, filter, flat, flat]);
-        let grip = group(&[table, stack, flat]);
+        let many = w::BindingType::Texture { sample_type: w::TextureSampleType::Float { filterable: false }, view_dimension: w::TextureViewDimension::D2, multisampled: true };
+        let effect = group(&[uniform, filter, table, flat, flat, stack, table, table, many, many]);
+        let (grip, heap) = (group(&[table, stack, flat]), group(&[flat, flat]));
 
         let [map, body, effects, finish] = sources().map(|code| device.create_shader_module(w::ShaderModuleDescriptor { label: None, source: w::ShaderSource::Wgsl(code.into()) }));
         let (both, one) = ([(COLOR, None), (CLOSE, None)], [(COLOR, None)]);
@@ -202,6 +213,7 @@ impl Context {
         let wash = |fragment, targets| pipeline(&device, Plan { module: &finish, enter: ["whole", fragment], groups: &[], buffers: &[], targets, depth: None, front: None });
 
         let flat = |size, format, data| picture(&device, &queue, size, 1, 1, format, data).create_view(&Default::default());
+        let clouds = own::cloud();
         Context {
             soft: sampler(clamp, soft, 1),
             wrap: sampler(repeat, soft, 1),
@@ -210,7 +222,14 @@ impl Context {
             maps: [ground_plan("paved", &both, (true, SAMPLES)), ground_plan("mirrored", &one, (true, 1))],
             skies: [sky_plan("sky", &both, SAMPLES), sky_plan("mirrored_sky", &one, 1)],
             people: [body_plan("painted", &both, SAMPLES), body_plan("mirrored", &one, 1)],
-            strokes: [("stroke", "blot"), ("mote", "blot"), ("stroke", "trail"), ("stroke", "flash"), ("stroke", "smoke")].map(|(vertex, fragment)| stroke(vertex, fragment, &shared, keep)),
+            strokes: [("stroke", "blot"), ("mote", "blot"), ("stroke", "trail"), ("stroke", "flash")].map(|(vertex, fragment)| stroke(vertex, fragment, &shared, keep)),
+            daub: {
+                // 今まで重ねたものの後ろに足す
+                let under = w::BlendComponent { src_factor: w::BlendFactor::OneMinusDstAlpha, dst_factor: w::BlendFactor::One, operation: w::BlendOperation::Add };
+                let under = blend(under, under);
+                pipeline(&device, Plan { module: &effects, enter: ["daub", "heaped"], groups: &shared, buffers: &[], targets: &[(LIGHT, under), (LIGHT, under)], depth: None, front: None })
+            },
+            billow: stroke("cloud", "billow", &[&effect, &heap], keep),
             // 3 乗根の明るさどうしは足せないので、明るい方を取る
             glint: {
                 let most = w::BlendComponent { src_factor: w::BlendFactor::One, dst_factor: w::BlendFactor::One, operation: w::BlendOperation::Max };
@@ -220,14 +239,22 @@ impl Context {
             washes: [
                 wash("blur", &one),
                 wash("shrink", &[(LIGHT, None)]),
-                wash("kindle", &[(LIGHT, None), (LIGHT, None)]),
                 wash("halve", &[(LIGHT, None)]),
                 wash("spread", &[(LIGHT, None)]),
                 wash("develop", &[(output, None)]),
             ],
             expose: device.create_compute_pipeline(&w::ComputePipelineDescriptor { label: Some("expose"), layout: None, module: &finish, entry_point: Some("expose"), compilation_options: Default::default(), cache: None }),
-            cloud: flat((own::CLOUD, own::CLOUD), PICTURE, cast_slice(&own::cloud())),
-            flare: flat((own::FLARE, own::FLARE), PICTURE, cast_slice(&own::flare())),
+            flare: picture(&device, &queue, (muzzle::SIDE, muzzle::SIDE), 1, muzzle::STEPS, PICTURE, cast_slice(&objects::flare(&clouds))).create_view(&Default::default()),
+            lumps: {
+                // 絵ごとに、大きい段から順に並べ替える
+                let (sheets, side) = (objects::puffs(&clouds), puff::SIDE);
+                let level = |kind: usize, level: usize| {
+                    let count = (side >> level) * (side >> level);
+                    &sheets[puff::first(level) + kind * count..][..count]
+                };
+                let data: Vec<u32> = (0..puff::KINDS).flat_map(|kind| (0..puff::STEPS).flat_map(move |step| level(kind, step))).copied().collect();
+                stacked(&picture(&device, &queue, (side, side), puff::KINDS, puff::STEPS, PICTURE, cast_slice(&data)))
+            },
             grains: flat((own::GRAIN, own::GRAIN), w::TextureFormat::R8Unorm, &own::grains()),
             air: device.create_texture(&w::TextureDescriptor {
                 label: Some("air"),
@@ -242,6 +269,7 @@ impl Context {
             views: std::array::from_fn(|_| buffer(&device, w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST, &[0; size_of::<View>()])),
             shades: buffer(&device, w::BufferUsages::STORAGE | w::BufferUsages::COPY_DST, &[0; SHADES * size_of::<Shadow>()]),
             shadows: picture(&device, &queue, (SIDE, SIDE), SHEETS, 1, PICTURE, &vec![255; SIDE * SIDE * SHEETS * 4]),
+            dark: picture(&device, &queue, (flare::ROUND, flare::ROUND), 1, 1, w::TextureFormat::R16Float, &[0; flare::ROUND * flare::ROUND * 2]),
             frame,
             ground,
             figure,
@@ -249,6 +277,7 @@ impl Context {
             skin,
             effect,
             grip,
+            heap,
             device,
             queue,
         }

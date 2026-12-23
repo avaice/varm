@@ -556,6 +556,19 @@ impl Sight {
         })
     }
 
+    // top 行から始まる帯の、i 行目と、その 1 つ上の行の間のふちをなめらかにする。late は、後でなめらかにする行
+    #[inline(always)]
+    pub fn soften(&self, top: usize, i: usize, stride: usize, pixels: &mut [u32], late: &[bool]) {
+        if late[i] {
+            return;
+        }
+        let (above, below) = pixels.split_at_mut(i * stride);
+        self.upright(top + i, below);
+        if i > 0 && !late[i - 1] {
+            self.level(top + i, &mut above[(i - 1) * stride..], below);
+        }
+    }
+
     // 縦に近いふちのギザギザを消す。行 y の区間の境目で、左か右の画素に、となりの画素を混ぜる
     #[inline(always)]
     pub fn upright(&self, y: usize, line: &mut [u32]) {

@@ -257,7 +257,7 @@ impl Renderer {
         let (width, cpu) = (self.width, self.cpu);
         let mut pixels = core::mem::take(&mut self.pixels);
         workers.each(pixels.chunks_mut(width * BAND).enumerate().collect(), |(band, pixels)| {
-            cpu.run(Paint { sight: &self.sight, store: &self.store, mirror: None, scene, camera: &camera, smooth: true, edges: false, top: band * BAND, stride: width, pixels, late: &mut [] });
+            cpu.run(Paint { sight: &self.sight, store: &self.store, mirror: None, scene, camera: &camera, smooth: true, turned: true, blend: false, top: band * BAND, stride: width, pixels, late: &mut [] });
         });
         self.pixels = pixels;
         self.turn();

@@ -46,7 +46,7 @@ struct Paint {
     let above = 0.56 + 0.44 * normal.y + 0.1 * rim * rim;
     let lit = max(dot(normal, own.sun.xyz), 0.0);
     let gloss = pow(max(dot(normal, normalize(own.sun.xyz - view.forward.xyz)), 0.0), 16.0) * paint.w;
-    let light = paint.rgb * (own.soft.rgb * above + own.hard.rgb * lit) + own.hard.rgb * gloss;
+    let light = paint.rgb * (own.soft.rgb * above + own.hard.rgb * lit + wrapped(place, normal)) + own.hard.rgb * gloss;
     let color = min(root(light * (f32(in.look.y) / 255.0 / MAX)), vec3f(1.0)) * CALM;
     let uv = vec2f(in.uv) / 65536.0;
     return Spot(seen(place), color, uv, uv, place.y);

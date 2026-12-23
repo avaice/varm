@@ -7,7 +7,7 @@ use crate::light::pack;
 use crate::math::{Camera, Vec3, small};
 use crate::mirror::Mirror;
 use crate::figure::Batch;
-use crate::flare::Lamp;
+use crate::flare::{Kindle, LAMPS, Lamp, bulbs};
 use crate::model::{Bone, Glow, Mesh, Shape};
 use crate::motes::Mote;
 use crate::puff::{Core, Puff};
@@ -74,8 +74,8 @@ pub trait Draw {
     // 次の begin で、手に持った物の裏に隠れて見えない所を塗らないようにする。同じ値で held を呼ぶこと
     fn covered(&mut self, _gun: &Held, _shift: (f32, f32), _zoom: f32) {}
     fn haze(&mut self, share: f32); // 次の begin で、霞の濃さに掛ける割合
+    fn lamps(&mut self, lamps: Vec<Lamp>); // 次の begin から始まる絵の間だけ点く明かり
     fn begin(&mut self, scene: &Scene, camera: &Camera, zoom: f32, workers: &impl Workers);
-    fn lamps(&mut self, scene: &Scene, camera: &Camera, lamps: Vec<Lamp>, workers: &impl Workers); // この絵の間だけ点く明かり。begin のすぐ後に呼ぶ
     fn settled(&self) -> bool { true }
     fn quality(&mut self, _filter: bool, _fine: bool, _glow: bool) {}
     fn grade(&mut self, _grade: crate::post::Grade) {}
@@ -92,7 +92,7 @@ pub trait Draw {
     fn shows(&self, camera: &Camera, face: usize, min: Vec3, max: Vec3) -> bool; // 面の、箱に入る所が見えているか
     fn shade(&mut self, camera: &Camera, shade: &Shade);
     fn disc(&mut self, camera: &Camera, at: Vec3, radius: f32, color: Vec3, cover: f32, light: bool);
-    fn shroud(&mut self, _core: &Core) {} // 向こうの見えない煙を、begin の前に知らせておく。CPU 描画では、隠れる物を描かずに済む分だけ速い。絵は変わらない
+    fn shroud(&mut self, _core: &Core) {} // 煙を、begin の前に知らせておく。CPU 描画では、隠れる物を描かずに済み、煙の手前の人物の輪郭もなめらかになる
     fn puffs(&mut self, camera: &Camera, puffs: &[Puff], core: Option<&Core>); // ひと続きの、爆発の煙と炎か、煙玉の煙
     fn streak(&mut self, camera: &Camera, from: Vec3, to: Vec3, width: f32, color: Vec3);
     fn flash(&mut self, at: (f32, f32), size: f32, turn: f32, power: f32); // 手に持った銃の火
@@ -104,11 +104,11 @@ pub trait Draw {
 impl Draw for Renderer {
     fn covered(&mut self, gun: &Held, shift: (f32, f32), zoom: f32) { Renderer::covered(self, gun, shift, zoom) }
     fn haze(&mut self, share: f32) { self.mist.share = Some(share) }
+    fn lamps(&mut self, lamps: Vec<Lamp>) { Renderer::lamps(self, lamps) }
     fn begin(&mut self, scene: &Scene, camera: &Camera, zoom: f32, workers: &impl Workers) {
         self.half = half_height(self.width, self.height) / zoom;
         self.draw(scene, camera, workers);
     }
-    fn lamps(&mut self, scene: &Scene, camera: &Camera, lamps: Vec<Lamp>, workers: &impl Workers) { Renderer::lamps(self, scene, camera, lamps, workers) }
     fn settled(&self) -> bool { Renderer::settled(self) }
     fn mark(&mut self, face: usize, mark: Mark) { Renderer::mark(self, face, mark) }
     fn size_at(&self, camera: &Camera, p: Vec3, size: f32) -> Option<f32> { Renderer::size_at(self, camera, p, size) }
@@ -147,6 +147,8 @@ pub struct Renderer {
     pub(crate) mirror: Mirror, // 床に映る側
     pub(crate) mist: Mist, // 空気に散る光
     pub(crate) lamps: Vec<Lamp>, // この絵の間だけ点く明かり
+    coming: Vec<Lamp>, // 次の絵で点く明かり
+    pub(crate) airy: bool, // 人物の後に、煙や火を重ねる
     pub(crate) props: Option<Box<Props>>, // 使っている間だけ None
     pub(crate) fogs: Vec<Core>, // 次の絵に出る、向こうの見えない煙
     pub(crate) batch: Batch,
@@ -181,6 +183,8 @@ impl Renderer {
             mirror: Mirror::new(scene),
             mist: Mist::default(),
             lamps: Vec::new(),
+            coming: Vec::new(),
+            airy: false,
             props: Some(Box::new(Props::new())),
             fogs: Vec::new(),
             batch: Batch::default(),
@@ -240,6 +244,12 @@ impl Renderer {
         self.store.settled() && self.closeups.settled() && !self.sight.skipped && !self.mirror.sight.skipped
     }
 
+    // 次の絵の間だけ点く明かり。draw の前に呼ぶ
+    pub fn lamps(&mut self, mut lamps: Vec<Lamp>) {
+        lamps.truncate(LAMPS);
+        self.coming = lamps;
+    }
+
     // 面に弾痕を付ける
     pub fn mark(&mut self, face: usize, mark: Mark) {
         self.store.mark(face, mark);
@@ -256,7 +266,9 @@ impl Renderer {
     pub fn draw(&mut self, scene: &Scene, camera: &Camera, workers: &impl Workers) {
         self.store.begin();
         self.closeups.begin();
-        self.lamps.clear();
+        self.lamps = core::mem::take(&mut self.coming);
+        self.airy = !(self.lamps.is_empty() && self.fogs.is_empty());
+        self.batch.clear();
         // 目が動いている間は、小さな物が見えるようになるのが何枚か遅れてもよい
         let past = self.past.replace((*camera, self.half));
         let hurry = past != Some((*camera, self.half));
@@ -268,7 +280,9 @@ impl Renderer {
         self.sight.screens.extend(self.fogs.drain(..).filter_map(|core| core.screen(camera, width, height, pitch)).take(FOGS));
         self.look(scene, camera);
         self.sight.shut.clear();
-        self.mist.begin(scene, camera, (self.half * self.width as f32 / self.height as f32, self.half));
+        let half = (self.half * width as f32 / height as f32, self.half);
+        self.mist.begin(scene, camera, half);
+        let bulbs = bulbs(&self.lamps, camera, half, (width, height));
         let floor = self.mirror.choose(&self.sight, camera);
         self.pixels.fit(self.width * self.height);
         let stride = self.stride();
@@ -277,7 +291,12 @@ impl Renderer {
         late.clear();
         late.resize(self.height, false);
         workers.each(pixels.chunks_mut(stride * BAND).zip(late.chunks_mut(BAND)).enumerate().collect(), |(band, (pixels, late))| {
-            self.cpu.run(Paint { sight: &self.sight, store: &self.store, mirror: floor.map(|_| &self.mirror), scene, camera, smooth: self.filter, edges: true, top: band * BAND, stride, pixels, late });
+            let (sight, lit) = (&self.sight, bulbs.iter().any(|bulb| bulb.reaches(band)));
+            self.cpu.run(Paint { sight, store: &self.store, mirror: floor.map(|_| &self.mirror), scene, camera, smooth: self.filter, turned: false, blend: !lit, top: band * BAND, stride, pixels, late });
+            if lit {
+                self.cpu.run(Kindle { scene, sight, bulbs: &bulbs, band, stride, pixels });
+                (0..late.len()).for_each(|i| sight.soften(band * BAND, i, stride, pixels, late));
+            }
         });
         // 帯の境目のふちは、上下の帯がそろってから混ぜる
         for y in (BAND..self.height).step_by(BAND).filter(|y| !late[y - 1] && !late[*y]) {
@@ -342,12 +361,13 @@ pub(crate) struct Paint<'a> {
     pub scene: &'a Scene,
     pub camera: &'a Camera,
     pub smooth: bool,
-    pub edges: bool, // 面のふちをなめらかにする
+    pub turned: bool, // 床に映る側か
+    pub blend: bool, // 面のふちをなめらかにする。明かりが当たる帯では、当てた後にする
     pub top: usize,
     pub stride: usize,
     pub pixels: &'a mut [u32],
     // 行ごとの、景色の映る床が見えるか。その床の画素には、奥行きの番号の代わりに、つやの強さを入れておく。
-    // そういう行のふちは、景色を足した後（Renderer::polish）でなめらかにする
+    // そういう行のふちは、景色を足した後（Renderer::polish）でなめらかにする。床に映る側では使わない
     pub late: &'a mut [bool],
 }
 
@@ -364,20 +384,19 @@ impl Job for Paint<'_> {
 impl Paint<'_> {
     #[inline(always)]
     fn rows<L: Lanes, const SMOOTH: bool>(self) {
-        let Paint { sight, store, mirror, scene, camera, edges, top, stride, pixels, late, .. } = self;
+        let Paint { sight, store, mirror, scene, camera, turned, blend, top, stride, pixels, late, .. } = self;
         let (pitch, width, height) = (sight.pitch(), sight.width as f32, sight.height as f32);
         let mut brush = Brush::<L, SMOOTH>::new(store);
         let domes = store.dome().then(|| domes(camera, pitch, width, height));
         for (i, y) in (top..sight.height.min(top + BAND)).enumerate() {
-            let (above, below) = pixels.split_at_mut(i * stride);
-            let line = &mut below[..sight.width];
+            let line = &mut pixels[i * stride..][..sight.width];
             let row = &sight.rows[y][..];
             let mut glossy = false;
             let mut cuts = None; // この行での、空の絵の面の区切り
             for (from, to, face) in stretches(row) {
                 if face == WALL as usize {
                     // 画面では、この後ろに隠れる所。床に映る側では、ぼかすときに混ざるので消しておく
-                    if !edges {
+                    if turned {
                         line[from..to].fill(0);
                     }
                     continue;
@@ -412,12 +431,8 @@ impl Paint<'_> {
             if glossy {
                 late[i] = true;
             }
-            if !edges || glossy {
-                continue;
-            }
-            sight.upright(y, line);
-            if i > 0 && !late[i - 1] {
-                sight.level(y, &mut above[(i - 1) * stride..], below);
+            if blend {
+                sight.soften(top, i, stride, pixels, late);
             }
         }
     }

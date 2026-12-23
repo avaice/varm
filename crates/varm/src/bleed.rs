@@ -155,13 +155,17 @@ impl Job for Bleed<'_> {
             let dark = |light: L::V| L::subf(one, L::mulf(cbrt::<L>(light, 1.0), scale));
             let ends = [L::minf(L::mulf(low, all(DARK)), most), L::minf(L::mulf(high, all(BRIGHT)), most)];
             let (deep, thin) = (dark(ends[0]), dark(ends[1]));
+            let over = |v: L::V| L::over(L::maxf(v, all(0.02)));
+            let (per_deep, per_thin, per_gap, per_rest) = (over(deep), over(thin), over(L::subf(deep, thin)), over(L::subf(one, deep)));
             // 霞が v（足す光と残る割合）の所の、rise と bend
             let fit = |v: L::V| {
                 let (glow, stay) = (L::addf(glow, L::mulf(v, all(1.0 / MAX))), last(v));
-                let rate = |own: L::V, t: L::V| L::divf(L::maxf(dark(L::addf(glow, L::mulf(own, stay))), zero), t);
-                let (first, second) = (rate(ends[0], deep), rate(ends[1], thin));
-                let bend = L::divf(L::subf(second, first), L::maxf(L::subf(deep, thin), all(0.02)));
-                (L::subf(L::maxf(L::addf(first, L::mulf(bend, deep)), L::maxf(bend, zero)), one), bend)
+                let left = |own: L::V| L::maxf(dark(L::addf(glow, L::mulf(own, stay))), zero);
+                let (first, second) = (L::mulf(left(ends[0]), per_deep), L::mulf(left(ends[1]), per_thin));
+                let bend = L::mulf(L::subf(second, first), per_gap);
+                // 明るい方が白く飛ぶと、曲がり方が逆になり、暗い画素で値があふれて、赤や緑の点になる。代わりに、真っ黒な所と暗い方とで合わせる
+                let bend = L::pick(L::moref(zero, bend), L::maxf(L::mulf(L::subf(first, left(zero)), per_rest), zero), bend);
+                (L::subf(L::maxf(L::addf(first, L::mulf(bend, deep)), bend), one), bend)
             };
             let write = |out: *mut u8, (rise, bend): (L::V, L::V)| {
                 let whole = |v: L::V| L::whole(L::minf(L::maxf(L::mulf(v, all(32768.0)), all(-32767.0)), all(32767.0)));
@@ -230,5 +234,48 @@ fn divide<L: Lanes>(mist: &Mist, bare: &[u32], scale: L::V, (wide, tall): (usize
         }
         quads.push(quad);
         *place = quads.len() as u16;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::effects::Dice;
+    use crate::simd::Cpu;
+
+    // とても明るい所のとなりで値があふれて、暗い物が赤くなったことがある
+    #[test]
+    fn nothing_overflows_beside_bright_light() {
+        let mut dice = Dice(4321);
+        for cpu in Cpu::every() {
+            for turn in 0..40 {
+                let size = (16, 12);
+                let mut glows = Glows::default();
+                glows.resize(size);
+                let mut light = Aligned::default();
+                light.resize(size.0 * size.1 * 4);
+                // 暗い画面の所々に、火のような、とても明るい所
+                for value in light.iter_mut() {
+                    let bright = if dice.part() < 0.2 { MAX } else { 0.3 };
+                    *value = (dice.part() * dice.part() * bright).to_bits();
+                }
+                let scale = [0.7, 1.1, 1.7][turn % 3];
+                cpu.run(Bleed { glows: &mut glows, light: &light, haze: None, cells: (16.0, 12.0), corner: 0.3, bloom: 0.1 / 0.9, scale: [scale; 3] });
+                for (k, cell) in glows.cells.as_chunks::<4>().0.iter().enumerate() {
+                    let part = |i: usize| (cell[i / 2] >> (i % 2 * 16)) as u16 as i16;
+                    for color in 0..3 {
+                        let (rise, bend) = (part(color), part(color + 4));
+                        let times = |a: i16, b: i16| ((a as i32 * b as i32 + (1 << 14)) >> 15) as i16;
+                        for i in 0..=64 {
+                            // post::Film::four と同じ計算
+                            let t = (i * 32767 / 64) as i16;
+                            let part = rise as i32 - times(bend, t) as i32;
+                            let sum = t as i32 + times(t, part as i16) as i32;
+                            assert!(part == part as i16 as i32 && (-40..=32767).contains(&sum), "{cpu:?} {k} {color}: {t} {rise} {bend} {sum}");
+                        }
+                    }
+                }
+            }
+        }
     }
 }

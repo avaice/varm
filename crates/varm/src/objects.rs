@@ -43,7 +43,7 @@ fn rough(cloud: &[u32], x: usize, y: usize) -> (f32, f32) {
 }
 
 // 青と緑に、別々のムラを入れる
-pub(crate) fn cloud() -> Vec<u32> {
+pub fn cloud() -> Vec<u32> {
     let hash = |x: usize, y: usize, seed: usize| {
         let v = (x as u32).wrapping_mul(374_761_393) ^ (y as u32).wrapping_mul(668_265_263) ^ (seed as u32).wrapping_mul(2_147_483_647);
         let v = (v ^ v >> 13).wrapping_mul(1_274_126_177);
@@ -115,6 +115,13 @@ fn scaled<L: Lanes>(color: L::V, part: L::V) -> L::V {
     L::pack16(L::shr16::<8>(L::high16(color, low)), L::shr16::<8>(L::high16(color, high)))
 }
 
+// 色を、明るさの part 倍（0〜1）にする
+#[inline(always)]
+fn lit<L: Lanes>(color: L::V, part: L::V) -> L::V {
+    // cbrt は 0.2% まで大きめに出る。65535 倍にすると、ちょうど 1 の所で 16 ビットからあふれて、真っ黒になる
+    scaled::<L>(color, L::whole(cbrt::<L>(part, 65400.0)))
+}
+
 // ふちのぼけた丸
 struct Blot<'a> {
     area: Area<'a>,
@@ -155,7 +162,7 @@ impl Job for Blot<'_> {
                     let to = line.add(x).cast();
                     let old = L::load_a(to);
                     L::store_a(to, if light {
-                        L::glow(old, scaled::<L>(high, L::whole(cbrt::<L>(part, 65535.0))))
+                        L::glow(old, lit::<L>(high, part))
                     } else {
                         let (low, high) = wide::<L>(L::whole(L::mulf(part, all(256.0))));
                         L::mix(old, color, low, high)
@@ -208,7 +215,7 @@ impl Job for Specks<'_> {
                         let to = pixels.as_mut_ptr().add(row * stride + column).cast();
                         let old = L::load_a(to);
                         L::store_a(to, if *light {
-                            L::glow(old, scaled::<L>(high, L::whole(cbrt::<L>(part, 65535.0))))
+                            L::glow(old, lit::<L>(high, part))
                         } else {
                             let (low, high) = wide::<L>(L::whole(L::mulf(part, all(256.0))));
                             L::mix(old, color, low, high)
@@ -264,7 +271,7 @@ impl Job for Trail<'_> {
                         continue;
                     }
                     let to = line.add(x).cast();
-                    L::store_a(to, L::glow(L::load_a(to), scaled::<L>(high, L::whole(cbrt::<L>(part, 65535.0)))));
+                    L::store_a(to, L::glow(L::load_a(to), lit::<L>(high, part)));
                 }
             }
         });
@@ -332,6 +339,9 @@ impl Renderer {
         let size = (radius * w / self.pitch()).clamp(0.7, self.height as f32);
         // 壁や床にめり込む所は、だんだん薄くする
         let soft = radius.min(0.5) * if light { 0.5 } else { 0.25 };
+        if size > 6.0 {
+            self.veil([x - size, x + size, y - size, y + size], w * 1.05);
+        }
         let (cpu, near, fade) = (self.cpu, w * DEPTH, 1.0 / (w * w * DEPTH * soft));
         let Some(area) = self.area((x - size, x + size), (y - size, y + size)) else { return };
         // 光は足すだけで、奥行きの番号は変えない
@@ -377,5 +387,42 @@ impl Renderer {
             }
         }
         cpu.run(Specks { specks: &specks, width, height, stride, pixels: &mut self.pixels });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::simd::Cpu;
+
+    struct Lit([f32; 4]);
+
+    impl Job for Lit {
+        type Out = [u32; 4];
+        #[inline(always)]
+        fn run<L: Lanes>(self) -> [u32; 4] {
+            let mut out = [0; 4];
+            let white = L::low8(L::zero(), L::all32(0xFF_FFFF));
+            unsafe { L::store(out.as_mut_ptr().cast(), lit::<L>(white, L::setf(self.0))) };
+            out
+        }
+    }
+
+    // 一番明るい所で値があふれて、黒い点になったことがある
+    #[test]
+    fn light_never_wraps_around() {
+        for cpu in Cpu::every() {
+            for i in 0..=5000 {
+                let part = i as f32 / 5000.0;
+                let parts = [part, 1.0 - part, part * 0.5, 1.0];
+                for (pixel, part) in cpu.run(Lit(parts)).into_iter().zip(parts) {
+                    let wish = libm::cbrtf(part) * 254.0;
+                    for shift in [0, 8, 16] {
+                        let value = (pixel >> shift & 255) as f32;
+                        assert!((value - wish).abs() < 2.0, "{part}: {value} {wish}");
+                    }
+                }
+            }
+        }
     }
 }

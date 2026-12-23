@@ -11,9 +11,10 @@ struct Stroke {
 @group(0) @binding(1) var soft: sampler;
 @group(0) @binding(2) var<storage, read> strokes: array<Stroke>;
 @group(0) @binding(3) var near: texture_2d<f32>;
-@group(0) @binding(4) var wrap: sampler;
-@group(0) @binding(5) var cloud: texture_2d<f32>;
-@group(0) @binding(6) var flare: texture_2d<f32>;
+@group(0) @binding(4) var flare: texture_2d<f32>;
+// 混ぜる前の、画素の中の点ごとの、色と 1/z
+@group(0) @binding(8) var colors: texture_multisampled_2d<f32>;
+@group(0) @binding(9) var depths: texture_multisampled_2d<f32>;
 
 struct Spot {
     @builtin(position) at: vec4f,
@@ -31,10 +32,22 @@ fn corner(rect: vec4f, i: u32) -> vec4f {
     return vec4f(p.x * 2.0 - 1.0, 1.0 - p.y * 2.0, 0.0, 1.0);
 }
 
-// 奥行き z にある物の色を重ねる
+// 奥行き z にある物の色を重ねる。前に足した光も、その分だけ隠れる。色は明るさの 3 乗根のまま混ぜるので、覆う物が
+// 明るいほど、光は多く残る。残る割合は光の強さでも変わるが、銃の火くらい（3 乗根で 0.8）とみなす
 fn mixed(color: vec3f, part: f32, z: f32) -> Light {
-    let left = 1.0 - part;
-    return Light(vec4f(color * part, part), vec4f(0.0, 0.0, 0.0, 1.0 - left * left * left), vec4f(deep(z) * part, part, 0.0, part));
+    let own = dot(color, vec3f(0.3, 0.6, 0.1)) * part / 0.8;
+    let sum = 1.0 - part + own;
+    let left = clamp(sum * sum * sum - own * own * own, 0.0, 1.0);
+    return Light(vec4f(color * part, part), vec4f(0.0, 0.0, 0.0, 1.0 - left), vec4f(deep(z) * part, part, 0.0, part));
+}
+
+// 画素の中で、1/z が z の物より奥にある割合。人物のふちでは、後ろの火や煙は、人物の外の点にだけ掛かる
+fn clear(at: vec4f, z: f32) -> f32 {
+    var sum = 0.0;
+    for (var i = 0; i < SAMPLES; i++) {
+        sum += select(0.0, 1.0, z > textureLoad(depths, vec2i(at.xy), i).r);
+    }
+    return sum / f32(SAMPLES);
 }
 
 fn added(light: vec3f) -> Light {
@@ -71,8 +84,11 @@ fn added(light: vec3f) -> Light {
     let d = (in.at.xy - own.a.xy) / own.a.z;
     let part = max(1.0 - dot(d, d), 0.0);
     // 壁や床にめり込む所は、だんだん薄くする
-    let wall = textureLoad(near, vec2i(in.at.xy), 0).r;
-    let clear = select(clamp((own.a.w - wall) * own.b.x + 0.3, 0.0, 1.0), 1.0, own.b.x == 0.0);
+    var clear = 0.0;
+    for (var i = 0; i < SAMPLES; i++) {
+        let wall = textureLoad(depths, vec2i(in.at.xy), i).r;
+        clear += select(clamp((own.a.w - wall) * own.b.x + 0.3, 0.0, 1.0), 1.0, own.b.x == 0.0) / f32(SAMPLES);
+    }
     let cover = part * part * own.b.y * clear;
     if (own.b.z > 0.0) {
         return added(own.c.rgb * cover);
@@ -88,70 +104,145 @@ fn added(light: vec3f) -> Light {
     let t = clamp(dot(p, along) / max(dot(along, along), 1e-3), 0.0, 1.0);
     let gap = p - along * t;
     let part = max(1.0 - dot(gap, gap) / (own.a.w * own.a.w), 0.0);
-    let clear = mix(own.a.z, own.b.z, t) > textureLoad(near, vec2i(in.at.xy), 0).r;
-    return added(own.c.rgb * select(0.0, part, clear));
+    return added(own.c.rgb * part * clear(in.at, mix(own.a.z, own.b.z, t)));
 }
 
-// 銃口の火。a は真ん中の位置と、絵の上での進み方
+// 銃口の火。a は真ん中の位置、1/z、強さ、b は右と下へ 1 画素進むごとに絵（-1〜1）の上で進む量、c.x は絵の段
 @fragment fn flash(in: Spot) -> Light {
     let own = strokes[in.id];
     let p = in.at.xy - own.a.xy;
-    let at = vec2f(p.x * own.a.z - p.y * own.a.w, p.x * own.a.w + p.y * own.a.z) / FLARE + 0.5;
-    return added(cube(textureSampleLevel(flare, soft, at, 0.0).rgb) * MAX * own.b.x);
+    let at = (own.b.xy * p.x + own.b.zw * p.y) * 0.5 + 0.5;
+    let light = cube(textureSampleLevel(flare, soft, at, own.c.x).rgb) * MAX * own.a.w;
+    return added(light * clear(in.at, own.a.z));
 }
 
-// 煙。いくつかの球を重ね、目から見て通り抜ける長さだけ濃くする。a は場所と半径、b は濃さ、始まってからの時間、使う最初の球、c は色
-@fragment fn smoke(in: Spot) -> Light {
-    let own = strokes[in.id];
-    let screen = in.at.xy / view.size.xy;
-    let ray = way(vec2f(screen.x * 2.0 - 1.0, 1.0 - screen.y * 2.0));
+// 爆発の煙と炎、煙玉の煙。varm の puff と同じ計算。もくもくした塊の絵を、手前から順に別の絵（heap）に重ねておき、
+// 最後に、壁や床にめり込む所を薄くして、画面に重ねる
+
+struct Cloud {
+    rect: vec4f, // 画面で描く範囲（画素）
+    fold: vec4f, // heap の 1 画素の、画面での幅、画面の 1 画素の、heap の上での割合（横と縦）、全体の濃さ
+    core: vec4f, // 芯の真ん中と、煙の半径。芯のない、爆発の煙なら、半径は 0
+    deep: vec4f, // 霞を掛ける奥行き、床から目までの高さ、一番先に重ねる煙なら 1
+    base: vec4f, // 芯の色。画面の左上の角での色と、右と下へ 1 画素進むごとの違いと、色の範囲
+    across: vec4f,
+    down: vec4f,
+    low: vec4f,
+    high: vec4f,
+}
+
+struct Daub {
+    place: vec4f, // 塊の真ん中（画素）、半径、濃さ
+    turn: vec4f,  // 右へ 1 画素進むごとに、絵の上で進む割合（横、縦）、絵の番号（芯なら -1）、段
+    base: vec4f,  // 色と、1/z
+    right: vec4f, // 絵の右を向いた所の色から base を引いたものと、芯より手前なら 1
+    up: vec4f,    // 上の、同じものと、clouds の番号
+    gain: vec4f,  // 火の色を求める割合と、引く値
+    loss: vec4f,
+}
+
+@group(0) @binding(5) var lumps: texture_2d_array<f32>; // 塊の絵。表面の向き（青と緑）、火の見えやすさ（赤）、濃さ
+@group(0) @binding(6) var<storage, read> daubs: array<Daub>;
+@group(0) @binding(7) var<storage, read> clouds: array<Cloud>;
+
+struct Heap {
+    @location(0) color: vec4f, // 透け具合を掛けた色と、透け具合
+    @location(1) near: vec4f,  // 透け具合を掛けた 1/z と、芯より手前の透け具合
+}
+
+// 視線 ray が、煙の半径の part 倍の球に入る所と出る所の奥行き。外れた視線でも、厚みの半分の 2 乗が least はあることにする
+fn crossing(cloud: Cloud, ray: vec3f, part: f32, least: f32) -> vec2f {
+    let out = view.eye.xyz - cloud.core.xyz;
+    let size = cloud.core.w * part;
     let long = dot(ray, ray);
-    let center = view.eye.xyz - own.a.xyz;
-    let radius = own.a.w;
-    var lumps = LUMPS;
-    var lengths = array<f32, 5>();
-    var front = 1e9;
-    var back = 0.0;
-    for (var i = u32(own.b.z); i < 5u; i++) {
-        let lump = lumps[i * 2u];
-        let out = center - lump.xyz * radius;
-        let size = lump.w * radius;
-        let b = dot(ray, out);
-        let root = sqrt(max(b * b - long * (dot(out, out) - size * size), 0.0));
-        let start = max((-b - root) / long, 0.0);
-        let through = max((root - b) / long - start, 0.0);
-        if (through > 0.0) {
-            front = min(front, start);
-            back = max(back, start + through);
-        }
-        lengths[i] = through * through * long * 9.0 / (size * size);
+    let toward = -dot(ray, out);
+    let half = sqrt(max(toward * toward - long * (dot(out, out) - size * size), least * long));
+    return max((toward + vec2f(-half, half)) / long, vec2f(0.0));
+}
+
+fn looking(at: vec2f) -> vec3f {
+    return way(vec2f(at.x / view.size.x * 2.0 - 1.0, 1.0 - at.y / view.size.y * 2.0));
+}
+
+@vertex fn daub(@builtin(vertex_index) i: u32, @builtin(instance_index) id: u32) -> Spot {
+    let own = daubs[id];
+    let corner = own.place.xy + (vec2f(f32(i & 1u), f32(i >> 1u)) * 2.0 - 1.0) * own.place.z;
+    let at = corner * clouds[u32(own.up.w)].fold.yz;
+    return Spot(vec4f(at.x * 2.0 - 1.0, 1.0 - at.y * 2.0, 0.0, 1.0), id);
+}
+
+@fragment fn heaped(in: Spot) -> Heap {
+    let own = daubs[in.id];
+    let cloud = clouds[u32(own.up.w)];
+    let at = in.at.xy * cloud.fold.x;
+    var color: vec3f;
+    var part: f32;
+    if (own.turn.z < 0.0) {
+        // 芯。塊の間を埋めて、決まった範囲の向こうを必ず隠す
+        let ray = looking(at);
+        let ends = crossing(cloud, ray, SOLID, 0.0);
+        let through = ends.y - ends.x;
+        let size = 2.0 * cloud.core.w * SOLID;
+        let thin = 1.0 - min(through * through * dot(ray, ray) / (size * size * SHUT), 1.0);
+        part = 1.0 - thin * thin;
+        color = clamp(cloud.base.rgb + cloud.across.rgb * at.x + cloud.down.rgb * at.y, cloud.low.rgb, cloud.high.rgb);
+    } else {
+        let d = at - own.place.xy;
+        let turned = vec2f(d.x * own.turn.x + d.y * own.turn.y, d.y * own.turn.x - d.x * own.turn.y) + 0.5;
+        let texel = textureSampleLevel(lumps, soft, turned, i32(own.turn.z), own.turn.w);
+        let normal = texel.bg * (255.0 / 128.0) - 1.0;
+        let smoke = max(own.base.rgb + own.right.rgb * normal.x + own.up.rgb * normal.y, vec3f(0.0));
+        let fire = clamp(texel.r * own.gain.rgb - own.loss.rgb, vec3f(0.0), vec3f(1.0));
+        // 2 つの光の和の 3 乗根の、およその値
+        color = min(max(smoke, fire) + min(smoke, fire) / 8.0, vec3f(1.0));
+        part = texel.a;
     }
-    if (front > 1e8) {
-        discard;
+    part *= own.place.w;
+    return Heap(vec4f(color * part, part), vec4f(own.base.w * part, 0.0, 0.0, part * own.right.w));
+}
+
+@group(1) @binding(0) var heap: texture_2d<f32>;
+@group(1) @binding(1) var heap_near: texture_2d<f32>;
+
+@vertex fn cloud(@builtin(vertex_index) i: u32, @builtin(instance_index) id: u32) -> Spot {
+    return Spot(corner(clouds[id].rect, i), id);
+}
+
+@fragment fn billow(in: Spot) -> Light {
+    let own = clouds[in.id];
+    let uv = in.at.xy * own.fold.yz;
+    let sum = textureSampleLevel(heap, soft, uv, 0.0);
+    let back = textureSampleLevel(heap_near, soft, uv, 0.0);
+    // 煙の見え始める奥行きと、そこから 1 m 奥へ行くごとに見える割合
+    var front = sum.a / max(back.r, 1e-6) - SOFT.y;
+    var gain = 1.0 / SOFT.x;
+    if (own.core.w > 0.0) {
+        let ray = looking(in.at.xy);
+        let near_side = crossing(own, ray, SOLID, 0.0).x;
+        // 手前に塊のある所では塊のふちから、ない所では芯の表面から、向こうが隠れ始める。床との境目が、塊の形にまだらになる
+        let ends = crossing(own, ray, REACH, own.core.w * own.core.w * 0.16);
+        let hidden = ends.x + (ends.y - ends.x) / DEEP;
+        front = min(mix(near_side, ends.x, back.a), hidden - FADE);
+        // 床に当たる視線は、そこまで
+        let bottom = select(1e6, own.deep.y / max(-ray.y, 1e-3), ray.y < -1e-3);
+        gain = 1.0 / max((min(hidden, bottom) - front) * 0.9, FADE);
     }
-    // 入る所の高さとムラで、明るさと濃さを変える
-    let p = center + ray * front;
-    let flat = vec2f(p.x + p.z * 0.6, p.y + p.z * 0.45);
-    let rough = textureSampleLevel(cloud, wrap, (flat * 17.0 + own.b.y * vec2f(2.0, -3.5) + 0.5) / CLOUD, 0.0).b;
-    let fine = textureSampleLevel(cloud, wrap, (flat * 39.0 + own.b.y * vec2f(-3.0, -7.0) + 0.5) / CLOUD, 0.0).g;
-    let spot = rough * 0.68 + fine * 0.32;
-    let grain = 0.12 + spot * spot * 3.2;
-    var through = 1.0;
-    var lit = 0.0;
-    var sum = 1e-6;
-    for (var i = u32(own.b.z); i < 5u; i++) {
-        let dense = lengths[i] * grain;
-        through *= 1.0 + dense;
-        lit += dense * lumps[i * 2u + 1u].x;
-        sum += dense;
+    // 点ごとに、煙の掛かる割合と、その点の元の色を調べる
+    var seen = 0.0;
+    var whole = vec3f(0.0);
+    var hid = vec3f(0.0);
+    for (var i = 0; i < SAMPLES; i++) {
+        let wall = 1.0 / max(textureLoad(depths, vec2i(in.at.xy), i).r, 1e-6);
+        let part = clamp((wall - front) * gain, 0.0, 1.0);
+        let old = textureLoad(colors, vec2i(in.at.xy), i).rgb;
+        seen += part;
+        whole += old;
+        hid += old * part;
     }
-    let part = min((1.0 - 1.0 / through) * 1.08, 1.0) * own.b.x;
-    let shade = clamp(0.66 + p.y * 0.16 / radius + spot * 0.34, 0.2, 1.1) * lit / sum;
-    // 面が煙の中にあれば、そこまでの分だけ濃くする
-    let wall = 1.0 / max(textureLoad(near, vec2i(in.at.xy), 0).r, 1e-4);
-    let clear = clamp((wall - front) * 2.2 / max(back - front, 0.05), 0.0, 1.0);
-    // 霞は、煙の手前の側までの分を掛ける
-    return mixed(own.c.rgb * min(shade, 1.4), part * clear, max(dot(own.a.xyz - view.eye.xyz, view.forward.xyz) - radius * 0.5, 0.0));
+    // 混ぜた後の色に重ねると、掛からない点の色まで隠れ、掛かる点の元の色が残る。その差を、煙の色に足しておく
+    let shift = select(vec3f(0.0), whole / f32(SAMPLES) - hid / max(seen, 1e-3), own.deep.z > 0.0);
+    let color = clamp(sum.rgb / max(sum.a, 1e-4) + shift, vec3f(0.0), vec3f(1.0));
+    return mixed(color, sum.a * seen / f32(SAMPLES) * own.fold.w, own.deep.x);
 }
 
 struct Grip {

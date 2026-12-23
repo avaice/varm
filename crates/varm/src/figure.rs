@@ -62,9 +62,23 @@ pub(crate) struct Batch {
     front: Vec<bool>, // 今の形の面が、表を向いているか
     moved: Vec<Moved>, // 動かした頂点
     spare: Vec<Face>, // 並べ直すときに使う
+    waiting: bool, // 輪郭だけ、まだ混ぜていない
+    veils: Vec<Veil>,
 }
 
+// 人物の後に重ねた、煙や火。左、右、上、下の画素と、奥行きの表と同じ尺度の、一番手前の 1/z
+struct Veil([f32; 4], f32);
+
 impl Batch {
+    pub fn clear(&mut self) {
+        self.dots.clear();
+        self.pieces.clear();
+        self.bands.iter_mut().for_each(Vec::clear);
+        self.lines.iter_mut().for_each(Vec::clear);
+        self.veils.clear();
+        self.waiting = false;
+    }
+
     // 三角形を、手前から奥へ並べ直す。隠れる画素の模様を読まずに済む
     fn sort(&mut self) {
         let Batch { bands, spare, .. } = self;
@@ -282,14 +296,35 @@ impl Renderer {
     pub fn meshes(&mut self, camera: &Camera, workers: &impl Workers) {
         if self.mirror.ready {
             self.turn();
-            self.fill(workers);
+            self.fill(workers, false);
             self.turn();
             self.polish(camera, workers);
         }
-        self.fill(workers);
+        self.fill(workers, self.airy);
     }
 
-    fn fill(&mut self, workers: &impl Workers) {
+    // 人物の後に、煙や火を重ねたことを覚えておく。near は一番手前の 1/z
+    pub(crate) fn veil(&mut self, sides: [f32; 4], near: f32) {
+        if self.batch.waiting && self.batch.veils.len() < 32 {
+            self.batch.veils.push(Veil(sides, near * DEPTH));
+        }
+    }
+
+    // 残しておいた輪郭を、まわりになじませる。煙や火を重ねる前に混ぜると、輪郭の画素に、煙の向こうの暗い色が残る
+    pub(crate) fn outline(&mut self) {
+        if !self.batch.waiting {
+            return;
+        }
+        let (stride, across, width, batch) = (self.stride(), self.sight.across(), self.width, &self.batch);
+        let strips = self.pixels.chunks_mut(stride * TALL).zip(self.sight.depth.chunks(across * TALL));
+        for (band, (pixels, depth)) in strips.enumerate().take(batch.lines.len()).filter(|(band, _)| !batch.lines[*band].is_empty()) {
+            self.cpu.run(Rims { batch, band, width, stride, across, rows: (self.height - band * TALL).min(TALL), pixels, depth });
+        }
+        self.batch.clear();
+    }
+
+    // later なら、輪郭を混ぜるのは outline まで待つ
+    fn fill(&mut self, workers: &impl Workers, later: bool) {
         let (stride, width, height, cpu) = (self.stride(), self.width, self.height, self.cpu);
         for (band, _) in self.batch.bands.iter().enumerate().filter(|(_, faces)| !faces.is_empty()) {
             (band * TALL..((band + 1) * TALL).min(height)).for_each(|y| self.sight.sound(cpu, y));
@@ -298,14 +333,24 @@ impl Renderer {
         let (batch, across) = (&self.batch, self.sight.across());
         let strips = self.pixels.chunks_mut(stride * TALL).zip(self.sight.depth.chunks_mut(across * TALL)).enumerate().take(batch.bands.len());
         workers.each(strips.filter(|(band, _)| !batch.bands[*band].is_empty()).collect(), |(band, (pixels, depth))| {
-            let strip = Strip { batch, band, width, stride, across, rows: (height - band * TALL).min(TALL), pixels, depth };
-            cpu.run(strip);
+            let rows = (height - band * TALL).min(TALL);
+            cpu.run(Strip { batch, band, width, stride, across, rows, pixels, depth });
+            if !later {
+                cpu.run(Rims { batch, band, width, stride, across, rows, pixels, depth });
+            }
         });
-        let Batch { dots, pieces, bands, lines, .. } = &mut self.batch;
-        dots.clear();
-        pieces.clear();
-        bands.iter_mut().for_each(Vec::clear);
-        lines.iter_mut().for_each(Vec::clear);
+        if later {
+            let Batch { bands, lines, .. } = &mut self.batch;
+            for (faces, lines) in bands.iter_mut().zip(lines) {
+                if faces.is_empty() {
+                    lines.clear(); // 奥行きの表が、まだできていない所
+                }
+                faces.clear();
+            }
+            self.batch.waiting = true;
+        } else {
+            self.batch.clear();
+        }
     }
 }
 
@@ -499,6 +544,29 @@ impl Job for Strip<'_> {
             }
         }
         unsafe { wait.paint::<L>() };
+    }
+}
+
+// 1 帯の輪郭をなじませる
+struct Rims<'a> {
+    batch: &'a Batch,
+    band: usize,
+    width: usize,
+    stride: usize,
+    across: usize,
+    rows: usize,
+    pixels: &'a mut [u32],
+    depth: &'a [u32],
+}
+
+impl Job for Rims<'_> {
+    type Out = ();
+    #[inline(always)]
+    fn run<L: Lanes>(self) {
+        let Rims { batch, band, width, stride, across, rows, pixels, depth } = self;
+        assert!(width % 4 == 0 && stride % 4 == 0 && across % 4 == 0 && across >= width + 4 && pixels.len() >= (rows - 1) * stride + width && depth.len() >= rows * across);
+        let base = (band * TALL) as i32;
+        let (pixels, depth) = (pixels.as_mut_ptr(), depth.as_ptr());
         // 手前の物から足してあるので、逆の順に、奥の物から重ねる
         for some in batch.lines[band].rchunks(4) {
             // 4 本に足りない分は、最後の辺で埋める
@@ -899,6 +967,10 @@ unsafe fn edge<L: Lanes>(batch: &Batch, ends: &[u32; 3], (base, end): (i32, i32)
         L::all32((L::low32(L::pack16(mean, mean)) & 0xFF_FFFF | piece.code) as i32)
     };
 
+    // 煙や火が手前に重なっていれば、縁の色は、重ねた後の内側の画素から取る
+    let middle = (ax + dx * 0.5, ay + dy * 0.5, (a.w + b.w) * 0.5);
+    let veiled = batch.veils.iter().any(|Veil([left, right, top, bottom], near)| middle.2 < *near && (*left..*right).contains(&middle.0) && (*top..*bottom).contains(&middle.1));
+
     // 内側の画素から見て、外の画素がある向き（縦か横の、近い方）
     let (ox, oy) = if ty.abs() > tx.abs() { (if ty > 0.0 { 1 } else { -1 }, 0) } else { (0, if tx > 0.0 { -1 } else { 1 }) };
     let (top, bottom) = (((ay.min(ay + dy) - REACH).max(0.0) as i32).max(base), ((ay.max(ay + dy) + REACH).max(0.0) as i32 + 1).min(end));
@@ -958,10 +1030,10 @@ unsafe fn edge<L: Lanes>(batch: &Batch, ends: &[u32; 3], (base, end): (i32, i32)
             unsafe {
                 let Mark { along, far, x, row } = mark.assume_init();
                 let (to, wall) = (pixels.add(row as usize * stride + x as usize), depths.add(row as usize * across + x as usize));
-                let (mut outer, mut inner) = (step, step[1]);
+                let (mut outer, mut inner) = (step, step);
                 if !inside {
                     let there = |step: i32| (0..=width - 4).contains(&(x as i32 + ox * step)) && (0..end - base).contains(&(row as i32 + oy * step));
-                    (outer, inner) = (outer.map(|step| step * there(1) as isize), inner * there(-1) as isize);
+                    (outer, inner) = (outer.map(|step| step * there(1) as isize), inner.map(|step| step * there(-1) as isize));
                 }
                 let (away, slip) = (L::and(far, bits), L::and(along, bits));
                 // 辺のうち、この画素の幅に入る長さ。短い辺が続く所でも、足して 1 を越えない
@@ -969,10 +1041,11 @@ unsafe fn edge<L: Lanes>(batch: &Batch, ends: &[u32; 3], (base, end): (i32, i32)
                 let near = L::whole(L::addf(near, L::mulf(along, deeper)));
                 let open = |step: isize| L::more32(near, L::load(wall.offset(step).cast()));
                 // 1 画素の幅しかない細い束は、内側から削ると点線に見えるので、もう 1 つ内側まで物がある所だけ混ぜる
-                let rim = L::without(open(outer[1]), open(-inner));
+                let rim = L::without(open(outer[1]), open(-inner[1]));
                 let open = L::more32(near, L::load_a(wall.cast()));
                 let part = L::mulf(L::subf(reach, away), within);
                 let part = L::and(L::maxf(part, zero), L::or(open, rim));
+                let color = if veiled { L::load(to.offset(-inner[0]).cast()) } else { color };
                 let other = L::pick(open, color, L::load(to.offset(outer[0]).cast()));
                 let part = L::whole(L::mulf(part, all(256.0)));
                 let part = L::or(part, L::shl32::<16>(part));

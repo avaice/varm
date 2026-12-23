@@ -12,7 +12,8 @@ struct View {
     noise: vec4f,   // 粒子の模様の始まりと、点いている明かりの数と、grade を掛けるなら 1
     grade: vec4f,   // 寄せる色と、その割合
     scope: vec4f,   // 撃った光の強さと、スコープの円の大きさと、出す絵の大きさ（画素）
-    lamps: array<vec4f, LAMPS * 2>, // 場所と、強さ
+    dark: vec4f,    // 物の陰を調べてある明かりの、調べた所と、番号（なければ -1）
+    lamps: array<vec4f, LAMPS * 2>, // 場所と大きさ、強さと、1 / 届く距離の 2 乗
 }
 
 @group(0) @binding(0) var<uniform> view: View;

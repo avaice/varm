@@ -7,13 +7,13 @@ use crate::bot::{Brain, Post, flat};
 use crate::chat::{Chat, Tone, Topic};
 use crate::effects::{Dice, Effects};
 use crate::flare::{Lamp, arriving};
-use crate::fog::probe;
+use crate::fog::{layers, probe};
 use crate::held::{Held, Shine};
 use crate::grenade::{self, Grenade, SMOKE, Smoke, Toss, Tossed};
 use crate::math::{Camera, Vec3, v3};
 use crate::mind::Mind;
 use crate::model::{Bone, Models, Part};
-use crate::motes::{self, Motes};
+use crate::motes::{self, Mote, Motes};
 use crate::nav::{Nav, covered, sees, walled};
 use crate::player::{Input, Player, SPEED};
 use crate::radio::{Area, Radio, Say};
@@ -1548,7 +1548,6 @@ impl Game {
         for smoke in &self.smokes {
             renderer.shroud(&smoke.fog(scene, &[]).core());
         }
-        renderer.begin(scene, &camera, self.zoom(), workers);
         let mut lamps = self.lamps(scene, &camera);
         // 自分の銃の火が銃と手に当てる光は、銃の絵の方に焼いてある
         let near = arriving(&lamps, camera.eye);
@@ -1557,7 +1556,8 @@ impl Game {
             lamps.push(Lamp { at: camera.eye + camera.forward * 0.9 + camera.right * 0.11, power: FIRE * fire, size: 0.5, dark: None });
         }
         let glows: Vec<(Vec3, Vec3)> = lamps.iter().map(|lamp| (lamp.at, lamp.power)).collect();
-        renderer.lamps(scene, &camera, lamps, workers);
+        renderer.lamps(lamps);
+        renderer.begin(scene, &camera, self.zoom(), workers);
         if self.mode == Mode::Walk {
             let others = (1..self.actors.len()).filter(|i| self.actors[*i].alive());
             others.clone().for_each(|i| self.actors[i].body.shade(renderer, &camera, scene, &art.models, self.appearance(i), false));
@@ -1568,7 +1568,8 @@ impl Game {
                 renderer.turn();
             }
             renderer.meshes(&camera, workers);
-            self.drift(renderer, scene, &camera);
+            let drift = self.drift(scene, &camera);
+            Game::float(renderer, &camera, &drift, &|_| true);
             return;
         }
         self.effects.stain(renderer, &camera);
@@ -1598,24 +1599,24 @@ impl Game {
             renderer.turn();
         }
         renderer.meshes(&camera, workers);
-        for (i, actor) in self.actors.iter().enumerate().filter(|(i, actor)| *i != self.watched && actor.flash > 0.0) {
-            // 炎の形は、撃つたびに変える
-            let ((at, way), turn) = (actor.body.muzzle(), (actor.ammo as usize + i) as f32 * 2.4);
-            renderer.blaze(&camera, at, way, 0.32, turn, actor.flash / FLASH);
-        }
-        if let Some(lamp) = self.beacon() {
-            renderer.disc(&camera, lamp, 0.22, v3(3.8, 0.35, 0.12), 0.9, true);
-        }
-        self.drift(renderer, scene, &camera);
-        self.effects.draw(renderer, &camera);
-        for grenade in &self.grenades {
-            renderer.disc(&camera, grenade.at, 0.07, v3(0.05, 0.06, 0.05), 1.0, false);
-        }
-        // 遠い煙から順に重ねる
-        self.smokes.sort_by(|a, b| (b.at - camera.eye).length().total_cmp(&(a.at - camera.eye).length()));
-        for smoke in &self.smokes {
-            smoke.fog(scene, &glows).draw(renderer, &camera);
-        }
+        let drift = self.drift(scene, &camera);
+        layers(renderer, &camera, self.smokes.iter().map(|smoke| smoke.fog(scene, &glows)).collect(), |renderer, here| {
+            for (i, actor) in self.actors.iter().enumerate().filter(|(i, actor)| *i != self.watched && actor.flash > 0.0) {
+                // 炎の形は、撃つたびに変える
+                let ((at, way), turn) = (actor.body.muzzle(), (actor.ammo as usize + i) as f32 * 2.4);
+                if here(at) {
+                    renderer.blaze(&camera, at, way, 0.32, turn, actor.flash / FLASH);
+                }
+            }
+            if let Some(lamp) = self.beacon().filter(|lamp| here(*lamp)) {
+                renderer.disc(&camera, lamp, 0.22, v3(3.8, 0.35, 0.12), 0.9, true);
+            }
+            Game::float(renderer, &camera, &drift, here);
+            self.effects.draw(renderer, &camera, 0.0, here);
+            for grenade in self.grenades.iter().filter(|grenade| here(grenade.at)) {
+                renderer.disc(&camera, grenade.at, 0.07, v3(0.05, 0.06, 0.05), 1.0, false);
+            }
+        });
 
         let Some((gun, shift, zoom)) = hold else { return };
         let (gun, actor) = (&art.guns[gun], &self.actors[self.watched]);
@@ -1665,14 +1666,21 @@ impl Game {
         lamps
     }
 
-    // 飾りの電球、雪、埃、湯気
-    fn drift(&mut self, renderer: &mut impl Draw, scene: &Scene, camera: &Camera) {
+    // 飾りの電球、湯気、雪と埃
+    fn drift(&mut self, scene: &Scene, camera: &Camera) -> [Vec<Mote>; 3] {
         let wide = CORNER / self.zoom();
-        renderer.motes(camera, self.motes.bulbs(&scene.air, camera, wide, self.elapsed));
-        for puff in motes::steam(&scene.air, camera, self.elapsed) {
+        let bulbs = self.motes.bulbs(&scene.air, camera, wide, self.elapsed).to_vec();
+        [bulbs, motes::steam(&scene.air, camera, self.elapsed), self.motes.gather(&scene.air, camera, wide, self.elapsed).to_vec()]
+    }
+
+    // そのうち、here が true を返す場所の物を描く
+    fn float(renderer: &mut impl Draw, camera: &Camera, [bulbs, steam, motes]: &[Vec<Mote>; 3], here: &dyn Fn(Vec3) -> bool) {
+        let some = |list: &[Mote]| list.iter().copied().filter(|mote| here(mote.at)).collect::<Vec<_>>();
+        renderer.motes(camera, &some(bulbs));
+        for puff in steam.iter().filter(|puff| here(puff.at)) {
             renderer.disc(camera, puff.at, puff.radius, puff.color, puff.cover, false);
         }
-        renderer.motes(camera, self.motes.gather(&scene.air, camera, wide, self.elapsed));
+        renderer.motes(camera, &some(motes));
     }
 
     // 手に持った武器の番号と、画面の上でのずれと、大きさ。見えていなければ None

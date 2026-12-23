@@ -178,6 +178,7 @@ impl Job for Flare<'_> {
 impl Renderer {
     pub(crate) fn burst(&mut self, burst: Burst, power: f32) {
         let ((x, y), reach, cpu) = (burst.at, burst.reach, self.cpu);
+        self.veil([x - reach, x + reach, y - reach, y + reach], burst.near);
         let props = core::mem::take(&mut self.props);
         if let (Some(props), Some(area)) = (&props, self.area((x - reach, x + reach), (y - reach, y + reach))) {
             let level = burst.level();
@@ -189,6 +190,7 @@ impl Renderer {
 
     // 手に持った銃の火。at は画面の中心からの位置、size は半径（どちらも画面の高さに対する割合）
     pub fn flash(&mut self, at: (f32, f32), size: f32, turn: f32, power: f32) {
+        self.outline();
         self.burst(Burst::held((self.width as f32, self.height as f32), at, size, turn), power);
     }
 

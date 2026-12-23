@@ -7,7 +7,7 @@ use crate::body::{Body, Pose};
 use crate::cast::{self, Appearance, CAST, FACES};
 use crate::effects::Effects;
 use crate::flare::Lamp;
-use crate::fog::{Fog, Lit};
+use crate::fog::{Fog, Lit, layers};
 use crate::game::{Art, bomb_shade};
 use crate::math::{Camera, Vec3, v3};
 use crate::model::{Bone, Glow, Models};
@@ -242,14 +242,6 @@ impl Show {
         let mut c = Camera::new(v3(a[0], a[1], a[2]), a[3].to_radians(), a[4].to_radians());
         let (s, k) = (libm::sinf(a[5].to_radians()), libm::cosf(a[5].to_radians()));
         (c.right, c.up) = (c.right * k + c.up * s, c.up * k - c.right * s);
-        for i in 0..if fresh { 1 + FILLS } else { 1 } {
-            if i > 0 && r.settled() {
-                break;
-            }
-            r.haze(HAZE);
-            r.begin(scene, &c, a[6], workers);
-        }
-
         let t = a[7];
         let spot = SPOT + v3(0., a[12], 0.);
         let shown = a[12] > -1.;
@@ -300,7 +292,28 @@ impl Show {
             }
             people.push((body, looks, staged));
         }
-        r.lamps(scene, &c, lamps, workers);
+        // 煙は、ランプと撃った光が中から照らす
+        let lamp = Bone::new(spot, 0.6, 0.).place(v3(0.125, 0.175, 0.078));
+        let mut glows: Vec<(Vec3, Vec3)> = lights.iter().map(|(at, _, l)| (*at, v3(2.6, 1.3, 0.42) * *l)).collect();
+        glows.push((lamp, v3(1., 0.1, 0.03) * bulb));
+        if let Some(blast) = blast {
+            glows.extend(blast.lamps(t - BLAST).iter().map(|lamp| (lamp.at, lamp.power * 0.12)));
+        }
+        let lits: Vec<[Lit; 1]> = smokes.iter().map(|m| {
+            let at = v3(m[0], m[1], m[2]);
+            let soft = (scene.light_at(at) * m[9] + v3(m[6], m[7], m[8])) * 1.3;
+            [Lit { at, soft, over: soft, sun: Vec3::default() }]
+        }).collect();
+        let fogs: Vec<Fog> = smokes.iter().zip(&lits).map(|(m, lits)| Fog { at: lits[0].at, radius: m[3], age: m[5], cover: m[4], lights: lits, sun: scene.sun, lamps: &glows }).collect();
+        for i in 0..if fresh { 1 + FILLS } else { 1 } {
+            if i > 0 && r.settled() {
+                break;
+            }
+            fogs.iter().for_each(|fog| r.shroud(&fog.core()));
+            r.haze(HAZE);
+            r.lamps(lamps.clone());
+            r.begin(scene, &c, a[6], workers);
+        }
         if let Some(blast) = blast {
             blast.stain(r, &c);
         }
@@ -315,52 +328,42 @@ impl Show {
             r.mesh(&c, &models.0[cast::BOMB][0], &b, &cast::colors(CAST[0], 0), &glow);
         }
         r.meshes(&c, workers);
-        let lamp = b.place(v3(0.125, 0.175, 0.078));
-        if bulb > 0. {
-            r.disc(&c, lamp, 0.28, v3(5., 0.08, 0.015), bulb * 0.74, true);
-            r.disc(&c, lamp, 0.075, v3(6., 1.2, 0.1), bulb, true);
-        }
-        for g in &grenades {
-            if g[1] > 50. {
-                // 弾。光る点
-                let p = v3(g[0], g[1] - 100., g[2]);
-                r.disc(&c, p, 0.016, v3(5., 3.2, 1.2), 0.8, true);
-                r.disc(&c, p, 0.006, v3(8., 7., 5.), 1.0, true);
-            } else {
-                r.disc(&c, v3(g[0], g[1], g[2]), 0.06, v3(0.05, 0.06, 0.05), 1.0, false);
-            }
-        }
-        for (i, (p, way, l)) in lights.iter().enumerate() {
-            // 炎の形は、撃つたびに変える
-            r.blaze(&c, *p, *way, 0.42, libm::floorf(t * 12.0) * 2.4 + i as f32, *l);
-        }
-        // 火花と爆発は、毎回始めから同じように動かす
+        // 火花は、毎回始めから同じように動かす
         let mut fx = Effects::new(727);
         if a[13] > 0. {
             for _ in 0..3 {
                 fx.burst(v3(a[14], 4.95, a[15]), v3(0., 1., 0.), v3(4., 1.6, 0.2), 20);
             }
             fx.step(a[13]);
-            fx.draw(r, &c);
         }
-        if let Some(blast) = blast {
-            blast.later(r, &c, t - BLAST);
-        }
-        // 煙は遠い順に重ねる。ランプと撃った光が中から照らす
-        let mut order = smokes;
-        let far = |m: &[f32]| (v3(m[0], m[1], m[2]) - c.eye).length();
-        order.sort_by(|p, q| far(q).total_cmp(&far(p)));
-        let mut lamps: Vec<(Vec3, Vec3)> = lights.iter().map(|(at, _, l)| (*at, v3(2.6, 1.3, 0.42) * *l)).collect();
-        lamps.push((lamp, v3(1., 0.1, 0.03) * bulb));
-        if let Some(blast) = blast {
-            lamps.extend(blast.lamps(t - BLAST).iter().map(|lamp| (lamp.at, lamp.power * 0.12)));
-        }
-        for m in order {
-            let p = v3(m[0], m[1], m[2]);
-            let soft = (scene.light_at(p) * m[9] + v3(m[6], m[7], m[8])) * 1.3;
-            let lit = Lit { at: p, soft, over: soft, sun: Vec3::default() };
-            Fog { at: p, radius: m[3], age: m[5], cover: m[4], lights: &[lit], sun: scene.sun, lamps: &lamps }.draw(r, &c);
-        }
+        layers(r, &c, fogs, |r, here| {
+            if bulb > 0. && here(lamp) {
+                r.disc(&c, lamp, 0.28, v3(5., 0.08, 0.015), bulb * 0.74, true);
+                r.disc(&c, lamp, 0.075, v3(6., 1.2, 0.1), bulb, true);
+            }
+            for g in &grenades {
+                // 高さに 100 を足してあるのは、弾。光る点
+                let bullet = g[1] > 50.;
+                let p = v3(g[0], if bullet { g[1] - 100. } else { g[1] }, g[2]);
+                if !here(p) {
+                    continue;
+                }
+                if bullet {
+                    r.disc(&c, p, 0.016, v3(5., 3.2, 1.2), 0.8, true);
+                    r.disc(&c, p, 0.006, v3(8., 7., 5.), 1.0, true);
+                } else {
+                    r.disc(&c, p, 0.06, v3(0.05, 0.06, 0.05), 1.0, false);
+                }
+            }
+            for (i, (p, way, l)) in lights.iter().enumerate().filter(|(_, (p, ..))| here(*p)) {
+                // 炎の形は、撃つたびに変える
+                r.blaze(&c, *p, *way, 0.42, libm::floorf(t * 12.0) * 2.4 + i as f32, *l);
+            }
+            fx.draw(r, &c, 0.0, here);
+            if let Some(blast) = blast {
+                blast.draw(r, &c, t - BLAST, here);
+            }
+        });
         Grade { flash: flashes, mix: a[8], color: [a[9], a[10], a[11]], scope: a[16] }
     }
 }

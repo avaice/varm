@@ -3,6 +3,8 @@
 use bytemuck::{Pod, Zeroable, cast_slice};
 use std::{collections::HashMap, ops::Range};
 use varm::{
+    HEIGHT,
+    flare::Lamp,
     held::Held,
     math::{Camera, Vec3, v3},
     model::{Bone, Glow, Mesh},
@@ -27,6 +29,7 @@ pub use pipes::sources;
 pub use wgpu::SurfaceTargetUnsafe;
 
 const CELLS: usize = 48; // にじみの升の、縦の数。CPU の描画の 768 行と同じ広さの升になる
+const HEAPS: usize = 3; // 煙を重ねておく絵の数
 const LOW: usize = 384; // 床に映る側の、縦の画素の数。この半分の細かさにぼかして使う
 const CLEAR: w::LoadOp<w::Color> = w::LoadOp::Clear(w::Color::TRANSPARENT);
 
@@ -52,6 +55,7 @@ struct View {
     noise: [f32; 4],
     grade: [f32; 4],
     scope: [f32; 4],
+    dark: [f32; 4],
     lamps: [[f32; 4]; LAMPS * 2],
 }
 
@@ -84,6 +88,9 @@ struct Targets {
     near: w::TextureView,
     glow: w::TextureView,
     veil: w::TextureView,
+    heaps: [([w::TextureView; 2], w::BindGroup); HEAPS], // 煙の塊を重ねておく絵と、それを読む束
+    heaped: (usize, usize), // その大きさ
+    fold: f32, // その 1 画素の、描く絵での幅
     mirror: [w::TextureView; 2], // 床に映る側の、色と奥行き
     floors: w::Texture,          // 粗く見た画面の、映している床が見える所
     frames: [w::BindGroup; 2],   // 画面と、床に映る側を描くときの、共通の束
@@ -113,6 +120,14 @@ impl Targets {
         let [scene, near, glow, veil] = [COLOR, CLOSE, LIGHT, CLOSE].map(|format| target(drawn, format, 1));
         let [mirror, deep] = [COLOR, DEPTH].map(|format| target(low, format, 1));
         let glass = target((low.0 / 2, low.1 / 2), COLOR, 1);
+        // 煙の塊は、CPU で描く絵と同じ細かさで重ねる。もっと細かいと、ふちが固く見える
+        let fold = (drawn.1 as f32 / HEIGHT as f32).max(1.0);
+        let heaped = ((drawn.0 as f32 / fold).ceil() as usize, (drawn.1 as f32 / fold).ceil() as usize);
+        let heaps = [(); HEAPS].map(|_| {
+            let heap = [(); 2].map(|_| target(heaped, LIGHT, 1));
+            let group = ctx.bind(&ctx.heap, &heap.each_ref().map(w::BindingResource::TextureView));
+            (heap, group)
+        });
         // 絵ごとに書き込むもの
         let [hud, floors] = [((width, height), PICTURE), (Scout::size(drawn.0, drawn.1), w::TextureFormat::R8Unorm)].map(|((width, height), format)| {
             ctx.device.create_texture(&w::TextureDescriptor {
@@ -142,19 +157,18 @@ impl Targets {
             sizes.push((sizes[i].0.div_ceil(2), sizes[i].1.div_ceil(2)));
         }
         let light = |size: &(usize, usize)| target(*size, LIGHT, 1);
-        let (raw, gain) = (light(&cells), light(&cells));
         let (small, wide): (Vec<_>, Vec<_>) = (sizes.iter().map(light).collect(), sizes[..sizes.len() - 1].iter().map(light).collect());
-        let mut steps = vec![step(Wash::Shrink, &picked, &[&raw], 0), step(Wash::Kindle, &[(0, main.clone()), (6, view(&raw))], &[&small[0], &gain], 0)];
+        let mut steps = vec![step(Wash::Shrink, &picked, &[&small[0]], 0)];
         steps.extend((1..small.len()).map(|i| step(Wash::Halve, &[(6, view(&small[i - 1]))], &[&small[i]], 0)));
         steps.extend((0..wide.len()).rev().map(|i| {
             step(Wash::Spread, &[(1, soft.clone()), (6, view(&small[i])), (7, view(wide.get(i + 1).unwrap_or(&small[i + 1])))], &[&wide[i]], i as u32)
         }));
         let exposure = ctx.buffer(w::BufferUsages::STORAGE, &[0; 4]);
         let hud_view = hud.create_view(&Default::default());
-        let last = [(6, view(&wide[0])), (8, view(&gain)), (9, view(&ctx.grains)), (10, view(&hud_view)), (11, exposure.as_entire_binding())];
+        let last = [(6, view(&wide[0])), (9, view(&ctx.grains)), (10, view(&hud_view)), (11, exposure.as_entire_binding())];
         steps.push(step(Wash::Develop, &[&picked[..], &last].concat(), &[], 0));
 
-        let shadows = stacked(&ctx.shadows);
+        let (shadows, dark) = (stacked(&ctx.shadows), ctx.dark.create_view(&Default::default()));
         Targets {
             size: (width, height, fine),
             drawn,
@@ -164,15 +178,18 @@ impl Targets {
             frames: std::array::from_fn(|i| {
                 // 床に映る側では、床に映る景色は使わない
                 let glass = if i == 0 { &glass } else { &ctx.grains };
-                ctx.bind(&ctx.frame, &[ctx.views[i].as_entire_binding(), soft.clone(), view(glass), ctx.shades.as_entire_binding(), view(&shadows)])
+                ctx.bind(&ctx.frame, &[ctx.views[i].as_entire_binding(), soft.clone(), view(glass), ctx.shades.as_entire_binding(), view(&shadows), view(&dark)])
             }),
             blur: step(Wash::Blur, &[(1, soft.clone()), (2, view(&mirror)), (14, view(&floors.create_view(&Default::default())))], &[&glass], 0),
-            expose: ctx.gather(&ctx.expose.get_bind_group_layout(0), &[(0, main.clone()), (6, view(&raw)), (12, exposure.as_entire_binding())]),
+            expose: ctx.gather(&ctx.expose.get_bind_group_layout(0), &[(0, main.clone()), (6, view(&small[0])), (12, exposure.as_entire_binding())]),
             steps,
             scene,
             near,
             glow,
             veil,
+            heaps,
+            heaped,
+            fold,
             mirror: [mirror, deep],
             floors,
             hud,
@@ -194,15 +211,17 @@ pub struct Gpu {
     filter: bool,
     fine: bool,
     glow: bool,
+    haze: f32, // 霞の濃さに掛ける割合
+    lamps: Vec<Lamp>, // 次の begin から始まる絵で点く明かり
     shades: Vec<Shadow>,
     sheets: usize, // 使った影の絵の数
     seed: u32, // 粒子の模様を、1 枚ごとにずらす
 }
 
-// 奥行きは、描き終わったら捨てる。1 画素を何点かで描くときは、平均したものだけを 2 つめの絵に残す
-fn pass<'a>(encoder: &'a mut w::CommandEncoder, colors: &[(&w::TextureView, Option<&w::TextureView>, w::LoadOp<w::Color>)], depth: Option<&w::TextureView>) -> w::RenderPass<'a> {
+// 奥行きは、描き終わったら捨てる。1 画素を何点かで描くときは、平均したものを 2 つめの絵に残し、元の点は keep でなければ捨てる
+fn pass<'a>(encoder: &'a mut w::CommandEncoder, colors: &[(&w::TextureView, Option<&w::TextureView>, w::LoadOp<w::Color>)], depth: Option<&w::TextureView>, keep: bool) -> w::RenderPass<'a> {
     let attachments: Vec<_> = colors.iter().map(|&(view, resolve_target, load)| {
-        let store = if resolve_target.is_some() { w::StoreOp::Discard } else { w::StoreOp::Store };
+        let store = if resolve_target.is_some() && !keep { w::StoreOp::Discard } else { w::StoreOp::Store };
         Some(w::RenderPassColorAttachment { view, resolve_target, ops: w::Operations { load, store } })
     }).collect();
     encoder.begin_render_pass(&w::RenderPassDescriptor {
@@ -259,6 +278,8 @@ impl Gpu {
             filter: true,
             fine: true,
             glow: true,
+            haze: 1.0,
+            lamps: Vec::new(),
             shades: Vec::new(),
             sheets: 0,
             seed: 1,
@@ -268,9 +289,9 @@ impl Gpu {
 
     // 次の 1 枚を始める
     fn reset(&mut self, width: usize, height: usize) {
-        self.active = false;
+        (self.active, self.haze) = (false, 1.0);
         self.view = View::zeroed();
-        (self.people.clear(), self.effects.clear(), self.shades.clear());
+        (self.people.clear(), self.effects.clear(), self.lamps.clear(), self.shades.clear());
         self.sheets = 0;
         if self.targets.size != (width, height, self.fine) {
             self.targets = Targets::new(&self.ctx, width, height, self.fine);
@@ -299,7 +320,7 @@ impl Gpu {
         let mut encoder = ctx.device.create_command_encoder(&Default::default());
         let wash = |encoder: &mut w::CommandEncoder, step: &Step| {
             let views: Vec<_> = if step.targets.is_empty() { vec![output] } else { step.targets.iter().collect() };
-            let mut pass = pass(encoder, &views.iter().map(|view| (*view, None, CLEAR)).collect::<Vec<_>>(), None);
+            let mut pass = pass(encoder, &views.iter().map(|view| (*view, None, CLEAR)).collect::<Vec<_>>(), None, false);
             pass.set_pipeline(&ctx.washes[step.wash as usize]);
             pass.set_bind_group(0, &step.group, &[]);
             pass.draw(0..3, step.level..step.level + 1);
@@ -317,14 +338,14 @@ impl Gpu {
             };
             if self.mirror.is_some() {
                 ctx.queue.write_buffer(&ctx.views[1], 0, cast_slice(&[self.low]));
-                let mut pass = pass(&mut encoder, &[(&targets.mirror[0], None, CLEAR)], Some(&targets.mirror[1]));
+                let mut pass = pass(&mut encoder, &[(&targets.mirror[0], None, CLEAR)], Some(&targets.mirror[1]), false);
                 world(&mut pass, 1);
                 effects.reflect(ctx, &mut pass, targets);
                 drop(pass);
                 wash(&mut encoder, &targets.blur);
             }
             let [color, near, depth] = &targets.many;
-            world(&mut pass(&mut encoder, &[(color, Some(&targets.scene), CLEAR), (near, Some(&targets.near), CLEAR)], Some(depth)), 0);
+            world(&mut pass(&mut encoder, &[(color, Some(&targets.scene), CLEAR), (near, Some(&targets.near), CLEAR)], Some(depth), effects.fine()), 0);
             effects.draw(ctx, &mut encoder, targets);
             for step in &targets.steps {
                 wash(&mut encoder, step);

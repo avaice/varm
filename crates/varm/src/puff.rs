@@ -16,7 +16,7 @@ pub const SOFTER: usize = 4;
 pub const STEPS: usize = 4; // 絵を半分ずつ縮めた段の数。小さく映る塊に使う
 const LAYERS: f32 = 200_000.0; // 重ねる画素の数の目安。これを超えたら、粗い絵にする
 const REST: i32 = 3; // 向こうの見える割合（255 で全部）がここまで減ったら、もう見えないことにする
-const SOFT: (f32, f32) = (1.3, 0.78); // 壁や床にめり込む所で、薄れきるまでの奥行きと、そのうち、塊の真ん中より手前の分（m）
+pub const SOFT: (f32, f32) = (1.3, 0.78); // 壁や床にめり込む所で、薄れきるまでの奥行きと、そのうち、塊の真ん中より手前の分（m）
 
 // 火の色。熱さ（0〜1）に掛ける割合と、引く値。青ほど熱い所にしか出ないので、熱い順に、白、黄、橙、赤になる
 pub const FLAME: [(f32, f32); 3] = [(1.95, 0.04), (1.62, 0.22), (1.25, 0.46)];
@@ -133,7 +133,7 @@ pub fn picture(cloud: impl Fn(usize, usize) -> (f32, f32)) -> Vec<u32> {
 }
 
 // 段 step の絵の始まり
-fn first(step: usize) -> usize {
+pub fn first(step: usize) -> usize {
     (0..step).map(|step| (SIDE >> step) * (SIDE >> step) * KINDS).sum()
 }
 // 煙玉の煙の芯。塊の間を埋めて、決まった範囲の向こうを必ず隠す
@@ -871,7 +871,7 @@ pub struct Stack<'a> {
     pub right: f32,
     pub top: f32,
     pub bottom: f32,
-    pub sum: f32,  // 重ねる面積の合計
+    sum: f32, // 重ねる面積の合計
     pub deep: f32, // 全体の、だいたいの奥行き
 }
 
@@ -917,6 +917,12 @@ impl<'a> Stack<'a> {
         stack.deep = (ahead - core.radius * 0.5).max(0.0);
         Some(stack)
     }
+
+    // 塊を重ねておく絵の 1 画素の幅。大きいほど、粗い絵にする。wide は画面の幅で、unit は、標準の細かさの絵の 1 画素の、画面での幅
+    pub fn scale(&self, wide: f32, unit: f32) -> usize {
+        let (sum, across) = (self.sum / (unit * unit), (self.right.min(wide) - self.left.max(0.0)) / unit);
+        if sum <= LAYERS && across < 480.0 { 1 } else if sum <= LAYERS * 4.0 && across < 960.0 { 2 } else if sum <= LAYERS * 16.0 { 4 } else { 8 }
+    }
 }
 
 impl Renderer {
@@ -928,11 +934,14 @@ impl Renderer {
     // ひと続きの煙と炎。塊を何枚も重ねる。core は、煙玉の煙の芯
     pub fn puffs(&mut self, camera: &Camera, puffs: &[Puff], core: Option<&Core>) {
         let (wide, tall, pitch) = (self.width as f32, self.height as f32, self.pitch());
-        let Some(Stack { list, middle, veil, wash, left, right, top, bottom, sum, deep }) = Stack::new(camera, puffs, core, (wide, tall), pitch, |p| self.project(camera, p)) else { return };
-        let across = right.min(wide) - left.max(0.0);
-        let scale = if sum <= LAYERS && across < 480.0 { 1 } else if sum <= LAYERS * 4.0 && across < 960.0 { 2 } else if sum <= LAYERS * 16.0 { 4 } else { 8 };
+        let Some(stack) = Stack::new(camera, puffs, core, (wide, tall), pitch, |p| self.project(camera, p)) else { return };
+        let scale = stack.scale(wide, 1.0);
+        let Stack { list, middle, veil, wash, left, right, top, bottom, deep, .. } = stack;
         let cpu = self.cpu;
         let mut props = core::mem::take(&mut self.props);
+        let front = |z: f32, radius: f32| 1.0 / (z - radius).max(0.01);
+        let near = list.iter().map(|seen| front(1.0 / seen.near, seen.puff.radius)).fold(core.map_or(0.0, |core| front((core.at - camera.eye).dot(camera.forward), core.radius)), f32::max);
+        self.veil([left, right, top, bottom], near);
         if let (Some(props), Some(mut area)) = (&mut props, self.area((left, right), (top, bottom))) {
             area.left &= !3;
             let (left, top) = (area.left as f32, area.top as f32);
@@ -975,10 +984,9 @@ impl Renderer {
                 }
                 let (s, c) = (libm::sinf(puff.turn), libm::cosf(puff.turn));
                 let size = size * part;
-                // 絵の 1 点が、およそ 1 画素になる段を使う
-                let level = (0..STEPS - 1).find(|level| (SIDE >> level) as f32 <= size * 2.8).unwrap_or(STEPS - 1);
+                let (level, step) = level(size);
                 let side = SIDE >> level;
-                let step = (side as f32 * 0.5 - 1.0) / size;
+                let step = step * side as f32;
                 let lanes = |v: Vec3, last: f32| pair(v, v, last);
                 let [gain, loss] = flame(puff.heat);
                 let place = |at: f32, from: f32| (at - from - shift) * part + border as f32 + 0.5;
@@ -1025,12 +1033,19 @@ impl Renderer {
     }
 }
 
+// 半径 size 画素に描く塊の、使う絵の段と、1 画素進むごとに絵の上で進む割合。絵の 1 点が、およそ 1 画素になる段を使う
+pub fn level(size: f32) -> (usize, f32) {
+    let level = (0..STEPS - 1).find(|level| (SIDE >> level) as f32 <= size * 2.8).unwrap_or(STEPS - 1);
+    (level, (0.5 - 1.0 / (SIDE >> level) as f32) / size)
+}
+
 // 熱さ heat の塊の、火の色を求めるのに、絵の赤に掛ける割合と、引く値
 pub fn flame(heat: f32) -> [Vec3; 2] {
-    // 1 を超える熱さは、全体を明るくする
+    // 1 を超える熱さは、全体を明るくする。割合は 2 まで（Daub は、それより大きな値を持てない）
     let gain = v3(FLAME[0].0, FLAME[1].0, FLAME[2].0);
     let loss = gain * (1.0 - heat).max(0.0) + v3(FLAME[0].1, FLAME[1].1, FLAME[2].1);
-    [gain * heat.max(1.0), loss]
+    let most = |v: f32| (v * heat.max(1.0)).min(2.0);
+    [v3(most(gain.x), most(gain.y), most(gain.z)), loss]
 }
 
 #[cfg(test)]

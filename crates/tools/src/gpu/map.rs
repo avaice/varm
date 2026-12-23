@@ -151,12 +151,12 @@ impl Map {
         ctx.queue.write_buffer(&self.spots, 0, cast_slice(&spots));
     }
 
-    // 目から見た霞を求めて送る。half は、右端と上端の傾き。霞のないマップなら false
-    pub fn fog(&mut self, ctx: &Context, scene: &Scene, camera: &Camera, half: (f32, f32)) -> bool {
+    // 目から見た霞を求めて送る。half は、右端と上端の傾き。share は、霞の濃さに掛ける割合。霞のないマップなら false
+    pub fn fog(&mut self, ctx: &Context, scene: &Scene, camera: &Camera, half: (f32, f32), share: f32) -> bool {
         if scene.air.clear() {
             return false;
         }
-        self.mist.gather(&scene.air, camera, half, scene.sun, &[SLICES as u8; COLUMNS.0 * COLUMNS.1], Cpu::detect());
+        self.mist.gather(&scene.air, camera, half, scene.sun, share, &[SLICES as u8; COLUMNS.0 * COLUMNS.1], Cpu::detect());
         // 点ごとに奥へ並ぶ値を、奥行きごとの絵に並べ替える。CPU の側では、青、緑、赤の順
         let nodes = &self.mist.nodes[..];
         let count = COLUMNS.0 * COLUMNS.1;

@@ -126,7 +126,8 @@ fn tall(uv: vec2f, level: f32) -> f32 {
     return textureSampleLevel(picture, even, uv, level).a;
 }
 
-fn tile(in: Spot) -> vec3f {
+// lit なら、撃った火などの光も当てる
+fn tile(in: Spot, lit: bool) -> vec3f {
     let slab = slabs[in.face];
     let across = dpdx(in.st);
     let down = dpdy(in.st);
@@ -164,9 +165,15 @@ fn tile(in: Spot) -> vec3f {
     }
     let weight = faces * faces * ((1.0 + grain.z) / (1.0 + dot(slope, slope)));
     var light = arriving * (weight / count);
+    var plain = (arriving[0] + arriving[1] + arriving[2]) / (3.0 * count); // 凹凸のない面に届く光
     if (slab.emit.w < 0.0) {
         let level = max(slab.emit.y, slab.emit.x + log2(pixel * 2.0));
-        light += textureSampleLevel(glows, even, clamp(uv, slab.glow.xy, slab.glow.zw), level).r * (weight.x + weight.y + weight.z);
+        let own = textureSampleLevel(glows, even, clamp(uv, slab.glow.xy, slab.glow.zw), level).r;
+        light += own * (weight.x + weight.y + weight.z);
+        plain += own;
+    }
+    if (lit) {
+        light *= 1.0 + min(kindled(in.place, slab.plane) / (plain + DIM), vec3f(MOST));
     }
     let keep = struck(in.face, in.st, pixel);
     let color = texel.rgb * root(light * (1.0 / MAX)) * keep.x * shaded(in.list, in.place);
@@ -187,12 +194,12 @@ fn tile(in: Spot) -> vec3f {
 }
 
 @fragment fn paved(in: Spot) -> Paint {
-    return Paint(vec4f(tile(in), 1.0), vec2f(in.at.z / NEAR, deep(NEAR / in.at.z)));
+    return Paint(vec4f(tile(in, true), 1.0), vec2f(in.at.z / NEAR, deep(NEAR / in.at.z)));
 }
 
 // 床に映る側。床より下は描かない
 @fragment fn mirrored(in: Spot) -> @location(0) vec4f {
-    let color = tile(in);
+    let color = tile(in, false);
     if (in.place.y < view.forward.w) {
         discard;
     }

@@ -10,8 +10,11 @@ use varm::{
     model::{Bone, Glow, Mesh, Shape},
     motes::Mote,
     opening,
-    overlay::{FLARE, LEAST, LUMPS},
+    flare::{Lamp, ROUND},
+    muzzle::Burst,
+    overlay::LEAST,
     post::Look,
+    puff::{Core, Puff, Stack},
     render::{Draw, HALF_WIDTH},
     held::Shine,
     shade::Shade,
@@ -45,6 +48,36 @@ impl Gpu {
         let inside = |axis: Vec3, scale: f32| d.dot(axis).abs() * scale - z <= reach * (1.0 + scale * scale).sqrt();
         z + reach >= NEAR && inside(camera.right, view.right[3]) && inside(camera.up, view.up[3])
     }
+
+    // 一瞬の明かりを、見る側と、床に映る側に入れる
+    fn kindle(&mut self) {
+        let (mut rows, mut dark) = ([[0.0; 4]; LAMPS * 2], [0.0, 0.0, 0.0, -1.0]);
+        for (i, lamp) in self.lamps.iter().enumerate() {
+            rows[i * 2] = rgba(lamp.at, lamp.size);
+            rows[i * 2 + 1] = rgba(lamp.power, 1.0 / lamp.limit().max(1e-6));
+            // 物の陰を調べてあるのは、爆発の光だけ
+            if let Some(shade) = &lamp.dark {
+                dark = rgba(shade.at(), i as f32);
+                let far: Vec<u16> = shade.far().iter().map(|far| half_float(*far)).collect();
+                self.ctx.queue.write_texture(
+                    self.ctx.dark.as_image_copy(),
+                    cast_slice(&far),
+                    w::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(ROUND as u32 * 2), rows_per_image: None },
+                    self.ctx.dark.size(),
+                );
+            }
+        }
+        for view in [&mut self.view, &mut self.low] {
+            (view.lamps, view.dark, view.noise[2]) = (rows, dark, self.lamps.len() as f32);
+        }
+        self.lamps.clear();
+    }
+
+    // 銃口の火
+    fn burst(&mut self, burst: Burst, power: f32) {
+        let ((x, y), (a, b), (c, d)) = (burst.at, burst.across, burst.down);
+        self.effects.push(Kind::Flash, Stroke { rect: square((x, y), burst.reach), a: [x, y, burst.near, power.clamp(0.0, 1.0)], b: [a, b, c, d], c: [burst.level() as f32, 0.0, 0.0, 0.0] });
+    }
 }
 
 fn square((x, y): (f32, f32), size: f32) -> [f32; 4] {
@@ -70,6 +103,15 @@ impl Draw for Gpu {
         self.look(opening::LOOK);
     }
 
+    fn haze(&mut self, share: f32) {
+        self.haze = share;
+    }
+
+    fn lamps(&mut self, mut lamps: Vec<Lamp>) {
+        lamps.truncate(LAMPS);
+        self.lamps = lamps;
+    }
+
     fn begin(&mut self, scene: &Scene, camera: &Camera, zoom: f32, _: &impl Workers) {
         if self.map.as_ref().is_none_or(|map| map.key != scene.faces.as_ptr() as usize) {
             self.map = Some(Map::new(&self.ctx, scene));
@@ -89,7 +131,7 @@ impl Draw for Gpu {
             noise: [(self.seed >> 20) as f32, (self.seed >> 8 & 0xFFF) as f32, 0.0, 0.0],
             ..View::zeroed()
         };
-        self.view.floor[3] = map.fog(ctx, scene, camera, half) as u8 as f32;
+        self.view.floor[3] = map.fog(ctx, scene, camera, half, self.haze) as u8 as f32;
         // 床に映る側。床より下の物は描かない
         let rough = targets.floors.size();
         self.mirror = map.scout.look(scene, camera, half.1, (rough.width as usize, rough.height as usize)).map(|(below, floor, which, power)| {
@@ -110,6 +152,7 @@ impl Draw for Gpu {
             };
             below
         });
+        self.kindle();
         self.look(Look::default());
     }
 
@@ -207,28 +250,10 @@ impl Draw for Gpu {
         }
     }
 
-    fn smoke(&mut self, camera: &Camera, at: Vec3, radius: f32, color: Vec3, cover: f32, age: f32, _: &impl Workers) {
-        // 中にいるときは、真ん中の球だけで画面が埋まる
-        let first = if (camera.eye - at).length() < radius * 0.7 { LUMPS.len() - 1 } else { 0 };
-        let ([width, height, ..], pitch) = (self.view.size, self.pitch());
-        let mut rect = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
-        for (place, size, _) in &LUMPS[first..] {
-            let (size, d) = (size * radius, at + *place * radius - camera.eye);
-            let ahead = d.dot(camera.forward);
-            let own = if ahead > size * 1.2 {
-                // 球の端は、真ん中の距離で計るより少し外に映る
-                let place = (width * 0.5 + d.dot(camera.right) / ahead / pitch, height * 0.5 - d.dot(camera.up) / ahead / pitch);
-                square(place, size / (ahead - size) / pitch)
-            } else if ahead >= -size {
-                [0.0, 0.0, width, height]
-            } else {
-                continue;
-            };
-            rect = [rect[0].min(own[0]), rect[1].min(own[1]), rect[2].max(own[2]), rect[3].max(own[3])];
-        }
-        let rect = [rect[0].max(0.0), rect[1].max(0.0), rect[2].min(width), rect[3].min(height)];
-        if rect[0] < rect[2] && rect[1] < rect[3] {
-            self.effects.push(Kind::Smoke, Stroke { rect, a: rgba(at, radius), b: [cover, age, first as f32, 0.0], c: ink(color, false) });
+    fn puffs(&mut self, camera: &Camera, puffs: &[Puff], core: Option<&Core>) {
+        let [width, height, ..] = self.view.size;
+        if let Some(stack) = Stack::new(camera, puffs, core, (width, height), self.pitch(), |p| self.project(camera, p)) {
+            self.effects.heap(&self.targets, &stack, core, camera.eye.y);
         }
     }
 
@@ -248,18 +273,13 @@ impl Draw for Gpu {
 
     fn flash(&mut self, at: (f32, f32), size: f32, turn: f32, power: f32) {
         let [width, height, ..] = self.view.size;
-        let (x, y) = (width * 0.5 + at.0 * height, height * 0.5 + at.1 * height);
-        let step = FLARE as f32 * 0.5 / (size * height);
-        self.effects.push(Kind::Flash, Stroke { rect: square((x, y), size * height), a: [x, y, turn.cos() * step, turn.sin() * step], b: [power.clamp(0.0, 1.0), 0.0, 0.0, 0.0], c: [0.0; 4] });
+        self.burst(Burst::held((width, height), at, size, turn), power);
     }
 
-    fn lamp(&mut self, at: Vec3, power: Vec3) {
-        let i = self.view.noise[2] as usize;
-        if i < LAMPS {
-            self.view.lamps[i * 2] = rgba(at, 0.0);
-            self.view.lamps[i * 2 + 1] = rgba(power, 0.0);
-            self.view.noise[2] += 1.0;
-        }
+    fn blaze(&mut self, camera: &Camera, at: Vec3, way: Vec3, size: f32, turn: f32, power: f32) {
+        let Some(place) = self.project(camera, at) else { return };
+        let size = (size * place.2 / self.pitch()).clamp(1.5, self.view.size[1]);
+        self.burst(Burst::seen(camera, place, way, size, turn), power);
     }
 
     fn held(&mut self, gun: &Held, shift: (f32, f32), zoom: f32, shine: &Shine, turn: u8) {

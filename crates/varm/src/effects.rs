@@ -463,18 +463,17 @@ impl Effects {
         self.soot.iter().for_each(|shade| renderer.shade(camera, shade));
     }
 
-    pub fn draw(&self, renderer: &mut impl Draw, camera: &Camera) {
-        self.later(renderer, camera, 0.0);
-    }
-
-    // 今から seconds 秒後の様子を描く
-    pub fn later(&self, renderer: &mut impl Draw, camera: &Camera, seconds: f32) {
-        if let Some(blast) = &self.blast {
+    // 今から seconds 秒後の様子のうち、here が true を返す場所の物を描く
+    pub fn draw(&self, renderer: &mut impl Draw, camera: &Camera, seconds: f32, here: &dyn Fn(Vec3) -> bool) {
+        if let Some(blast) = self.blast.as_ref().filter(|blast| here(blast.glare(blast.age + seconds).0)) {
             Effects::blaze(blast, renderer, camera, blast.age + seconds);
         }
         for p in self.particles.iter().filter(|p| p.age + seconds < p.life) {
             let age = p.age + seconds;
             let (part, at) = (age / p.life, p.at(age));
+            if !here(at) {
+                continue;
+            }
             let left = 1.0 - part;
             match p.kind {
                 Kind::Dust => renderer.disc(camera, at, p.size * (1.0 + part * 3.0), p.color, left * 0.42, false),
@@ -490,7 +489,10 @@ impl Effects {
         for tracer in &self.tracers {
             let way = tracer.to - tracer.from;
             let tail = (tracer.far + 2.4 / way.length().max(0.1)).min(1.0);
-            renderer.streak(camera, tracer.from + way * tracer.far, tracer.from + way * tail, 0.0022, v3(2.6, 1.7, 0.7));
+            let (from, to) = (tracer.from + way * tracer.far, tracer.from + way * tail);
+            if here(to) {
+                renderer.streak(camera, from, to, 0.0022, v3(2.6, 1.7, 0.7));
+            }
         }
     }
 }

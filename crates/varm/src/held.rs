@@ -244,6 +244,7 @@ impl Renderer {
 
     // 手に持った物を描く。shift は画面の高さに対する割合でのずれ、zoom は大きさ。turn は、絵の中のレコードが回った角度（1 周 256）
     pub fn held(&mut self, gun: &Held, shift: (f32, f32), zoom: f32, shine: &Shine, turn: u8) {
+        self.outline();
         let (place, level) = self.place(gun, shift, zoom);
         let mixed = self.mixed(&gun.levels[level], shine);
         // 色は 3 乗根で詰めてあるので、掛ける明るさも 3 乗根にする

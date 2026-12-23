@@ -95,6 +95,13 @@ impl Fog<'_> {
         Lit { at, soft: sum.soft * all + wide, over: sum.over * all, sun: sum.sun * all }
     }
 
+    // eye から at を見ると、この煙が掛かるか
+    fn covers(&self, eye: Vec3, at: Vec3) -> bool {
+        let way = at - eye;
+        let t = ((self.at - eye).dot(way) / way.dot(way).max(1e-4)).clamp(0.0, 1.0);
+        (eye + way * t - self.at).length() < self.radius * 0.85
+    }
+
     // 塊の間を埋めて、向こうを隠すもの
     pub fn core(&self) -> Core {
         let light = self.light(self.at);
@@ -155,5 +162,18 @@ impl Fog<'_> {
             }
         }).collect();
         renderer.puffs(camera, &puffs, Some(&self.core()));
+    }
+}
+
+// 煙と、火や火花などのほかの透ける物を、遠い順に重ねる。others は、受け取った関数が true を返す場所の物だけを描く
+pub fn layers<R: Draw>(renderer: &mut R, camera: &Camera, mut fogs: Vec<Fog>, mut others: impl FnMut(&mut R, &dyn Fn(Vec3) -> bool)) {
+    let far = |fog: &Fog| (fog.at - camera.eye).length();
+    fogs.sort_by(|a, b| far(b).total_cmp(&far(a)));
+    for i in 0..=fogs.len() {
+        // 物に掛かる煙のうち、一番遠いもののすぐ前に描く。どの煙も掛からなければ、最後に描く
+        others(renderer, &|at| fogs.iter().position(|fog| fog.covers(camera.eye, at)).unwrap_or(fogs.len()) == i);
+        if let Some(fog) = fogs.get(i) {
+            fog.draw(renderer, camera);
+        }
     }
 }
