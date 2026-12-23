@@ -1,12 +1,14 @@
 // 葉の茂った材質（materials.json の twig）の表面に枝先を散らし、そこに届く光を求める
 use crate::map::Twig as Settings;
 use crate::trace::{Glow, Random, Tracer, normal, spread_work};
+use std::collections::HashMap;
 use std::path::Path;
 use varm::math::{Vec3, v3};
 use varm::scene::Face;
 use varm::twigs::{SIDE, Twig, Twigs};
 
 const PLACES: usize = 10; // 直接の光を調べる、枝先の上の場所の数
+const SMOOTH: f32 = 0.8;  // これより近い枝先と、届く光をならす（m）
 
 // 生える所
 struct Sprout {
@@ -40,9 +42,25 @@ pub fn bake(tracer: &Tracer, glows: &[Glow], samples: usize, folder: &Path) -> R
         let (_, first, count) = names.iter().find(|(name, ..)| *name == twig.picture).unwrap();
         scatter(tracer, *index, twig, (*first, *count))
     }).into_iter().flatten().collect();
-    let list: Vec<Twig> = spread_work(&sprouts, |sprout| {
-        let (soft, sunny) = light(tracer, glows, sprout, samples);
-        Twig { root: sprout.root, way: sprout.way, wide: sprout.wide, kind: sprout.kind, sway: sprout.sway, soft, sunny }
+    let lights: Vec<(Vec3, f32)> = spread_work(&sprouts, |sprout| light(tracer, glows, sprout, samples));
+    // 調べる向きの数が少なくても、1 つだけ明るい枝先ができないように、まわりの枝先とならす
+    let mut rooms: HashMap<[i32; 3], Vec<usize>> = HashMap::new();
+    let room = |sprout: &Sprout| [sprout.root.x, sprout.root.y, sprout.root.z].map(|v| (v / SMOOTH).floor() as i32);
+    sprouts.iter().enumerate().for_each(|(i, sprout)| rooms.entry(room(sprout)).or_default().push(i));
+    let numbers: Vec<usize> = (0..sprouts.len()).collect();
+    let list: Vec<Twig> = spread_work(&numbers, |&i| {
+        let (sprout, [x, y, z]) = (&sprouts[i], room(&sprouts[i]));
+        let (mut soft, mut all) = (Vec3::default(), 0.0);
+        for k in 0..27 {
+            for &j in rooms.get(&[x + k % 3 - 1, y + k / 3 % 3 - 1, z + k / 9 - 1]).into_iter().flatten() {
+                let (other, near) = (&sprouts[j], 1.0 - (sprouts[j].root - sprout.root).dot(sprouts[j].root - sprout.root) / (SMOOTH * SMOOTH));
+                let weight = near.max(0.0) * other.way.unit().dot(sprout.way.unit()).max(0.0);
+                (soft, all) = (soft + lights[j].0 * weight, all + weight);
+            }
+        }
+        // となりの枝先の陰になる分だけ、ばらつかせて暗くする
+        let shade = 0.72 + 0.28 * Random::new(i as u64 ^ 0x771a_0000_0000).next();
+        Twig { root: sprout.root, way: sprout.way, wide: sprout.wide, kind: sprout.kind, sway: sprout.sway, soft: soft * (shade / all), sunny: lights[i].1 * shade }
     });
     // 遠い所や、面を横から見る所では、まとまりの中の前の方だけを描く。面の順に並んだままにせず、輪郭になる角のものを前に置く
     let mut order: Vec<(u32, usize)> = (0..list.len()).map(|i| ((Random::new(i as u64 ^ 0x7716_0000_0000).next() * if sprouts[i].ridge { 5e8 } else { 1e9 }) as u32, i)).collect();
@@ -186,7 +204,5 @@ fn light(tracer: &Tracer, glows: &[Glow], sprout: &Sprout, samples: usize) -> (V
         all += weight;
     }
     tracer.beams(center, None, |dir, color| soft = soft + color * (0.35 + 0.35 * n.dot(dir).max(0.0)));
-    // となりの枝先の陰になる分だけ、ばらつかせて暗くする
-    let shade = 0.72 + 0.28 * rng.next();
-    (soft * shade + around * (shade / all), sunny * shade)
+    (soft + around * (1.0 / all), sunny)
 }

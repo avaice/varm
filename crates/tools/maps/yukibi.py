@@ -2,6 +2,7 @@
 """雪灯 / Yukibi. Build the level and its hand-drawn minimap together."""
 import json
 from pathlib import Path
+from random import Random
 from varm_map import Map
 
 m = Map("yukibi")
@@ -388,6 +389,13 @@ def ridgeline(axis, plane, points, pole=.92, base=3.05):
             box("ridge",*region,base,lo)
             ridge_dir = (E if hb>ha else W) if axis=="x" else (N if hb>ha else S)
             box("ridge",*region,lo,hi,kind="ramp",up=ridge_dir)
+        # A thin strip on the crest carries the row of tiny far trees (twigs
+        # of yk_crest), so the skyline reads as forest instead of a ruler line.
+        at = (lambda p,h,q: (p,h,q)) if axis=="x" else (lambda p,h,q: (q,h,p))
+        a, b = a+.01*(a==points[0][0]), b-.01*(b==points[-1][0])
+        with m.dressing():
+            m.convex("yk_crest",[at(p,h+up,q) for up in (-.02,.05) for q in (plane-.02,plane+pole+.02) for p,h in ((a,ha),(b,hb))],
+                     [(0,1,3,2),(4,5,7,6),(0,1,5,4),(2,3,7,6),(0,2,6,4),(1,3,7,5)])
 
 # Different axis/spacing/profiles prevent the blue mass from looking like
 # interchangeable peaks. Strings of shallow point-to-point ramps and lower
@@ -411,21 +419,19 @@ ridgeline("z",73.2,[
     (18.3,8.6),(23.6,9.9),(29.8,11.45),(35.7,12.3),(41.3,11.6),
     (47.2,10.0),(51.5,9.6),(56.6,8.7)])
 
+# A conifer behind the walls: lapped skirts of drooping, snow-laden boughs.
+# The needles and the ragged outline come from the twigs of yk_fir.
 def fir(x,z,h,scale):
-    box("sugi",x-.165,z-.135,x+.165,z+.135,2.43,h-1.3*scale)
-    # Unequal lapped branch clusters; leading branch breaks the ridge line.
-    for wide,dy,off in [(1.2,0,.02),(.93,1.1,-.18),(.54,2.05,.04)]:
-        r = wide*scale
-        y = h+(dy-3.65)*scale
-        mid=x+off*scale
-        for mat,up,d,dh in [("fir",.0,.21,1.8),("snow",.67,.23,1.46)]:
-            u = r*(.78 if mat=="snow" else 1)
-            box(mat,mid-u,z-d*u,mid,z+d*u,y+up*scale,y+dh*scale,kind="ramp",up=E)
-            box(mat,mid,z-d*u,mid+.88*u,z+d*u,y+up*scale,y+dh*scale,kind="ramp",up=W)
-        # A cross-grain layer keeps the side view tapered, without palm-like
-        # straight rectangular ends on the uppermost snowy boughs.
-        box("fir",mid-.15*r,z-.65*r,mid+.15*r,z,y+.11*scale,y+1.78*scale,kind="ramp",up=N)
-        box("fir",mid-.15*r,z,mid+.15*r,z+.72*r,y+.11*scale,y+1.78*scale,kind="ramp",up=S)
+    rng = Random(f"{x} {z}")
+    m.cone("yk_sugi",(x,2.43,z),(x,h-1.2*scale,z),.17,.08,7,rng.random()*360)
+    low, tall, count = h-3.75*scale, 3.98*scale, 5
+    for i in range(count):
+        part = i/count
+        y = low+tall*part**.94
+        r = (1.18*(1-part)**.92*rng.uniform(.92,1.08)+.07)*scale
+        high = tall/count*(1.75 if i<count-1 else 1.0)
+        dx, dz = (rng.uniform(-.05,.05)*scale*(1-part) for _ in "xz")
+        m.cone("yk_fir",(x+dx,y,z+dz),(x+dx*.4,y+high,z+dz*.4),r,r*.2 if i<count-1 else .02,8 if i<4 else 6,rng.random()*360)
 for tree in [(9.4,50,10.4,1.73),(14.7,51.7,8.3,1.37),(18,50,10,1.58),
              (32.7,50.2,9.02,1.4),(43.8,51,8.65,1.2),(46.6,50.12,10.37,1.55),
              (49.8,51.3,8.4,1.22),(50,-2,10.8,1.75),(52.94,-2.3,8.1,1.39),

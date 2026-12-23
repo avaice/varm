@@ -6,6 +6,10 @@
 #   hl_hedge_twig.png  生け垣と植え込みの、小さい葉
 #   xm_fir_twig.png    もみの枝（クリスマスのマップのツリーと飾り）
 #   yk_fir_twig.png    雪の積もった、もみの枝（雪の温泉のマップ）
+#   yk_far_twig.png    遠くの山の尾根に並ぶ、小さな針葉樹（雪の温泉のマップ）
+#   ru_maple_twig.png  色づいた、もみじの枝（廃墟のマップの庭木）
+#   ru_ivy_twig.png    つたの茎（廃墟のマップの壁）
+#   ru_fern_twig.png   しだの葉（廃墟のマップの庭）
 import math
 import os
 import sys
@@ -94,6 +98,38 @@ class Spray:
         if gleam > 0:
             color = mix(color, (206, 220, 196), gleam * np.exp(-((u + 0.15) ** 2 * 5 + (v / width - 0.45) ** 2 * 9)))
         self.lay(at, color, cover)
+
+    # 手のひらの形の葉（もみじ、つた）。(x, y) が付け根、angle は先の向き、long は付け根から先までの長さ。
+    # lobes は、先の 1 つずつの (向き、長さ、幅)。hollow が大きいほど、先と先の間が深く切れ込む
+    def palm(self, x, y, angle, long, lobes, tone, light, squash=1.0, edge=None, shadow=0.42, vein=0.5, teeth=0.0):
+        got = self.view(x, y, long * 1.1)
+        if got is None:
+            return
+        at, dx, dy = got
+        c, s, size = math.cos(angle), math.sin(angle), long * self.size
+
+        def form(dx, dy):
+            u, v = (dx * c + dy * s) / size, (-dx * s + dy * c) / size / squash
+            inside, ribs = np.full(u.shape, -1.0), np.full(u.shape, 9.0)
+            for way, length, wide in lobes:
+                p, q = u * math.cos(way) + v * math.sin(way), np.abs(-u * math.sin(way) + v * math.cos(way))
+                t = np.clip(p / length, 0, 1)
+                saw = teeth * (0.5 - np.abs((t * 9) % 1 - 0.5)) * 2 * (t > 0.3)
+                side = wide * np.clip(t * 2.6 + 0.12, 0, 1) ** 0.7 * (1 - t) ** 0.62 * (1 + saw)
+                inside = np.maximum(inside, np.where((p > -0.02) & (p < length), side - q, -1.0))
+                ribs = np.minimum(ribs, np.where((p > 0) & (p < length * 0.9), q / (1.25 - 0.8 * t), 9.0))
+            return u, v, inside, ribs
+
+        drop = 0.010 * self.size
+        _, _, inside, _ = form(dx - drop * 0.5, dy - drop)
+        self.shade(at, shadow * step(-7, 6, inside * size + 2))
+        u, v, inside, ribs = form(dx, dy)
+        glow = light * (1 + 0.13 * np.sign(v) * np.clip(np.abs(v) * 12, 0, 1) + 0.10 * u)
+        color = np.asarray(tone, float) * glow[..., None]
+        if edge is not None:                                          # ふちほど、色が変わっている
+            color = mix(color, np.asarray(edge, float) * glow[..., None], step(0.11, 0.0, inside) * 0.8)
+        color = mix(color, color * 1.3 + 10 * light, step(2.6, 0.9, ribs * size) * vein)
+        self.lay(at, color, step(-1.2, 1.2, inside * size))
 
     # 128 四方に縮める。色は、光の量のまま、濃さで重みを付けて平均する
     def finish(self):
@@ -212,6 +248,43 @@ def hl_hedge_twig():
     save("hl_hedge_twig", sprays)
 
 
+# 枝の背に積もった雪。枝に沿ってつながり、ふちは葉の細かさでぎざぎざになる。snow は、雪の載る割合
+def pile(spray, twigs, snow, seed):
+    size = spray.size
+    slow, middle, fine = (noise((size, size), wide, seed + 60 + i) for i, wide in enumerate((190, 70, 15)))
+    high = np.zeros((size, size))
+    for points, thick in twigs:
+        long = sum(math.dist(a, b) for a, b in zip(points, points[1:]))
+        count, passed = len(points) - 1, 0.0
+        for (x0, y0), (x1, y1) in zip(points, points[1:]):
+            span = math.dist((x0, y0), (x1, y1))
+            wide = (0.030 + 0.012 * snow) * (0.62 + 0.42 * thick)
+            got = spray.view((x0 + x1) / 2, (y0 + y1) / 2, span / 2 + wide * 1.8)
+            if got is None:
+                continue
+            at, x, y = got
+            dx, dy = (x1 - x0) * size, (y1 - y0) * size
+            t = np.clip((x * dx + y * dy) / (dx * dx + dy * dy + 1e-6) + 0.5, 0, 1)
+            off = np.hypot(x - (t - 0.5) * dx, y - (t - 0.5) * dy)
+            along = (passed + t * span) / long
+            # 雪の少ない所は、細くなって途切れる
+            full = np.clip(0.95 * (snow - 0.45) + 0.62 + 0.36 * slow[at] + 0.26 * middle[at], 0, 1.35)
+            half = wide * size * full * (1 - 0.42 * along) * np.clip(6.5 * (1 - along), 0, 1) ** 0.5
+            part = 1 - (off / np.maximum(half, 1e-3)) ** 2 + 0.20 * fine[at]
+            high[at] = np.maximum(high[at], np.where(half > 0.007 * size, np.sqrt(np.clip(part, 0, None)) * half, 0))
+            passed += span
+    high = ndimage.gaussian_filter(high, 2.2)
+    there = step(1.5, 6.0, high)
+    fall = ndimage.shift(ndimage.gaussian_filter(there, 6), (8, 2), order=1)       # 下の葉に落ちる影
+    spray.color *= (1 - 0.42 * fall * (1 - there))[..., None]
+    high = ndimage.gaussian_filter(high + 1.5 * middle * there, 3)
+    down, right = np.gradient(high)
+    steep = np.sqrt(1 + down ** 2 + right ** 2)
+    light = np.clip(0.55 + 0.45 / steep + 0.16 * (down * 0.8 + right * 0.4) / steep, 0, 1)
+    spray.color = mix(spray.color, mix(np.array((142, 166, 206), float), np.array((240, 245, 252), float), light), there)
+    spray.cover = np.maximum(spray.cover, there)
+
+
 # もみの枝。平たく広がる小枝に、短い針の葉がびっしり並ぶ。snow は、雪の載る割合
 def fir(seed, tones, snow=0.0, bark=(88, 70, 54)):
     spray = Spray(seed)
@@ -250,35 +323,21 @@ def fir(seed, tones, snow=0.0, bark=(88, 70, 54)):
                     light = dark * rng.uniform(0.82, 1.16) * (0.72 + 0.34 * t)
                     end = (x + math.cos(lean) * size, y + math.sin(lean) * size)
                     spray.stem([(x, y), ((x + end[0]) / 2, (y + end[1]) / 2), end], (0.0062, 0.0062, 0.0022), np.asarray(tone) * light)
-    # 雪。小枝の背に沿って、途切れ途切れに、なめらかに盛り上がる
     if snow > 0:
-        high = np.zeros((spray.size, spray.size))
+        pile(spray, twigs, snow, seed)
+        # 雪のふちから、葉が突き出す
         for points, thick in twigs:
             long = sum(math.dist(a, b) for a, b in zip(points, points[1:]))
-            at = rng.uniform(0, 0.10)
-            while at < long:
-                end = at + rng.uniform(0.06, 0.24) * (0.5 + snow)
-                wide, beat, start = rng.uniform(0.017, 0.027) * (0.8 + 0.4 * thick), rng.uniform(40, 80), rng.uniform(0, 6)
-                for step_at in np.arange(at, min(end, long), 0.0035):
-                    k = min(len(points) - 2, int(step_at / long * (len(points) - 1)))
-                    part = step_at / long * (len(points) - 1) - k
-                    x, y = (points[k][n] + (points[k + 1][n] - points[k][n]) * part for n in (0, 1))
-                    tip = min(step_at - at, end - step_at) / 0.02                # 両端は細い
-                    r = wide * (1 + 0.28 * math.sin(step_at * beat + start)) * (1 - 0.35 * step_at / long) * min(1, 0.45 + 0.55 * tip)
-                    got = spray.view(x, y - 0.004, r)
-                    if got:
-                        where, dx, dy = got
-                        high[where] = np.maximum(high[where], np.sqrt(np.clip(1 - (dx * dx + dy * dy) / (r * spray.size) ** 2, 0, 1)) * r * spray.size)
-                at = end + rng.uniform(0.02, 0.22) * (1.25 - snow)
-        high = ndimage.gaussian_filter(high, 1.6)
-        high += (high > 0.5) * (2.6 * noise(high.shape, 34, seed) + 1.6 * noise(high.shape, 14, seed + 50))
-        there = step(1.0, 5.0, high)
-        fall = ndimage.shift(ndimage.gaussian_filter(there, 5), (9, 2), order=1)       # 下の葉に落ちる影
-        spray.color *= (1 - 0.45 * fall * (1 - there))[..., None]
-        down, right = np.gradient(high)
-        light = np.clip(0.90 + 0.13 * (down * 0.85 + right * 0.35) / np.sqrt(1 + down ** 2 + right ** 2) * 1.6, 0.66, 1.03)
-        spray.color = mix(spray.color, np.array((236, 242, 252), float) * light[..., None], there)
-        spray.cover = np.maximum(spray.cover, there)
+            for i in range(int(long / 0.055)):
+                t = rng.random()
+                k = min(len(points) - 2, int(t * (len(points) - 1)))
+                (x, y), (x1, y1) = points[k], points[k + 1]
+                way, flip = math.atan2(y1 - y, x1 - x), rng.choice((-1, 1))
+                off, lean = rng.uniform(0.018, 0.030) * flip, way + flip * rng.uniform(0.5, 0.9)
+                x, y, size = x - math.sin(way) * off, y + math.cos(way) * off, rng.uniform(0.036, 0.052) * (1 - 0.3 * t)
+                tone = mix(tones[0], tones[1], rng.uniform(0, 0.8)) * rng.uniform(0.72, 1.05)
+                end = (x + math.cos(lean) * size, y + math.sin(lean) * size)
+                spray.stem([(x, y), ((x + end[0]) / 2, (y + end[1]) / 2), end], (0.0056, 0.0056, 0.002), tone)
     return spray
 
 
@@ -288,6 +347,132 @@ def xm_fir_twig():
 
 def yk_fir_twig():
     save("yk_fir_twig", [fir(400 + i, ((50, 76, 58), (92, 116, 80), (58, 88, 82)), snow) for i, snow in enumerate((0.3, 0.6, 0.8, 1.0))])
+
+
+# 遠くの山の尾根に並ぶ、雪をかぶった小さな針葉樹。山の色にかすんでいる
+def yk_far_twig():
+    sprays = []
+    for i in range(4):
+        spray = Spray(500 + i)
+        rng = spray.rng
+        ys, xs = np.mgrid[0:spray.size, 0:spray.size]
+        x, y = (xs + 0.5) / spray.size - 0.5, 1 - (ys + 0.5) / spray.size            # y は根元が 0
+        tall, wide, count = rng.uniform(0.86, 0.96), rng.uniform(0.17, 0.22), 7
+        rough = (noise(x.shape, 26, 500 + i) * 0.030 + noise(x.shape, 9, 520 + i) * 0.014) * np.clip((tall - y) * 2.6, 0.1, 1)
+        cover, light = np.zeros(x.shape), np.zeros(x.shape)
+        for k in range(count):                                                       # 下の段から
+            low, high = tall * (0.10 + 0.86 * k / count), tall * (0.10 + 0.86 * (k + 1.75) / count)
+            up = (y - low) / (min(high, tall) - low)
+            side = wide * (1 - k / count) ** 0.9 * (1 - np.clip(up, 0, 1)) + 0.012
+            lean = (rng.uniform(-0.03, 0.03) - np.abs(x) * 0.35) * (up < 0.5)              # 枝先は垂れる
+            there = step(-0.006, 0.006, side + rough - np.abs(x)) * step(-0.012, 0.012, y - low - lean) * step(1.02, 0.98, up)
+            shade = 0.24 + 0.66 * np.clip(up * 1.5, 0, 1) + rough * 6
+            light, cover = light * (1 - there) + shade * there, np.maximum(cover, there)
+        trunk = step(0.020, 0.012, np.abs(x) + 0.012 * np.clip(y / tall, 0, 1)) * (y < tall + 0.02)      # 幹と、とがった先
+        white = step(0.50, 0.86, light + 0.55 * noise(x.shape, 40, 540 + i) * 0.3) * cover
+        spray.color = mix(mix(np.array((44, 62, 84), float), np.array((86, 110, 134), float), np.clip(light, 0, 1)), np.array((176, 196, 222), float), white * 0.8)
+        spray.cover = np.maximum(cover, trunk)
+        sprays.append(spray)
+    save("yk_far_twig", sprays)
+
+
+# もみじの葉。先は 7 つで、深く切れ込む
+def momiji(rng):
+    turn = [0.0, 0.62, -0.62, 1.22, -1.22, 1.95, -1.95]
+    long = [1.0, 0.93, 0.93, 0.74, 0.74, 0.40, 0.40]
+    return [(a + rng.normal(0, 0.05), b * rng.uniform(0.92, 1.05), w) for a, b, w in zip(turn, long, (0.150, 0.140, 0.140, 0.115, 0.115, 0.070, 0.070))]
+
+
+# つたの葉。先は 5 つで、浅く切れ込む
+def tsuta(rng):
+    turn = [0.0, 0.85, -0.85, 1.75, -1.75]
+    long = [1.0, 0.80, 0.80, 0.56, 0.56]
+    return [(a + rng.normal(0, 0.06), b * rng.uniform(0.90, 1.08), w) for a, b, w in zip(turn, long, (0.34, 0.30, 0.30, 0.24, 0.24))]
+
+
+AUTUMN = (((172, 44, 30), (214, 84, 34)), ((190, 66, 28), (226, 138, 48)), ((146, 32, 34), (196, 56, 32)), ((112, 108, 44), (206, 120, 44)))
+
+
+def ru_maple_twig():
+    sprays = []
+    for seed in range(6):
+        spray = Spray(600 + seed)
+        rng, (deep, bright) = spray.rng, AUTUMN[(0, 1, 2, 3, 0, 1)[seed]]
+
+        def leaf(x, y, way, depth):
+            long = rng.uniform(0.125, 0.165) * (0.88 + 0.2 * depth)
+            inner = 0.62 + 0.42 * min(1, (1 - y) * 1.5)
+            light = (0.50 + 0.72 * depth ** 1.2) * inner * (1 + rng.normal(0, 0.10))
+            tone = mix(np.array(deep, float), np.array(bright, float), rng.uniform(0, 1) ** 1.4 * (0.4 + 0.6 * depth))
+            stalk = 0.045
+            end = (x + math.cos(way) * stalk, y + math.sin(way) * stalk)
+            spray.stem([(x, y), end], (0.0030, 0.0022), (124, 52, 40))
+            # 葉は、だいたい垂れて開く。横から見えるものは細い
+            spray.palm(*end, way * 0.7 + 0.3 * rng.uniform(-1, 1), long, momiji(rng), tone, light, squash=rng.uniform(0.72, 1.0), edge=tone * 0.8, vein=0.35)
+
+        branches(spray, 0.78, 7, 0.062, leaf, (84, 62, 52))
+        sprays.append(spray)
+    save("ru_maple_twig", sprays)
+
+
+def ru_ivy_twig():
+    sprays = []
+    for seed in range(5):
+        spray = Spray(700 + seed)
+        rng = spray.rng
+        main = curve((0.5, 1.0), (0.5 + rng.uniform(-0.16, 0.16), 0.62), (0.5 + rng.uniform(-0.16, 0.16), 0.22), 16)
+        spray.stem(main, np.linspace(0.0085, 0.004, 16), (92, 66, 46))
+        leaves, left, t = [], rng.random() < 0.5, 0.06
+        while t < 1.0:
+            k = min(14, int(t * 15))
+            (x, y), (x1, y1) = main[k], main[k + 1]
+            leaves.append((rng.random() + 0.25 * t, x, y, math.atan2(y1 - y, x1 - x) + (1 if left else -1) * rng.uniform(0.5, 1.25), t))
+            left, t = not left, t + rng.uniform(0.055, 0.085)
+        leaves.append((2.0, *main[-1], -math.pi / 2 + rng.uniform(-0.5, 0.5), 1.0))
+        for i, (_, x, y, way, t) in enumerate(sorted(leaves)):
+            depth = i / len(leaves)
+            stalk = rng.uniform(0.06, 0.12)
+            end = (x + math.cos(way) * stalk, y + math.sin(way) * stalk)
+            spray.stem([(x, y), end], (0.0036, 0.0030), (120, 104, 62))
+            tone = green(rng, depth, 0.8) * np.array((0.80, 0.94, 0.86))
+            old = rng.random() < 0.12
+            tone, edge = (np.array((138, 92, 48), float), (104, 66, 40)) if old else (tone, tone * 0.82)
+            light = (0.58 + 0.62 * depth) * (0.72 + 0.34 * t) * (1 + rng.normal(0, 0.10))
+            spray.palm(*end, way * 0.55 + rng.uniform(-0.35, 0.35) - math.pi / 2 * 0.45, rng.uniform(0.135, 0.205) * (1.1 - 0.35 * t), tsuta(rng), tone, light, squash=rng.uniform(0.78, 1.0), edge=edge, vein=0.75)
+        sprays.append(spray)
+    save("ru_ivy_twig", sprays)
+
+
+# しだの葉 1 枚。中心の軸の左右に、小さな葉の付いた枝が並び、先へ行くほど短い
+def ru_fern_twig():
+    sprays = []
+    for seed in range(5):
+        spray = Spray(800 + seed)
+        rng = spray.rng
+        lean = rng.uniform(-0.18, 0.18)
+        main = curve((0.5, 1.0), (0.5 - lean * 0.2, 0.55), (0.5 + lean, 0.06), 40)
+        count = 21
+        tone = mix(np.array((70, 104, 48), float), np.array((124, 150, 66), float), rng.uniform(0.1, 0.8))
+        for i in range(count):
+            t = 0.12 + 0.88 * (i + 0.5) / count
+            k = min(38, int(t * 39))
+            (x, y), (x1, y1) = main[k], main[k + 1]
+            way = math.atan2(y1 - y, x1 - x)
+            long = 0.27 * min(1.0, (t - 0.02) * 3.4) * (1 - t) ** 0.72 * rng.uniform(0.9, 1.08) + 0.012
+            for flip in (-1, 1):
+                turn = way + flip * (1.22 - 0.35 * t) + rng.normal(0, 0.05)
+                light = (0.62 + 0.46 * t) * (1.08 if flip > 0 else 0.90) * rng.uniform(0.9, 1.1)
+                parts = max(3, int(long / 0.0135))
+                for j in range(parts):                                   # 小さな葉
+                    s = (j + 0.6) / parts
+                    px, py = x + math.cos(turn) * long * s, y + math.sin(turn) * long * s
+                    size = 0.027 * (1 - s) ** 0.6 * min(1, long / 0.12) + 0.006
+                    for side in (-1, 1):
+                        spray.leaf(px, py, turn + side * 0.95, size, size * 0.52, tone * rng.uniform(0.88, 1.1), light * (0.9 + 0.2 * s), shape=(1.8, 0.7, 0.2), vein=0, shadow=0.10)
+                spray.stem([(x, y), (x + math.cos(turn) * long, y + math.sin(turn) * long)], (0.0030, 0.0012), tone * 0.72)
+        spray.stem(main, np.linspace(0.0036, 0.0012, 40), (110, 104, 58))
+        sprays.append(spray)
+    save("ru_fern_twig", sprays)
 
 
 if __name__ == "__main__":

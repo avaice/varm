@@ -133,8 +133,8 @@ def stone_and_timber(D):
     bloom=np.minimum(1,np.maximum(0,noise(11)*.63+noise(33)*.56+noise(1)*.19-.47))
     save('copper',1.5,.92,rgb([57,68,72],noise(.3)*3+noise(3)*4+noise(15)*4-tier*16)+bloom[...,None]*[1,21,20])
     field(256)
-    save('fir',2.1,1,rgb([49,76,75],noise(.4)*5+noise(3)*6+noise(11)*8))
-    save('ridge',5.6,.9,rgb([91,115,143],noise(1)*3+noise(6)*5+noise(21)*3))
+    # yk_fir と yk_ridge は yukiyama.py が描く。ここで使っていた分の乱数だけ進めて、この後の模様を変えない
+    [noise(n) for n in (.4,3,11,1,6,21)]
     # S35, S46, T36. Ploughed road snow differs from roof snow: a slushy,
     # pebbled crust and grit deposited while sweeping out the last of the lane.
     field(512)
