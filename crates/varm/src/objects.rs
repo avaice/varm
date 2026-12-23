@@ -15,9 +15,9 @@ pub(crate) struct Props {
     haze: Aligned,   // smoke で使い回す
 }
 
-const CLOUD: usize = 128;
+pub const CLOUD: usize = 128;
 const CLOUD_WIDE: usize = CLOUD + 4;
-const FLARE: usize = 128;
+pub const FLARE: usize = 128;
 
 impl Props {
     pub fn new() -> Props {
@@ -26,7 +26,7 @@ impl Props {
 }
 
 // 青と緑に、別々のムラを入れる
-fn cloud() -> Vec<u32> {
+pub(crate) fn cloud() -> Vec<u32> {
     let hash = |x: usize, y: usize, seed: usize| {
         let v = (x as u32).wrapping_mul(374_761_393) ^ (y as u32).wrapping_mul(668_265_263) ^ (seed as u32).wrapping_mul(2_147_483_647);
         let v = (v ^ v >> 13).wrapping_mul(1_274_126_177);
@@ -56,7 +56,7 @@ fn cloud() -> Vec<u32> {
     }).collect()
 }
 
-fn flare() -> Vec<u32> {
+pub fn flare() -> Vec<u32> {
     (0..FLARE * FLARE).map(|i| {
         let part = |v: usize| (v as f32 + 0.5) / (FLARE / 2) as f32 - 1.0;
         let (dx, dy) = (part(i % FLARE) * 1.03, part(i / FLARE) * 1.03);
@@ -177,7 +177,7 @@ struct Speck {
     light: bool,
 }
 
-const LEAST: f32 = 1.4; // 粒の半径の下限（画素）
+pub const LEAST: f32 = 1.4; // 粒の半径の下限（画素）
 
 struct Specks<'a> {
     specks: &'a [Speck],
@@ -467,7 +467,8 @@ impl Job for Smoke<'_> {
     }
 }
 
-const LUMPS: [(Vec3, f32, f32); 5] = [
+// 煙を作る球の、真ん中から見た位置と半径（どちらも煙の半径に対する割合）、明るさ
+pub const LUMPS: [(Vec3, f32, f32); 5] = [
     (v3(0.55, -0.10, 0.20), 0.62, 0.92), (v3(-0.45, 0.05, 0.40), 0.66, 1.05), (v3(-0.15, 0.00, -0.55), 0.64, 0.96),
     (v3(0.15, 0.45, 0.05), 0.60, 1.14), (v3(0.0, 0.0, 0.0), 0.94, 1.0),
 ];

@@ -5,18 +5,17 @@ use crate::render::Renderer;
 use crate::work::{BAND, Workers};
 use alloc::vec::Vec;
 
-pub(crate) const CELL: usize = 16; // にじみと露出と、空気に散る光は、この大きさの升ごとに求める
-const GRAIN: usize = 64; // 粒子の模様の 1 辺
+pub const CELL: usize = 16; // にじみと露出と、空気に散る光は、この大きさの升ごとに求める
+pub const GRAIN: usize = 64; // 粒子の模様の 1 辺
 
 // 明るさの曲線。色の値（明るさの 3 乗根）に露出の 3 乗根を掛けたものを z として、t = 1 - z / TOP から 1 - (CURVE[0] t + CURVE[1] t^2 + …)。
 // フィルムの曲線と、画面のガンマ 2.2 をまとめたもの
-const TOP: f32 = 0.94;
-const CURVE: [f32; 5] = [1.055, -7.221, 18.724, -14.554, 2.986];
-const LIFT: [f32; 3] = [0.012, 0.006, 0.0]; // 青、緑、赤の順。一番暗い所の色
-const GAIN: [f32; 3] = [0.93, 1.0, 1.04];   // 明るさに掛ける割合。暗い所は青緑、明るい所は橙に寄る
-const EXPOSURE: (f32, f32) = (0.4, 4.0);
-const VEIL: f32 = 16384.0;
-const SHARE: [f32; 5] = [0.24, 0.26, 0.22, 0.16, 0.12]; // にじみの、半径の小さい順の、足す割合
+pub const TOP: f32 = 0.94;
+pub const CURVE: [f32; 4] = [0.799, -4.873, 12.008, -6.947];
+pub const LIFT: [f32; 3] = [0.012, 0.006, 0.0]; // 青、緑、赤の順。一番暗い所の色
+pub const GAIN: [f32; 3] = [0.93, 1.0, 1.04];   // 明るさに掛ける割合。暗い所は青緑、明るい所は橙に寄る
+pub const EXPOSURE: (f32, f32) = (0.4, 4.0);
+pub const SHARE: [f32; 5] = [0.24, 0.26, 0.22, 0.16, 0.12]; // にじみの、半径の小さい順の、足す割合
 
 #[derive(Clone, Copy)]
 pub struct Look {
@@ -88,9 +87,10 @@ pub struct Post {
     size: (usize, usize),  // 升の数
     light: Aligned,        // 升ごとの明るさの平均（f32 で 青、緑、赤、-）
     haze: Aligned,         // 升ごとの、空気に散って足される光（青、緑、赤）と、奥の光が残る割合（f32）
+    bare: Aligned,         // 霞を足す前の light。Bleed で使う
     halos: Vec<Halo>,      // light を半分ずつ縮めてぼかしたもの
-    keep: Aligned,         // 升ごとの、にじみで残る暗さの割合（16 ビットで 32768 が 1。青、緑、赤、-）
-    veil: Aligned,         // 升ごとの、にじみで黒が浮く量。曲線の 3 乗の係数に足す（16 ビットで VEIL が 1）
+    rise: Aligned,         // にじみと霞で明るくなる分を、升ごとに t (1 + rise - bend t) で表したもの（16 ビットで 32768 が 1。青、緑、赤、-）
+    bend: Aligned,
     across: Aligned,       // 横の 4 画素ごとの、色に掛ける値（16 ビットで 32768 が 1）
     grain: Aligned,        // 粒子の模様。GRAIN 行。端をつなぐため、横に 2 回並べてある
     grained: f32,          // grain を作ったときの強さ
@@ -116,9 +116,10 @@ impl Post {
             size: (0, 0),
             light: Aligned::default(),
             haze: Aligned::default(),
+            bare: Aligned::default(),
             halos: Vec::new(),
-            keep: Aligned::default(),
-            veil: Aligned::default(),
+            rise: Aligned::default(),
+            bend: Aligned::default(),
             across: Aligned::default(),
             grain: Aligned::default(),
             grained: 0.0,
@@ -159,10 +160,11 @@ impl Post {
             let scale = self.scale();
             let bloom = if self.glow { self.look.bloom / (1.0 - self.look.bloom) } else { 0.0 };
             let haze = hazy.then_some(&self.haze[..]);
-            cpu.run(Bleed { light: &self.light, haze, size: self.size, halos: &mut self.halos, keep: &mut self.keep, veil: &mut self.veil, bloom, scale });
+            let cells = (width as f32 / CELL as f32, height as f32 / CELL as f32);
+            cpu.run(Bleed { light: &self.light, haze, size: self.size, cells, corner: self.look.corner, bare: &mut self.bare, halos: &mut self.halos, rise: &mut self.rise, bend: &mut self.bend, bloom, scale });
         } else {
-            self.keep.fill(0x7FFF_7FFF);
-            self.veil.fill(0);
+            self.rise.fill(0);
+            self.bend.fill(0);
         }
 
         let post = &*self;
@@ -212,8 +214,9 @@ impl Post {
         }
         self.size = size;
         self.light.resize(size.0 * size.1 * 4);
-        self.keep.resize(size.0 * size.1 * 2);
-        self.veil.resize(size.0 * size.1 * 2);
+        self.bare.resize(size.0 * size.1 * 4);
+        self.rise.resize(size.0 * size.1 * 2);
+        self.bend.resize(size.0 * size.1 * 2);
         self.halos.clear();
         let mut size = size;
         while self.halos.len() < SHARE.len() - 1 && size.0 > 2 && size.1 > 2 {
@@ -252,12 +255,18 @@ impl Post {
         let groups = self.across.as_chunks_mut::<4>().0;
         let count = width / 4;
         for (x, group) in groups.iter_mut().enumerate() {
-            let side = ((x as f32 + 0.5) / count as f32 - 0.5) * 2.0;
-            let gain = 1.0 - self.look.corner * 0.5 * side * side * side * side;
+            let gain = dim(self.look.corner, x, count as f32);
             let [blue, green, red] = scale.map(|scale| (scale * gain * 32768.0).min(65535.0) as u32);
             *group = [green << 16 | blue, red, green << 16 | blue, red];
         }
     }
+}
+
+// 端から端までを count に分けた i 番目の、角の暗さによる明るさの割合。縦と横の分を掛けて使う
+#[inline(always)]
+fn dim(corner: f32, i: usize, count: f32) -> f32 {
+    let side = ((i as f32 + 0.5) / count).min(1.0) * 2.0 - 1.0;
+    1.0 - corner * 0.5 * side * side * side * side
 }
 
 // 升の 1 行分の平均を求める
@@ -336,9 +345,12 @@ struct Bleed<'a> {
     light: &'a [u32],
     haze: Option<&'a [u32]>,
     size: (usize, usize),
+    cells: (f32, f32), // 画面の大きさが、升いくつ分か
+    corner: f32,
+    bare: &'a mut [u32],
     halos: &'a mut [Halo],
-    keep: &'a mut [u32],
-    veil: &'a mut [u32],
+    rise: &'a mut [u32],
+    bend: &'a mut [u32],
     bloom: f32, // 元の光に対する、にじみの割合
     scale: [f32; 3],
 }
@@ -347,7 +359,7 @@ impl Job for Bleed<'_> {
     type Out = ();
     #[inline(always)]
     fn run<L: Lanes>(self) {
-        let Bleed { light, haze, size, halos, keep, veil, bloom, scale } = self;
+        let Bleed { light, haze, size, cells: (wide, tall), corner, bare, halos, rise, bend, bloom, scale } = self;
         let read = |cells: &[u32], i: usize| unsafe { L::load(cells[i * 4..][..4].as_ptr().cast()) };
         for i in 0..halos.len() {
             let (done, rest) = halos.split_at_mut(i);
@@ -382,40 +394,52 @@ impl Job for Bleed<'_> {
                 unsafe { L::store(cell.as_mut_ptr().cast(), v) };
             }
         }
-        // 光を足したときの明るくなり方を、中くらいの明るさでは keep、暗い所では veil で合わせる（どちらも z / TOP）
-        const MIDDLE: f32 = 0.48;
-        const DARK: f32 = 0.13;
-        let scale = L::setf([scale[0], scale[1], scale[2], 0.0]);
+        // 霞を足す前の、升の明るさ
+        let count = size.0 * size.1;
+        for (k, bare) in bare.chunks_exact_mut(4).enumerate().take(count) {
+            let own = haze.map_or(read(light, k), |haze| L::divf(L::subf(read(light, k), read(haze, k)), L::allf(f32::from_bits(haze[k * 4 + 3]))));
+            unsafe { L::store(bare.as_mut_ptr().cast(), L::maxf(L::mulf(own, L::allf(1.0 / MAX)), L::allf(1e-5))) };
+        }
+        // 光を足すと、暗さ t は 1 - cbrt(明るさ + 光) に変わる。これを t (1 + rise - bend t) で表す。
+        // その升と、上下左右の升の、一番暗い明るさの DARK 倍と、一番明るい明るさの BRIGHT 倍で合うようにすれば、間もよく合う
+        const DARK: f32 = 0.6;
+        const BRIGHT: f32 = 0.9;
+        let scale = L::setf([scale[0], scale[1], scale[2], 1.0]);
         let (one, zero) = (L::allf(1.0), L::zero());
-        let cube = |v: f32| {
-            let own = L::divf(L::allf(v), L::maxf(scale, L::allf(1e-3)));
-            L::mulf(L::mulf(own, own), own)
-        };
-        let (middle, dark) = (cube(MIDDLE), cube(DARK));
-        // 曲線の、1 から引く方
-        let shade = |t: L::V| CURVE.iter().rev().fold(zero, |sum, c| L::mulf(L::addf(sum, L::allf(*c)), t));
-        for (k, (keep, veil)) in keep.chunks_exact_mut(2).zip(veil.chunks_exact_mut(2)).enumerate().take(size.0 * size.1) {
+        for (k, (rise, bend)) in rise.chunks_exact_mut(2).zip(bend.chunks_exact_mut(2)).enumerate().take(count) {
             let (x, y) = (k % size.0, k / size.0);
+            let ((left, right), (up, down)) = ((x.saturating_sub(1), (x + 1).min(size.0 - 1)), (y.saturating_sub(1), (y + 1).min(size.1 - 1)));
             // 一番細かい段は、まわりの升と混ぜて、升の形が見えないようにする
-            let (left, right) = (x.saturating_sub(1), (x + 1).min(size.0 - 1));
             let row = |y: usize| {
                 let (sides, here) = (L::addf(read(light, y * size.0 + left), read(light, y * size.0 + right)), read(light, y * size.0 + x));
                 L::addf(sides, L::addf(here, here))
             };
-            let (ends, here) = (L::addf(row(y.saturating_sub(1)), row((y + 1).min(size.1 - 1))), row(y));
+            let (ends, here) = (L::addf(row(up), row(down)), row(y));
             let own = L::mulf(L::addf(ends, L::addf(here, here)), L::allf(SHARE[0] / 16.0));
             let glow = L::mulf(halos.first().map_or(own, |halo| L::addf(own, spread(&halo.cells, halo.size, x, y))), L::allf(bloom / MAX));
             let (glow, stay) = haze.map_or((glow, one), |haze| (L::addf(glow, L::mulf(read(haze, k), L::allf(1.0 / MAX))), L::allf(f32::from_bits(haze[k * 4 + 3]))));
-            let left = |own: L::V| L::maxf(L::subf(one, L::mulf(cbrt::<L>(L::addf(glow, L::mulf(own, stay))), scale)), zero);
-            let kept = L::mulf(left(middle), L::allf(1.0 / (1.0 - MIDDLE)));
-            let t = L::mulf(kept, L::allf(1.0 - DARK));
-            let lift = L::divf(L::subf(shade(t), shade(left(dark))), L::maxf(L::mulf(L::mulf(t, t), t), L::allf(1e-3)));
-            let write = |out: &mut [u32], v: L::V, unit: f32| {
-                let v = L::whole(L::minf(L::maxf(L::mulf(v, L::allf(unit)), zero), L::allf(32767.0)));
+            let around = [(left, y), (right, y), (x, up), (x, down)].map(|(x, y)| read(bare, y * size.0 + x));
+            let low = around.iter().fold(read(bare, k), |low, v| L::minf(low, *v));
+            let high = around.iter().fold(read(bare, k), |high, v| L::maxf(high, *v));
+            // 画面の端では、足した光も一緒に暗くする
+            let scale = L::mulf(scale, L::allf(dim(corner, x, wide) * dim(corner, y, tall)));
+            let most = L::divf(L::allf(0.9 * 0.9 * 0.9), L::mulf(scale, L::mulf(scale, scale)));
+            // 明るさが own の所の、元の t と、光を足しても残る割合。白く飛ぶ所では割合が決まらないので、その手前で調べる
+            let rate = |own: L::V| {
+                let own = L::minf(own, most);
+                let t = L::subf(one, L::mulf(cbrt::<L>(own), scale));
+                let left = L::subf(one, L::mulf(cbrt::<L>(L::addf(glow, L::mulf(own, stay))), scale));
+                (t, L::divf(L::maxf(left, zero), t))
+            };
+            let ((deep, dark), (thin, bright)) = (rate(L::mulf(low, L::allf(DARK))), rate(L::mulf(high, L::allf(BRIGHT))));
+            let slope = L::divf(L::subf(bright, dark), L::maxf(L::subf(deep, thin), L::allf(0.02)));
+            let all = L::maxf(L::addf(dark, L::mulf(slope, deep)), L::maxf(slope, zero));
+            let write = |out: &mut [u32], v: L::V| {
+                let v = L::whole(L::minf(L::maxf(L::mulf(v, L::allf(32768.0)), L::allf(-32767.0)), L::allf(32767.0)));
                 unsafe { L::store8(out.as_mut_ptr().cast(), L::pack32(v, v)) };
             };
-            write(keep, kept, 32767.0);
-            write(veil, lift, VEIL);
+            write(rise, L::subf(all, one));
+            write(bend, slope);
         }
     }
 }
@@ -436,7 +460,7 @@ impl Job for Tone<'_> {
     fn run<L: Lanes>(self) {
         let Tone { post, top, width, height, stride, pixels } = self;
         let (across, down) = post.size;
-        assert!(width % 4 == 0 && width <= across * CELL && post.across.len() >= width && post.keep.len() >= across * down * 2 && post.veil.len() >= across * down * 2);
+        assert!(width % 4 == 0 && width <= across * CELL && post.across.len() >= width && post.rise.len() >= across * down * 2 && post.bend.len() >= across * down * 2);
         // 曲線の係数を、10 ビットの小数で持つ。最後の 2 は、8 ビットに直すときの四捨五入
         let all = |v: [f32; 3]| {
             let [blue, green, red] = v.map(|v| (v * 1024.0 + if v < 0.0 { -0.5 } else { 0.5 }) as i16 as u16 as i32);
@@ -452,8 +476,7 @@ impl Job for Tone<'_> {
                 break;
             }
             let line = line[..width].as_mut_ptr();
-            let rise = ((y as f32 + 0.5) / height as f32 - 0.5) * 2.0;
-            let dim = L::all16(((1.0 - post.look.corner * 0.5 * rise * rise * rise * rise) * 65535.0) as u16 as i16);
+            let dim = L::all16((dim(post.look.corner, y, height as f32) * 65535.0) as u16 as i16);
             // 粒子の模様は、1 枚ごとに違う所から始める
             let noise = grain[((y + (seed >> 8) as usize) % GRAIN) * GRAIN * 2 + (seed >> 20) as usize % (GRAIN / 4) * 4..][..GRAIN].as_ptr();
             // 上下の升の間での位置
@@ -462,25 +485,25 @@ impl Job for Tone<'_> {
             let part = L::all16((part * 16384 / CELL) as i16);
             let below = (above + 1).min(down - 1);
             let rows = |cells: &[u32]| [above, below].map(|row| cells[row * across * 2..][..across * 2].as_ptr());
-            let (keep, veil) = (rows(&post.keep), rows(&post.veil));
+            let (rises, bends) = (rows(&post.rise), rows(&post.bend));
             unsafe {
                 let cell = |[above, below]: [*const u32; 2], i: usize| {
                     let (a, b) = (L::load8(above.add(i * 2).cast()), L::load8(below.add(i * 2).cast()));
                     L::add16(a, L::mulr16(L::sub16(b, a), part))
                 };
-                let group = |x: usize, keep: [L::V; 2], veil: [L::V; 2]| {
+                let group = |x: usize, rise: [L::V; 2], bend: [L::V; 2]| {
                     let p = L::load_a(line.add(x).cast());
                     let noise = L::load_a(noise.add(x % GRAIN).cast());
                     let scale = L::high16(L::load_a(post.across.as_ptr().add(x).cast()), dim);
-                    let half = |v: L::V, keep: L::V, veil: L::V| {
-                        let t = L::mulr16(L::subs16(one, L::high16(v, scale)), keep);
-                        let sum = L::add16(L::mulr16(curve[4], t), curve[3]);
-                        let sum = L::add16(L::add16(L::mulr16(sum, t), curve[2]), L::sar16::<4>(veil));
+                    let half = |v: L::V, rise: L::V, bend: L::V| {
+                        let t = L::subs16(one, L::high16(v, scale));
+                        let t = L::add16(t, L::mulr16(t, L::sub16(rise, L::mulr16(bend, t))));
+                        let sum = L::add16(L::mulr16(curve[3], t), curve[2]);
                         let sum = L::add16(L::mulr16(sum, t), curve[1]);
                         let sum = L::add16(L::mulr16(sum, t), curve[0]);
                         L::sar16::<2>(L::add16(L::mulr16(sum, t), white))
                     };
-                    L::store_a(line.add(x).cast(), L::pack16(half(L::low8(noise, p), keep[0], veil[0]), half(L::up8(noise, p), keep[1], veil[1])));
+                    L::store_a(line.add(x).cast(), L::pack16(half(L::low8(noise, p), rise[0], bend[0]), half(L::up8(noise, p), rise[1], bend[1])));
                 };
                 // 升の真ん中から次の升の真ん中までを、直線でつなぐ。2 画素ずつの値と、その進み方
                 let ramp = |here: L::V, next: L::V| {
@@ -489,17 +512,17 @@ impl Job for Tone<'_> {
                     let two = L::add16(step, step);
                     (L::low64(start, L::add16(start, step)), L::low64(two, two))
                 };
-                let mut here = [cell(keep, 0), cell(veil, 0)];
+                let mut here = [cell(rises, 0), cell(bends, 0)];
                 let first = here.map(|v| L::low64(v, v));
                 (0..CELL / 2).step_by(4).for_each(|x| group(x, [first[0]; 2], [first[1]; 2]));
                 for i in 0..across {
-                    let next = if i + 1 < across { [cell(keep, i + 1), cell(veil, i + 1)] } else { here };
-                    let ((mut keep, by), (mut veil, rise)) = (ramp(here[0], next[0]), ramp(here[1], next[1]));
+                    let next = if i + 1 < across { [cell(rises, i + 1), cell(bends, i + 1)] } else { here };
+                    let ((mut rise, up), (mut bend, by)) = (ramp(here[0], next[0]), ramp(here[1], next[1]));
                     let from = i * CELL + CELL / 2;
                     for x in (from..(from + CELL).min(width)).step_by(4) {
-                        let (more, thin) = (L::add16(keep, by), L::add16(veil, rise));
-                        group(x, [keep, more], [veil, thin]);
-                        (keep, veil) = (L::add16(more, by), L::add16(thin, rise));
+                        let (next, more) = (L::add16(rise, up), L::add16(bend, by));
+                        group(x, [rise, next], [bend, more]);
+                        (rise, bend) = (L::add16(next, up), L::add16(more, by));
                     }
                     here = next;
                 }
@@ -577,7 +600,7 @@ fn between<L: Lanes, const PART: usize>(above: &[u32], below: &[u32], out: &mut 
 }
 
 // 粒子の模様。近くに同じ明るさが集まらないように散らした、0〜255 の値。上下左右がつながる
-fn grains() -> Vec<u8> {
+pub fn grains() -> Vec<u8> {
     let mut seed = 0x2545_F491u32;
     let mut values: Vec<f32> = (0..GRAIN * GRAIN).map(|_| {
         seed ^= seed << 13;

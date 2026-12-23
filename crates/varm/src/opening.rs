@@ -33,6 +33,7 @@ const SPOT: Vec3 = v3(90., 4.827, -33.);
 const SCOPED: usize = 7; // スナイパーを持つ人物の番号
 // 人物の番号（0〜4 が攻め、5〜9 が守り）ごとの、CAST の見た目。攻めの主役は Shiori、守りの主役は Nana
 const LOOKS: [usize; 10] = [3, 1, 2, 0, 4, 2, 1, 0, 3, 4];
+pub const LOOK: Look = Look { bloom: 0.125, grain: 0.7, target: 0.172, corner: 0.0 };
 const FILLS: usize = 12; // 描き始めに、面の絵が揃うのを待って描く回数の上限
 
 struct Cursor<'a>(&'a [u8]);
@@ -213,7 +214,7 @@ pub struct Show {
 impl Show {
     pub fn new(scene: &Scene, width: usize, height: usize, limit: usize) -> Show {
         let mut post = Post::new();
-        post.look = Look { bloom: 0.125, grain: 0.7, target: 0.172, corner: 0.0 };
+        post.look = LOOK;
         Show { renderer: Renderer::new(scene, width, height, limit), post, fresh: true }
     }
 

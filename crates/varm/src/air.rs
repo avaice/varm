@@ -13,9 +13,9 @@ pub const ROOF: f32 = 0.1;
 
 pub const COLUMNS: (usize, usize) = (33, 25); // 視線の格子の、横と縦の点の数。端の点は画面の端に当たる
 pub const SLICES: usize = 16; // 奥行きの区切りの数
-const FAR: f32 = 80.0; // これより遠くの霞は足さない（m）
-const SKY: f32 = 25.0; // 空には、この奥行きまでの分を足す。空の絵には、その奥の霞がもう描いてある
-const SHIFT: f32 = 1.5; // 奥行きの区切りは、この分を足した値の対数で等間隔に置く
+pub const FAR: f32 = 80.0; // これより遠くの霞は足さない（m）
+pub const SKY: f32 = 25.0; // 空には、この奥行きまでの分を足す。空の絵には、その奥の霞がもう描いてある
+pub const SHIFT: f32 = 1.5; // 奥行きの区切りは、この分を足した値の対数で等間隔に置く
 const FORWARD: f32 = 0.3; // 散る光の半分が、来た向きのまま前へ散る偏り。残りの半分は、どの向きにも同じだけ散る
 
 // 空間の升ごとの明るさ
@@ -185,8 +185,10 @@ impl Mist {
             let mut far = [f32::MAX; COLUMNS.0];
             for (x, near) in line.iter().enumerate() {
                 let column = spot(x, self.size.0, COLUMNS.0).0;
-                far[column] = far[column].min(*near);
-                far[column + 1] = far[column + 1].min(*near);
+                // 空には、途中までの分しか足さない
+                let near = if *near == 0.0 { 1.0 / SKY } else { *near };
+                far[column] = far[column].min(near);
+                far[column + 1] = far[column + 1].min(near);
             }
             let row = spot(y, self.size.1, COLUMNS.1).0;
             for (x, near) in far.into_iter().enumerate() {

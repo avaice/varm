@@ -35,6 +35,8 @@ pub mod model;
 pub mod nav;
 pub mod objects;
 pub mod opening;
+#[cfg(feature = "overlay")]
+pub mod overlay;
 pub mod player;
 pub mod post;
 pub mod radio;

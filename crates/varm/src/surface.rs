@@ -15,7 +15,7 @@ pub const LEVELS: usize = 8; // 段が 1 つ上がるごとに、半分の細か
 pub const PAGE_BITS: u32 = 7;
 pub const PAGE: usize = 1 << PAGE_BITS;
 const WIDE: usize = PAGE + 8; // 作業用の行の長さ。ページの余分と、高さの差を求めるための余分を含む
-const GRAIN: usize = 256; // 細かい凹凸の模様の一辺（1m 分）
+pub const GRAIN: usize = 256; // 細かい凹凸の模様の一辺（1m 分）
 const NOISE: usize = 1024;
 
 // 一番細かいページの 1 画素に、uv（Face::uv）で張った size の模様が何画素入るか
@@ -50,6 +50,31 @@ pub struct Painter {
     shelf: Shelf<Bench>,
 }
 
+// 模様ごとの、それに合う細かい凹凸の番号と、高さの平均。凹凸は、使うものだけを作る
+fn looks(scene: &Scene) -> (Vec<(usize, f32)>, Vec<Relief>) {
+    let mut reliefs: Vec<Relief> = Vec::new();
+    let looks = scene.textures.iter().map(|texture| {
+        // 模様の変わり方が激しい向き。木目などは、それと直角に走っている
+        let (size, mut sum, mut across, mut down) = (texture.size, 0, 0, 0);
+        let high = |x: usize, y: usize| (texture.texels[y % size * size + x % size] >> 24) as i32;
+        for y in 0..size {
+            for x in 0..size {
+                let here = high(x, y);
+                sum += here as i64;
+                across += (high(x + 1, y) - here).unsigned_abs() as u64;
+                down += (high(x, y + 1) - here).unsigned_abs() as u64;
+            }
+        }
+        let grain = (texture.skin.grain, across > down);
+        let found = reliefs.iter().position(|relief| relief.grain == grain).unwrap_or_else(|| {
+            reliefs.push(Relief::new(grain));
+            reliefs.len() - 1
+        });
+        (found, sum as f32 / (size * size) as f32)
+    }).collect();
+    (looks, reliefs)
+}
+
 // 細かい凹凸の模様
 struct Relief {
     grain: (Grain, bool), // 種類と、向きを縦横入れ替えたものか
@@ -66,32 +91,8 @@ impl Painter {
             let value = if i < NOISE { random(&mut seed) } else { painter.noise[i - NOISE] };
             painter.noise.push(value);
         }
-        for texture in &scene.textures {
-            let look = painter.look(texture);
-            painter.looks.push(look);
-        }
+        (painter.looks, painter.reliefs) = looks(scene);
         painter
-    }
-
-    // texture に合う細かい凹凸の番号と、高さの平均
-    fn look(&mut self, texture: &Texture) -> (usize, f32) {
-        // 模様の変わり方が激しい向き。木目などは、それと直角に走っている
-        let (size, mut sum, mut across, mut down) = (texture.size, 0, 0, 0);
-        let high = |x: usize, y: usize| (texture.texels[y % size * size + x % size] >> 24) as i32;
-        for y in 0..size {
-            for x in 0..size {
-                let here = high(x, y);
-                sum += here as i64;
-                across += (high(x + 1, y) - here).unsigned_abs() as u64;
-                down += (high(x, y + 1) - here).unsigned_abs() as u64;
-            }
-        }
-        let grain = (texture.skin.grain, across > down);
-        let found = self.reliefs.iter().position(|relief| relief.grain == grain).unwrap_or_else(|| {
-            self.reliefs.push(Relief::new(grain));
-            self.reliefs.len() - 1
-        });
-        (found, sum as f32 / (size * size) as f32)
     }
 
     pub fn page(&self, scene: &Scene, face: &Face, place: Place, cpu: Cpu) -> Level {
@@ -455,6 +456,31 @@ impl Relief {
     }
 }
 
+// GPU に渡す、細かい凹凸の模様
+#[cfg(feature = "overlay")]
+pub struct Skins {
+    pub looks: Vec<(usize, f32)>, // 模様ごとの、grains の番号と、高さの平均
+    pub grains: Vec<Vec<Vec<[f32; 3]>>>, // 段ごと（GRAIN 四方から、縦横半分ずつ）の点ごとの、横と縦の傾きと、明るさに出る割合。段がなければ平ら
+}
+
+#[cfg(feature = "overlay")]
+impl Skins {
+    pub fn new(scene: &Scene) -> Skins {
+        let (looks, reliefs) = looks(scene);
+        let grains = reliefs.iter().map(|relief| relief.levels.iter().enumerate().map(|(level, heights)| {
+            let (size, unit) = (GRAIN >> level, 1.0 / 1024.0);
+            let at = |x: usize, y: usize| heights[y % size * (size + WIDE) + x % size] as f32 * unit;
+            // Weave と同じく、画素 2 つ分の差を傾きにする
+            let steep = relief.steep / (1u32 << level) as f32;
+            (0..size * size).map(|i| {
+                let (x, y) = (i % size + size, i / size + size);
+                [(at(x - 1, y) - at(x + 1, y)) * steep, (at(x, y - 1) - at(x, y + 1)) * steep, at(x, y) * relief.tint]
+            }).collect()
+        }).collect()).collect();
+        Skins { looks, grains }
+    }
+}
+
 // 弾痕。位置と大きさは面の上の m
 #[derive(Clone, Copy)]
 pub struct Mark {
@@ -489,9 +515,11 @@ impl Mark {
                 let shade = shade + (rim - shade) * chip;
                 let shade = shade + (0.26 - shade) * hole;
                 let k = ((1.0 + (shade - 1.0) * cover) * 256.0) as u32;
+                // つやも、欠けた所ほど失う
+                let gloss = ((1.0 - dirt * cover) * 256.0) as u32;
                 let p = &mut image.pixels[y * image.width + x];
-                let channel = |shift: u32| ((*p >> shift & 255) * k >> 8).min(255) << shift;
-                *p = channel(16) | channel(8) | channel(0);
+                let channel = |shift: u32, k: u32| ((*p >> shift & 255) * k >> 8).min(255) << shift;
+                *p = channel(24, gloss) | channel(16, k) | channel(8, k) | channel(0, k);
             }
         }
     }

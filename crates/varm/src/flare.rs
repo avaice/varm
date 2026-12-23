@@ -7,9 +7,9 @@ use crate::post::CELL;
 use crate::render::Renderer;
 use crate::work::Workers;
 
-const PALE: f32 = 0.35; // 面の反射率の見当
-const MOST: f32 = 4.0; // 倍率の上限は、1 とこれの和
-const HELD: f32 = 15.0; // 1/z がこれより大きいのは、手に持った物
+pub const PALE: f32 = 0.35; // 面の反射率の見当
+pub const MOST: f32 = 4.0; // 倍率の上限は、1 とこれの和
+pub const HELD: f32 = 15.0; // 1/z がこれより大きいのは、手に持った物
 const ONE: f32 = 4096.0;
 
 impl Renderer {

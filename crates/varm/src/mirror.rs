@@ -11,10 +11,10 @@ use crate::work::{BAND, Blank, Shelf, Workers};
 use alloc::vec;
 use alloc::vec::Vec;
 
-const SHRINK: usize = 4;
+pub const SHRINK: usize = 4;
 const LEAST: f32 = 0.10;  // これよりつやの弱い床には、映り込みを足さない
 const REACH: usize = 4;   // 床の見えている所から、この画素（縮めた絵の）だけ外まで描く。ぼかすのに使う
-const BASE: f32 = 0.30;   // 真上から見たときに映る割合。本物の石やタイルは 0.04 くらいだが、それでは見えない
+pub const BASE: f32 = 0.30;   // 真上から見たときに映る割合。本物の石やタイルは 0.04 くらいだが、それでは見えない
 const FADE: f32 = 1.0 / 15.0; // 映す床が替わるときの、1 枚ごとの濃さの変わり方
 
 pub(crate) struct Mirror {
@@ -124,6 +124,45 @@ impl Mirror {
 fn below(camera: &Camera, floor: f32) -> Camera {
     let flip = |v: Vec3| v3(v.x, -v.y, v.z);
     Camera { eye: v3(camera.eye.x, floor * 2.0 - camera.eye.y, camera.eye.z), right: flip(camera.right), up: flip(camera.up), forward: flip(camera.forward) }
+}
+
+// GPU で描くときに、映す床を決める。画面を粗く見て、床の見えている広さを比べる
+#[cfg(feature = "overlay")]
+pub struct Scout {
+    mirror: Mirror,
+    sight: Sight,
+    shapes: crate::sight::Shapes,
+}
+
+#[cfg(feature = "overlay")]
+impl Scout {
+    const TALL: usize = 192;
+
+    pub fn new(scene: &Scene) -> Scout {
+        Scout { mirror: Mirror::new(scene), sight: Sight::new(scene.faces.len()), shapes: crate::sight::Shapes::new(scene) }
+    }
+
+    // 面ごとの、つやのある床の番号。つやのある床でなければ 0
+    pub fn floors(&self) -> &[u8] {
+        &self.mirror.which
+    }
+
+    // 縦の視野の半分の tan が half、横が縦の aspect 倍の画面に、床に映る景色があれば、
+    // 床に映る側の目と、床の高さと番号、映り込みの濃さ
+    pub fn look(&mut self, scene: &Scene, camera: &Camera, half: f32, aspect: f32) -> Option<(Camera, f32, usize, f32)> {
+        if self.mirror.floors.is_empty() {
+            return None;
+        }
+        let wide = ((Scout::TALL as f32 * aspect) as usize).clamp(16, 1024) / 4 * 4;
+        if self.sight.width != wide {
+            self.sight.resize(wide, Scout::TALL);
+            self.mirror.resize(wide, Scout::TALL);
+        }
+        self.sight.half = half;
+        self.sight.look(scene, &self.shapes, camera, scene.visible(camera.eye));
+        let floor = self.mirror.choose(&self.sight)?;
+        (camera.eye.y > floor + 0.05).then(|| (below(camera, floor), floor, self.mirror.now, self.mirror.power))
+    }
 }
 
 impl Renderer {
