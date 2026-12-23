@@ -207,6 +207,10 @@ impl Show {
         }
     }
 
+    pub fn rushing(&self) -> bool {
+        self.renderer.rushing()
+    }
+
     pub fn quality(&mut self, filter: bool, sharp: bool, glow: bool) {
         (self.renderer.filter, self.renderer.sharp, self.post.glow) = (filter, sharp, glow);
     }

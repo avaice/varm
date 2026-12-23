@@ -624,8 +624,9 @@ impl App {
     pub fn spent(&mut self, ms: f32) {
         self.meter.2 += ms;
         self.meter.3 += 1;
-        // 止まっている画面の絵は、描き直さないので変えない
-        if self.stage != Stage::Pause {
+        // 止まっている画面の絵は、描き直さないので変えない。景色が替わった直後の数枚も、普段の重さではないので数えない
+        let rushing = self.world.as_ref().and_then(|w| w.renderer.as_ref()).is_some_and(Renderer::rushing) || self.show.as_ref().is_some_and(Show::rushing);
+        if self.stage != Stage::Pause && !rushing {
             self.tempo.spent(ms);
             self.fit();
         }

@@ -145,7 +145,13 @@ pub struct Renderer {
     pub(crate) held: Vec<Mixed>, // 手に持った物の、今の明るさで混ぜた絵。新しい順
     pub(crate) closeups: Closeups, // 目の前の人物に使う、細かい模様
     pub(crate) past: Option<(Camera, f32)>, // 前の絵の、目と視野
+    rush: u32, // 面の絵を急いで作る、残りの枚数
 }
+
+// 目が離れた所へ飛んだとき（場面の切り替わりや、死んで味方の目に移ったとき）は、何枚かの間だけ面の絵を急いで作る。
+// 1 枚は少し長くかかるが、全部の景色が替わる瞬間なので目立たず、ぼやけた景色が長く見えるよりよい
+const LEAP: f32 = 2.0; // 1 枚の間にこれより遠くへ動いたら、飛んだとみなす（m）
+const RUSH: (u32, usize) = (6, 350_000); // 続ける枚数と、その間に 1 枚で作る画素の数
 
 impl Renderer {
     // limit は、面の絵に使うメモリの目安（byte）
@@ -173,6 +179,7 @@ impl Renderer {
             held: Vec::new(),
             closeups: Closeups::default(),
             past: None,
+            rush: 0,
         };
         renderer.resize(width, height);
         renderer
@@ -243,8 +250,11 @@ impl Renderer {
         self.closeups.begin();
         self.lamps.clear();
         // 目が動いている間は、小さな物が見えるようになるのが何枚か遅れてもよい
-        let hurry = self.past.replace((*camera, self.half)) != Some((*camera, self.half));
+        let past = self.past.replace((*camera, self.half));
+        let hurry = past != Some((*camera, self.half));
         self.sight.hurry = hurry;
+        let leapt = past.is_none_or(|(old, _)| (old.eye - camera.eye).length() > LEAP || old.forward.dot(camera.forward) < 0.3);
+        self.rush = if leapt { RUSH.0 } else { self.rush.saturating_sub(1) };
         self.look(scene, camera);
         self.sight.shut.clear();
         self.mist.begin(scene, camera, (self.half * self.width as f32 / self.height as f32, self.half));
@@ -268,7 +278,13 @@ impl Renderer {
         if let Some(floor) = floor {
             self.reflect(scene, camera, floor, hurry, workers);
         }
-        self.store.fill(scene, self.texels, self.cpu, workers);
+        let texels = if self.rushing() { self.texels.max(RUSH.1) } else { self.texels };
+        self.store.fill(scene, texels, self.cpu, workers);
+    }
+
+    // 今描いた絵で、面の絵を急いで作ったか。1 枚が長くかかっても、描く大きさは変えなくてよい
+    pub fn rushing(&self) -> bool {
+        self.rush > 0
     }
 
     // camera から見えている面の印を、bits（面 1 つが 1 ビット）に足す。絵は描かない
