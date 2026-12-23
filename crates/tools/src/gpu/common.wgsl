@@ -31,6 +31,12 @@ fn seen(p: vec3f) -> vec4f {
     return vec4f(dot(d, view.right.xyz) * view.right.w, dot(d, view.up.xyz) * view.up.w, NEAR, dot(d, view.forward.xyz));
 }
 
+// 奥行き z の、霞を足し集める区切りの上での位置（0〜1）。varm の air::code と同じ並び方
+fn deep(z: f32) -> f32 {
+    let least = bitcast<u32>(f32(SHIFT));
+    return f32(bitcast<u32>(min(z, FAR) + SHIFT) - least) / f32(bitcast<u32>(f32(FAR + SHIFT)) - least);
+}
+
 // 画面を覆う三角形の、画面の上の位置（-1〜1）
 fn cover(i: u32) -> vec2f {
     return vec2f(f32(i & 1u) * 4.0 - 1.0, f32(i >> 1u) * 4.0 - 1.0);

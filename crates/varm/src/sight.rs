@@ -183,7 +183,6 @@ pub(crate) struct Sight {
     tiles: Vec<u32>, // TILE 画素四方ごとの、一番奥の 1/z（ビットのまま）。空が見えていれば 0
     lens: Lens,
     points: (Vec<Vec3>, Vec<Vec3>), // add で使い回す
-    cells: Vec<f32>, // farthest で使い回す。空だけの升は f32::MAX
 }
 
 impl Sight {
@@ -232,64 +231,6 @@ impl Sight {
         let row = &self.rows[y];
         let (at, by) = self.setups[row[row.partition_point(|span| span.from() as usize <= x) - 1].face() as usize].w.row(y);
         at + by * small(x)
-    }
-
-    // cell 画素四方の升ごとに、中の 4 点で一番奥の 1/z を near に入れる。手前の細い物に合わせると、その後ろの霞が升の形に抜けて見える。
-    // 空は別で、霞の分を足しても明るさがほとんど変わらないので、同じ升やとなりの升にある物に合わせる。空に合わせると、手前の物のふちに白い霞が掛かる。
-    // まわりも空なら 0。drawn なら、奥行きの表のある行（人物などを描いた行）だけを求め直す
-    pub fn farthest(&mut self, cell: usize, near: &mut Vec<f32>, drawn: bool) {
-        let across = self.width.div_ceil(cell);
-        let mut raw = core::mem::take(&mut self.cells);
-        raw.resize(across * self.height.div_ceil(cell), 0.0);
-        let mut changed = false;
-        for (row, line) in raw.chunks_exact_mut(across).enumerate() {
-            let two = [cell / 8, cell * 5 / 8].map(|at| (row * cell + at).min(self.height - 1));
-            if drawn && !two.iter().any(|y| self.deep[*y]) {
-                continue;
-            }
-            changed = true;
-            line.fill(f32::MAX);
-            for y in two {
-                let (mut x, step) = (cell / 8, cell / 2);
-                if self.deep[y] {
-                    let depth = &self.depth[y * self.width..][..self.width];
-                    while x < self.width {
-                        if depth[x] > 0 {
-                            line[x / cell] = line[x / cell].min(depth[x] as f32 * (1.0 / DEPTH));
-                        }
-                        x += step;
-                    }
-                    continue;
-                }
-                for (_, to, face) in stretches(&self.rows[y]) {
-                    if face == SKY as usize {
-                        x += to.saturating_sub(x).div_ceil(step) * step;
-                    } else if x < to {
-                        let (at, by) = self.setups[face].w.row(y);
-                        let mut w = at + by * small(x);
-                        while x < to {
-                            line[x / cell] = line[x / cell].min(w);
-                            (x, w) = (x + step, w + by * small(step));
-                        }
-                    }
-                }
-            }
-        }
-        if changed {
-            near.clear();
-            near.extend((0..raw.len()).map(|i| {
-                if raw[i] < f32::MAX {
-                    return raw[i];
-                }
-                let (x, y) = (i % across, i / across);
-                let mut best = 0.0f32;
-                for row in raw.chunks_exact(across).take(y + 2).skip(y.saturating_sub(1)) {
-                    row[x.saturating_sub(1)..(x + 2).min(across)].iter().filter(|w| **w < f32::MAX).for_each(|w| best = best.max(*w));
-                }
-                best
-            }));
-        }
-        self.cells = raw;
     }
 
     // 行ごとの、見えている面の区間を求める。listed があれば、その中の面だけ調べる。
@@ -577,8 +518,21 @@ impl Sight {
         })
     }
 
-    // 横に近いふちのギザギザを消す。行 y - 1（above）と行 y（below）で違う面が見えている所を、境目の本当の高さに合わせて混ぜる。
-    // 縦に近いふちは、区間の part で混ぜる
+    // 縦に近いふちのギザギザを消す。行 y の区間の境目で、左か右の画素に、となりの画素を混ぜる
+    #[inline(always)]
+    pub fn upright(&self, y: usize, line: &mut [u32]) {
+        let row = &self.rows[y][..];
+        for span in &row[1..row.len() - 1] {
+            let (at, part) = (span.from() as usize, span.part() as i32);
+            if part > 0 {
+                line[at] = mix(line[at], line[at - 1], part as u32);
+            } else if part < 0 {
+                line[at - 1] = mix(line[at - 1], line[at], -part as u32);
+            }
+        }
+    }
+
+    // 横に近いふちのギザギザを消す。行 y - 1（above）と行 y（below）で違う面が見えている所を、境目の本当の高さに合わせて混ぜる
     pub fn level(&self, y: usize, above: &mut [u32], below: &mut [u32]) {
         let (ups, lows) = (&self.rows[y - 1][..], &self.rows[y][..]);
         let (mut i, mut k, mut x) = (0, 0, 0);

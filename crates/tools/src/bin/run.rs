@@ -196,9 +196,12 @@ fn shot(scene: &Scene, args: &[String]) -> Result<(), String> {
     };
     let workers = Threads::new();
     let mut renderer = Renderer::new(scene, WIDTH, HEIGHT, MEMORY);
-    renderer.draw(scene, &camera, &workers);
-    while !renderer.settled() {
+    loop {
         renderer.draw(scene, &camera, &workers);
+        renderer.meshes(&camera, &workers);
+        if renderer.settled() {
+            break;
+        }
     }
     save(file, &mut renderer, &workers)
 }

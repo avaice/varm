@@ -108,7 +108,7 @@ impl Effects {
         ]);
         // 足す光はなく、霞は全部に掛かる所から始める
         let glow = w::LoadOp::Clear(w::Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 });
-        let mut pass = pass(encoder, &[(&targets.scene, None, w::LoadOp::Load), (&targets.glow, None, glow)], None);
+        let mut pass = pass(encoder, &[(&targets.scene, None, w::LoadOp::Load), (&targets.glow, None, glow), (&targets.veil, None, CLEAR)], None);
         pass.set_bind_group(0, &group, &[]);
         for (kind, range) in &self.runs {
             pass.set_pipeline(&ctx.strokes[*kind as usize]);

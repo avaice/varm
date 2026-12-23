@@ -72,6 +72,7 @@ struct Targets {
     scene: w::TextureView,
     near: w::TextureView,
     glow: w::TextureView,
+    veil: w::TextureView,
     mirror: [w::TextureView; 2], // 床に映る側の、色と奥行き
     frames: [w::BindGroup; 2],   // 画面と、床に映る側を描くときの、共通の束
     blur: Step,
@@ -97,7 +98,7 @@ impl Targets {
         let across = |tall: usize| (tall * width / height).max(2).next_multiple_of(2);
         let drawn = if fine { (width, height) } else { ((width / 2).max(1), (height / 2).max(1)) };
         let (low, cells) = ((across(LOW), LOW), (across(CELLS), CELLS));
-        let [scene, near, glow] = [COLOR, CLOSE, LIGHT].map(|format| target(drawn, format, 1));
+        let [scene, near, glow, veil] = [COLOR, CLOSE, LIGHT, CLOSE].map(|format| target(drawn, format, 1));
         let [mirror, deep] = [COLOR, DEPTH].map(|format| target(low, format, 1));
         let glass = target((low.0 / 2, low.1 / 2), COLOR, 1);
         let hud = ctx.device.create_texture(&w::TextureDescriptor {
@@ -119,7 +120,7 @@ impl Targets {
             Step { wash, group, targets: targets.iter().copied().cloned().collect(), level }
         };
         let air = ctx.air.create_view(&Default::default());
-        let picked = [(0, main.clone()), (1, soft.clone()), (2, view(&scene)), (3, view(&near)), (4, view(&glow)), (5, view(&air))];
+        let picked = [(0, main.clone()), (1, soft.clone()), (2, view(&scene)), (3, view(&near)), (4, view(&glow)), (5, view(&air)), (13, view(&veil))];
         // 半分ずつ縮めた升と、それを粗い方から広げて足していくもの
         let mut sizes = vec![cells];
         for i in 0..varm::overlay::SHARE.len() - 1 {
@@ -156,6 +157,7 @@ impl Targets {
             scene,
             near,
             glow,
+            veil,
             mirror: [mirror, deep],
             hud,
         }

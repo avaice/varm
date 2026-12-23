@@ -201,11 +201,12 @@ impl Job for Lay<'_> {
                     let spot = |l: (f32, f32, f32), start: f32| L::whole(L::minf(L::maxf(L::subf(L::mulf(at(l, start), z), all(64.0)), zero), all((SIDE - 1) as f32 * 128.0 - 1.0)));
                     let at = L::or(spot(u, u0), L::shl32::<16>(spot(v, v0)));
                     let keep = L::four(keep.as_ptr(), keep.as_ptr().add(SIDE), at, limit, across, order);
-                    // つやの強さ（一番上の 8 ビット）は変えない
+                    // 一番上の 8 ビット（つやの強さか、奥行きの番号）は変えない
                     let keep = L::or(L::or(keep, L::xor(seen, L::all32(!0))), L::all32(!0 << 24));
                     let to = pixels.as_mut_ptr().add(y * stride + x).cast();
                     let old = L::load_a(to);
-                    L::store_a(to, L::pack16(L::high16(L::low8(old, zero), L::low8(keep, keep)), L::high16(L::up8(old, zero), L::up8(keep, keep))));
+                    let times = |old: L::V, keep: L::V| L::shr16::<8>(L::high16(old, keep));
+                    L::store_a(to, L::pack16(times(L::low8(old, old), L::low8(keep, keep)), times(L::up8(old, old), L::up8(keep, keep))));
                 }
             }
         }

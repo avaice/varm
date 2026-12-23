@@ -23,7 +23,7 @@ pub struct Corner {
 pub struct Atlas {
     pub width: usize,
     pub height: usize,
-    pub levels: Vec<Vec<u32>>, // 0x00RRGGBB。0 番が元の大きさで、縦横を半分ずつ縮めていく。使うときに読む絵（closeup）なら空
+    pub levels: Vec<Vec<u32>>, // 0xFFRRGGBB。0 番が元の大きさで、縦横を半分ずつ縮めていく。使うときに読む絵（closeup）なら空
     pub encoded: Vec<u8>,      // models.bin に入れる PNG か JPEG
 }
 
@@ -34,7 +34,7 @@ impl Atlas {
     pub fn read(encoded: Vec<u8>) -> Option<Atlas> {
         let image = image::decode(&encoded, None).ok()?;
         let (width, height) = (image.width as usize, image.height as usize);
-        let mut levels: Vec<Vec<u32>> = vec![image.pixels.iter().map(|p| p & 0xFF_FFFF).collect()];
+        let mut levels: Vec<Vec<u32>> = vec![image.pixels.iter().map(|p| p | 0xFF00_0000).collect()];
         // 正方形でない絵は、表情を升目に並べた物
         for level in 1..if width == height { SHRINKS } else { TILED } {
             let (from, wide) = (&levels[level - 1], width >> (level - 1));
@@ -42,7 +42,7 @@ impl Atlas {
             let small = (0..half * tall).map(|i| {
                 let at = i / half * 2 * wide + i % half * 2;
                 let four = [from[at], from[at + 1], from[at + wide], from[at + wide + 1]];
-                [16, 8, 0].iter().map(|shift| (four.iter().map(|p| p >> shift & 255).sum::<u32>() + 2) / 4 << shift).sum()
+                [24, 16, 8, 0].iter().map(|shift| (four.iter().map(|p| p >> shift & 255).sum::<u32>() + 2) / 4 << shift).sum()
             }).collect();
             levels.push(small);
         }
@@ -74,7 +74,7 @@ fn crisp(levels: &mut [Vec<u32>], width: usize) {
             let four = [0, 1, wide * 2, wide * 2 + 1].map(|d| from[(y * wide * 2 + x) * 2 + d]);
             let (up, down, left, right) = (y.saturating_sub(1) * wide, (y + 1).min(tall - 1) * wide, x.saturating_sub(1), (x + 1).min(wide - 1));
             let row = y * wide;
-            *p = [16, 8, 0].iter().map(|shift| {
+            *p = [24, 16, 8, 0].iter().map(|shift| {
                 let at = |i: usize| (plain[i] >> shift & 255) as i32;
                 let near = (at(up + x) + at(down + x) + at(row + left) + at(row + right)) * 2 + at(up + left) + at(up + right) + at(down + left) + at(down + right) + at(i) * 4;
                 let (low, high) = four.iter().map(|p| (p >> shift & 255) as i32).fold((255, 0), |(low, high), v| (low.min(v), high.max(v)));

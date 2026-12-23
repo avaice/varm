@@ -1,4 +1,5 @@
 // マップの上に重ねる、動く物の描画。Renderer::draw の後に呼ぶ
+use crate::air::code;
 use crate::lanes::{Aligned, Job, Lanes};
 use crate::light::{cbrt, pack};
 use crate::math::{Camera, Vec3, v3};
@@ -339,6 +340,7 @@ struct Smoke<'a> {
     center: Vec3, // 煙の真ん中から見た目の位置
     radius: f32,
     paint: u32,
+    code: u32, // 奥行きの番号（air::code）
     cover: f32,
     age: f32,
 }
@@ -347,7 +349,7 @@ impl Job for Smoke<'_> {
     type Out = ();
     #[inline(always)]
     fn run<L: Lanes>(self) {
-        let Smoke { mut area, haze, cloud, camera, pitch, middle, lumps, center, radius, paint, cover, age } = self;
+        let Smoke { mut area, haze, cloud, camera, pitch, middle, lumps, center, radius, paint, code, cover, age } = self;
         assert!(cloud.len() == CLOUD_WIDE * (CLOUD + 1));
         let all = L::allf;
         let (zero, one) = (L::zero(), all(1.0));
@@ -421,7 +423,7 @@ impl Job for Smoke<'_> {
         // 上の角の列、下の角の列、その間の、今の行の値
         let [mut above, mut below, here] = [0, 1, 2].map(|i| unsafe { lines.add(i * long) });
         line(top, below);
-        let high = L::low8(zero, L::all32(paint as i32));
+        let (high, code) = (L::low8(zero, L::all32(paint as i32)), L::all32(code as i32));
         let color = |shade: L::V| {
             let (low, up) = wide::<L>(shade);
             (L::shr16::<8>(L::high16(high, low)), L::shr16::<8>(L::high16(high, up)))
@@ -460,7 +462,7 @@ impl Job for Smoke<'_> {
                     let (color0, color1) = color(L::whole(shade));
                     let to = to.add(x).cast();
                     let old = L::load_a(to);
-                    L::store_a(to, L::mix(old, L::pack16(color0, color1), low, up));
+                    L::store_a(to, L::mix(old, L::or(L::pack16(color0, color1), code), low, up));
                 }
             }
         });
@@ -522,7 +524,9 @@ impl Renderer {
         let soft = radius.min(0.5) * if light { 0.5 } else { 0.25 };
         let (cpu, near, fade) = (self.cpu, w * DEPTH, 1.0 / (w * w * DEPTH * soft));
         let Some(area) = self.area((x - size, x + size), (y - size, y + size)) else { return };
-        cpu.run(Blot { area, at: (x, y), size, near: near + 0.3 / fade, fade, color: pack(color), cover, light });
+        // 光は足すだけで、奥行きの番号は変えない
+        let color = pack(color) | if light { 0 } else { code(1.0 / w) };
+        cpu.run(Blot { area, at: (x, y), size, near: near + 0.3 / fade, fade, color, cover, light });
     }
 
     // 煙。いくつかの球を重ね、目から見て通り抜ける長さだけ濃くする
@@ -557,7 +561,9 @@ impl Renderer {
         if let (Some(props), Some(mut area)) = (&mut props, self.area((left, right), (top, bottom))) {
             (area.left, area.top) = (area.left / HAZE * HAZE, area.top / HAZE * HAZE);
             let paint = pack(color * (1.4 * 1.4 * 1.4));
-            cpu.run(Smoke { area, haze: &mut props.haze, cloud: &props.cloud, camera, pitch, middle, lumps: &lumps[..count], center: camera.eye - at, radius, paint, cover, age });
+            // 霞は、煙の手前の側までの分を掛ける
+            let code = code(((at - camera.eye).dot(camera.forward) - radius * 0.5).max(0.0));
+            cpu.run(Smoke { area, haze: &mut props.haze, cloud: &props.cloud, camera, pitch, middle, lumps: &lumps[..count], center: camera.eye - at, radius, paint, code, cover, age });
         }
         self.props = props;
     }
@@ -595,7 +601,8 @@ impl Renderer {
             let size = mote.radius * w / self.pitch();
             let cover = mote.cover * (size * size * (1.0 / (LEAST * LEAST))).min(1.0);
             if cover > 0.01 {
-                specks.push(Speck { at: (x, y), size: size.max(LEAST), color: pack(mote.color), cover, light: mote.light });
+                let color = pack(mote.color) | if mote.light { 0 } else { code(1.0 / w) };
+                specks.push(Speck { at: (x, y), size: size.max(LEAST), color, cover, light: mote.light });
             }
         }
         cpu.run(Specks { specks: &specks, width, height, stride, pixels: &mut self.pixels });

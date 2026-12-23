@@ -94,8 +94,7 @@ impl Cpu {
 #[inline(always)]
 pub fn mix(a: u32, b: u32, f: u32) -> u32 {
     const RB: u32 = 0x00FF_00FF;
-    const G: u32 = 0x0000_FF00;
     let rb = ((a & RB) * (256 - f) + (b & RB) * f) >> 8 & RB;
-    let g = ((a & G) * (256 - f) + (b & G) * f) >> 8 & G;
-    rb | g
+    let ag = ((a >> 8 & RB) * (256 - f) + (b >> 8 & RB) * f) & !RB;
+    rb | ag
 }

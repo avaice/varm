@@ -388,7 +388,8 @@ impl Job for Stamp<'_> {
         let step = (step * 4.0) as i32;
         let (limit, across) = (L::all32(511), L::all32((own as i32) << 16 | 1));
         let [red, green, blue] = tint;
-        let tint = L::set32([(green << 16 | blue) as i32, (256 << 16 | red) as i32, (green << 16 | blue) as i32, (256 << 16 | red) as i32]);
+        // 一番上の 8 ビットは 0 にする。手に持った物には、霞が掛からない（air::code）
+        let tint = L::set32([(green << 16 | blue) as i32, red as i32, (green << 16 | blue) as i32, red as i32]);
         for y in rows.0..rows.1 {
             let v = place.row(y, layer.spans.len());
             let row = (v >> 16) as usize;

@@ -10,6 +10,7 @@ use crate::simd::Cpu;
 use crate::squash;
 use crate::surface::fineness;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use compression::deflate::Deflate;
 use compression::inflate::{Format, Inflate};
@@ -395,7 +396,7 @@ pub struct Scene {
     pub index: Index,
     pub minimap: Option<Minimap>, // 手書きのミニマップ。なければ None
     pub dome: Vec<u8>, // 空の絵の JPEG（dome）。なければ空
-    pub air: Air,      // 空気の明るさ
+    pub air: Arc<Air>, // 空気の明るさ
 }
 
 struct Reader<'a> {
@@ -517,7 +518,7 @@ impl Scene {
             index: Index::default(),
             minimap,
             dome: dome.to_vec(),
-            air,
+            air: Arc::new(air),
         };
         let shifts = r.u32()? as usize;
         let shifts = r.bytes(shifts)?.to_vec();

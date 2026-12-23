@@ -113,8 +113,7 @@ impl Map {
             marks: Vec::new(),
             marked,
             spots,
-            // 画面の全部の升を、一番奥まで調べる
-            mist: Mist { size: (COLUMNS.0 * 2, COLUMNS.1 * 2), depth: vec![1e-3; COLUMNS.0 * COLUMNS.1 * 4], ..Default::default() },
+            mist: Mist::default(),
         }
     }
 
@@ -142,7 +141,7 @@ impl Map {
         if scene.air.clear() {
             return false;
         }
-        self.mist.gather(&scene.air, camera, half, scene.sun, Cpu::detect());
+        self.mist.gather(&scene.air, camera, half, scene.sun, &[SLICES as u8; COLUMNS.0 * COLUMNS.1], Cpu::detect());
         // 点ごとに奥へ並ぶ値を、奥行きごとの絵に並べ替える。CPU の側では、青、緑、赤の順
         let nodes = &self.mist.nodes[..];
         let count = COLUMNS.0 * COLUMNS.1;

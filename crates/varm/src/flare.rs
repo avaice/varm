@@ -1,26 +1,36 @@
 // 撃った瞬間の火や爆発で、まわりの面が明るくなる。仕上げの前に、画素の色を、明かりからの距離に応じて何倍かにする。
 // 面の向きと元の色は分からないので、CELL 画素四方の升の明るさから見積もる
+use crate::air::{Deep, SKY, code, depth};
 use crate::lanes::{Aligned, Job, Lanes};
 use crate::light::cbrt;
 use crate::math::{Camera, Vec3, small};
 use crate::post::CELL;
 use crate::render::Renderer;
+use crate::sight::{self, stretches};
 use crate::work::Workers;
+use alloc::vec::Vec;
 
 pub const PALE: f32 = 0.35; // 面の反射率の見当
 pub const MOST: f32 = 4.0; // 倍率の上限は、1 とこれの和
-pub const HELD: f32 = 15.0; // 1/z がこれより大きいのは、手に持った物
 const ONE: f32 = 4096.0;
 
 impl Renderer {
-    // lamp で点いた明かりを、画素と light（升の明るさの平均）に掛ける。haze の後に呼ぶ
-    pub(crate) fn flare(&mut self, light: &mut Aligned, workers: &impl Workers) {
+    // lamp で点いた明かりを、画素と light（升の明るさの平均）に掛ける。deeps は、升ごとの奥行き
+    pub(crate) fn flare(&mut self, light: &mut Aligned, deeps: &[Deep], workers: &impl Workers) {
         let Some((camera, _)) = self.past.filter(|_| !self.lamps.is_empty()) else { return };
-        let size = self.mist.size;
+        let size = (self.width.div_ceil(CELL), self.height.div_ceil(CELL));
+        // 升の真ん中の奥行き。空と、手に持った物は変えないので、0 にする
+        let mut depth: Vec<f32> = deeps.iter().map(|deep| if deep.middle == 0 { 0.0 } else { depth(deep.middle) }).collect();
+        for (y, (line, deeps)) in depth.chunks_mut(size.0).zip(deeps.chunks(size.0)).enumerate() {
+            for (from, to, _) in stretches(&self.sight.rows[(y * CELL + CELL / 2).min(self.height - 1)]).filter(|(_, _, face)| *face == sight::SKY as usize) {
+                let cells = (from + CELL / 2 - 1) / CELL..(to + CELL / 2 - 1) / CELL;
+                line[cells.clone()].iter_mut().zip(&deeps[cells]).filter(|(_, deep)| deep.middle as u32 == code(SKY) >> 24).for_each(|(depth, _)| *depth = 0.0);
+            }
+        }
         let half = (self.half * self.width as f32 / self.height as f32, self.half);
         let mut gain = core::mem::take(&mut self.gain);
         gain.resize(size.0 * size.1 * 2);
-        self.cpu.run(Gain { lamps: &self.lamps, camera: &camera, half, depth: &self.mist.depth, size, light, gain: &mut gain });
+        self.cpu.run(Gain { lamps: &self.lamps, camera: &camera, half, depth: &depth, size, light, gain: &mut gain });
         let (width, height, stride, cpu) = (self.width, self.height, self.stride(), self.cpu);
         workers.each(self.pixels.chunks_mut(stride * CELL).enumerate().take(height.div_ceil(CELL)).collect(), |(band, pixels)| {
             cpu.run(Kindle { gain: &gain, size, width, stride, top: band * CELL, rows: (height - band * CELL).min(CELL), pixels });
@@ -50,10 +60,9 @@ impl Job for Gain<'_> {
         for k in 0..wide * tall {
             let part = |i: usize, count: usize| (small(i) + 0.5) * 2.0 / small(count) - 1.0;
             let mut more = L::setf([1.0; 4]);
-            // 空と、手に持った物は変えない
-            if depth[k] > 0.0 && depth[k] < HELD {
+            if depth[k] > 0.0 {
                 let way = camera.forward + camera.right * (part(k % wide, wide) * half.0) - camera.up * (part(k / wide, tall) * half.1);
-                let at = camera.eye + way * (1.0 / depth[k]);
+                let at = camera.eye + way * depth[k];
                 let sum = lamps.iter().fold(Vec3::default(), |sum, (lamp, power)| {
                     let gap = at - *lamp;
                     sum + *power * (1.0 / (gap.dot(gap) + 0.25))

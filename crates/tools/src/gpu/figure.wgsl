@@ -32,7 +32,7 @@ struct Spot {
 
 struct Paint {
     @location(0) color: vec4f,
-    @location(1) near: f32,
+    @location(1) near: vec2f,
 }
 
 @vertex fn body(in: Corner, @builtin(instance_index) id: u32) -> Spot {
@@ -57,7 +57,7 @@ fn skinned(in: Spot) -> vec4f {
 }
 
 @fragment fn painted(in: Spot) -> Paint {
-    return Paint(skinned(in), in.at.z / NEAR);
+    return Paint(skinned(in), vec2f(in.at.z / NEAR, deep(NEAR / in.at.z)));
 }
 
 // 床に映る側

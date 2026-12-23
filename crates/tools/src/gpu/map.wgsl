@@ -46,7 +46,7 @@ struct Spot {
 
 struct Paint {
     @location(0) color: vec4f,
-    @location(1) near: f32, // 1/z
+    @location(1) near: vec2f, // 1/z と、霞の区切りの上での位置
 }
 
 @vertex fn face(in: Corner) -> Spot {
@@ -169,7 +169,7 @@ fn tile(in: Spot) -> vec3f {
 }
 
 @fragment fn paved(in: Spot) -> Paint {
-    return Paint(vec4f(tile(in), 1.0), in.at.z / NEAR);
+    return Paint(vec4f(tile(in), 1.0), vec2f(in.at.z / NEAR, deep(NEAR / in.at.z)));
 }
 
 // 床に映る側。床より下は描かない
@@ -191,7 +191,7 @@ struct Beyond {
 }
 
 @fragment fn sky(in: Beyond) -> Paint {
-    return Paint(vec4f(textureSample(dome, soft, in.way).rgb, 1.0), 0.0);
+    return Paint(vec4f(textureSample(dome, soft, in.way).rgb, 1.0), vec2f(0.0, deep(SKY)));
 }
 
 @fragment fn mirrored_sky(in: Beyond) -> @location(0) vec4f {

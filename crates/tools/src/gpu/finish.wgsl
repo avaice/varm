@@ -2,7 +2,7 @@
 
 @group(0) @binding(1) var soft: sampler;
 @group(0) @binding(2) var scene: texture_2d<f32>; // 描いた色
-@group(0) @binding(3) var near: texture_2d<f32>;  // 1/z
+@group(0) @binding(3) var near: texture_2d<f32>;  // 1/z と、霞の区切りの上での位置
 @group(0) @binding(4) var glow: texture_2d<f32>;  // 足す光と、霞や明かりの掛かる割合
 @group(0) @binding(5) var air: texture_3d<f32>;   // 目からそこまでに足される光と、奥の光が残る割合
 @group(0) @binding(6) var cells: texture_2d<f32>; // 画面を升に分けた明るさ
@@ -12,6 +12,7 @@
 @group(0) @binding(10) var hud: texture_2d<f32>;
 @group(0) @binding(11) var<storage, read> exposure: f32;
 @group(0) @binding(12) var<storage, read_write> adapting: f32;
+@group(0) @binding(13) var veil: texture_2d<f32>; // 煙などの分の、霞の区切りの上での位置（透け具合を掛けてある）と、透け具合
 
 struct Spot {
     @builtin(position) at: vec4f,
@@ -25,14 +26,15 @@ struct Spot {
     return Spot(vec4f(at, 0.0, 1.0), vec2f(at.x * 0.5 + 0.5, 0.5 - at.y * 0.5), level);
 }
 
-// 目から、画面の上の uv の先の 1/z = close の所までの霞
-fn haze(uv: vec2f, close: f32) -> vec4f {
+// 目から、画面の上の uv に見える所までの霞。手に持った物には掛けない
+fn haze(uv: vec2f, light: vec3f, share: f32) -> vec3f {
     if (view.floor.w == 0.0) {
-        return vec4f(0.0, 0.0, 0.0, 1.0);
+        return light;
     }
-    let far = select(1.0 / max(close, 1.0 / FAR), SKY, close == 0.0);
-    let slice = clamp((log(far + SHIFT) - log(SHIFT)) * SLICES / (log(FAR + SHIFT) - log(SHIFT)), 0.0, SLICES);
-    return textureSampleLevel(air, soft, (vec3f(uv * (NODES - 1.0), slice) + 0.5) / vec3f(NODES, SLICES + 1.0), 0.0);
+    let over = textureSampleLevel(veil, soft, uv, 0.0).rg;
+    let slice = (textureSampleLevel(near, soft, uv, 0.0).g * (1.0 - over.g) + over.r) * SLICES;
+    let fog = textureSampleLevel(air, soft, (vec3f(uv * (NODES - 1.0), slice) + 0.5) / vec3f(NODES, SLICES + 1.0), 0.0);
+    return light * mix(1.0, fog.a, share) + fog.rgb * share;
 }
 
 fn light(uv: vec2f) -> vec3f {
@@ -44,9 +46,7 @@ fn light(uv: vec2f) -> vec3f {
     var sum = vec4f(0.0);
     for (var i = 0u; i < 256u; i++) {
         let uv = in.uv + ((vec2f(vec2u(i % 16u, i / 16u)) + 0.5) / 16.0 - 0.5) / view.size.zw;
-        let close = textureSampleLevel(near, soft, uv, 0.0).r;
-        let fog = haze(uv, close);
-        sum += vec4f(light(uv) * fog.a + fog.rgb, close);
+        sum += vec4f(haze(uv, light(uv), textureSampleLevel(glow, soft, uv, 0.0).a), textureSampleLevel(near, soft, uv, 0.0).r);
     }
     return sum / 256.0;
 }
@@ -83,7 +83,7 @@ struct Lit {
 @fragment fn kindle(in: Spot) -> Lit {
     let cell = textureLoad(cells, vec2i(in.at.xy), 0);
     var sum = vec3f(0.0);
-    if (cell.a > 0.0 && cell.a < HELD) {
+    if (cell.a > 0.0) {
         let at = view.eye.xyz + way(vec2f(in.uv.x * 2.0 - 1.0, 1.0 - in.uv.y * 2.0)) / cell.a;
         for (var i = 0u; i < u32(view.noise.z); i++) {
             let gap = view.lamps[i * 2u].xyz - at;
@@ -137,11 +137,8 @@ fn cell(at: vec2i) -> vec4f {
     if (ui.a == 0.0 || view.size.x == 0.0) {
         return vec4f(ui.rgb, 1.0);
     }
-    let close = textureSampleLevel(near, soft, in.uv, 0.0).r;
     let share = textureSampleLevel(glow, soft, in.uv, 0.0).a;
-    let fog = haze(in.uv, close);
-    var color = light(in.uv) * mix(vec3f(1.0), textureSampleLevel(gain, soft, in.uv, 0.0).rgb, share);
-    color = color * mix(1.0, fog.a, share) + fog.rgb * share;
+    var color = haze(in.uv, light(in.uv) * mix(vec3f(1.0), textureSampleLevel(gain, soft, in.uv, 0.0).rgb, share), share);
     color = mix(color, textureSampleLevel(cells, soft, in.uv, 0.0).rgb, view.look.x);
 
     // 画面の角を少し暗くし、粒子を足してから、色の調子を決める曲線に通す

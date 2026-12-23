@@ -23,6 +23,7 @@ struct Spot {
 struct Light {
     @location(0) color: vec4f, // 透け具合を掛けた色と、透け具合
     @location(1) glow: vec4f,  // 足す光と、前からある光を弱める割合
+    @location(2) veil: vec4f,  // 霞の区切りの上での位置に透け具合を掛けたもの、透け具合、-、透け具合
 }
 
 fn corner(rect: vec4f, i: u32) -> vec4f {
@@ -30,13 +31,14 @@ fn corner(rect: vec4f, i: u32) -> vec4f {
     return vec4f(p.x * 2.0 - 1.0, 1.0 - p.y * 2.0, 0.0, 1.0);
 }
 
-fn mixed(color: vec3f, part: f32) -> Light {
+// 奥行き z にある物の色を重ねる
+fn mixed(color: vec3f, part: f32, z: f32) -> Light {
     let left = 1.0 - part;
-    return Light(vec4f(color * part, part), vec4f(0.0, 0.0, 0.0, 1.0 - left * left * left));
+    return Light(vec4f(color * part, part), vec4f(0.0, 0.0, 0.0, 1.0 - left * left * left), vec4f(deep(z) * part, part, 0.0, part));
 }
 
 fn added(light: vec3f) -> Light {
-    return Light(vec4f(0.0), vec4f(light, 0.0));
+    return Light(vec4f(0.0), vec4f(light, 0.0), vec4f(0.0));
 }
 
 @vertex fn stroke(@builtin(vertex_index) i: u32, @builtin(instance_index) id: u32) -> Spot {
@@ -62,7 +64,7 @@ fn added(light: vec3f) -> Light {
     if (own.b.z > 0.0) {
         return added(own.c.rgb * cover);
     }
-    return mixed(own.c.rgb, cover);
+    return mixed(own.c.rgb, cover, 1.0 / own.a.w);
 }
 
 // 光る線。a と b は、両端の位置と 1/z。a.w は太さの半分
@@ -135,7 +137,8 @@ fn added(light: vec3f) -> Light {
     // 面が煙の中にあれば、そこまでの分だけ濃くする
     let wall = 1.0 / max(textureLoad(near, vec2i(in.at.xy), 0).r, 1e-4);
     let clear = clamp((wall - front) * 2.2 / max(back - front, 0.05), 0.0, 1.0);
-    return mixed(own.c.rgb * min(shade, 1.4), part * clear);
+    // 霞は、煙の手前の側までの分を掛ける
+    return mixed(own.c.rgb * min(shade, 1.4), part * clear, max(dot(own.a.xyz - view.eye.xyz, view.forward.xyz) - radius * 0.5, 0.0));
 }
 
 struct Grip {
@@ -172,5 +175,5 @@ struct Grip {
     if (grips[id].label.z > 0.0 && all(on > vec2f(0.0)) && all(on < vec2f(1.0))) {
         color *= textureSampleLevel(label, soft, on, 0.0).rgb;
     }
-    return Light(vec4f(color, cover), vec4f(0.0, 0.0, 0.0, cover));
+    return Light(vec4f(color, cover), vec4f(0.0, 0.0, 0.0, cover), vec4f(0.0));
 }

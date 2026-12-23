@@ -1,5 +1,5 @@
 // マップを描く。行ごとに「どの面が見えるか」の区間（sight）を求めてから塗るので、隠れる画素は塗らない
-use crate::air::Mist;
+use crate::air::{self, Mist};
 use crate::lanes::{Aligned, Job, Lanes};
 use crate::closeup::Closeups;
 use crate::dome;
@@ -13,9 +13,8 @@ use crate::held::{Held, Mixed, Shine};
 use crate::objects::Props;
 use crate::scene::Scene;
 use crate::shade::Shade;
-use crate::post::CELL;
 use crate::sight::{KEEP, Linear, SKY, Setup, Shapes, Sight, WALL, stretches};
-use crate::simd::{Cpu, mix};
+use crate::simd::Cpu;
 use crate::store::{SUB, Store};
 use crate::surface::{DENSITY, LEVELS, Mark, PAGE_BITS};
 use crate::work::{BAND, Workers};
@@ -131,7 +130,7 @@ pub struct Renderer {
     pub all: bool, // 見える面の一覧を使わずに、全部の面を調べる
     pub half: f32, // 縦の視野の半分の tan
     pub texels: usize, // 1 枚の間に作る、面の絵の画素の数の目安
-    pub pixels: Canvas, // 0xAARRGGBB（色は light::encode した値。上の 8 ビットは、つやの強さの 3 乗根）。1 行は stride() 画素
+    pub pixels: Canvas, // 色は light::encode した値で、上の 8 ビットは、霞を掛けるのに使う奥行きの番号（air::code）。1 行は stride() 画素
     pub(crate) sight: Sight,
     pub(crate) shapes: Shapes,
     pub(crate) store: Store,
@@ -246,36 +245,28 @@ impl Renderer {
         self.sight.hurry = hurry;
         self.look(scene, camera);
         self.sight.shut.clear();
-        self.mist.size = (self.width.div_ceil(CELL), self.height.div_ceil(CELL));
-        self.sight.farthest(CELL, &mut self.mist.depth, false);
-        self.mist.on = !scene.air.clear();
-        if self.mist.on {
-            self.mist.gather(&scene.air, camera, (self.half * self.width as f32 / self.height as f32, self.half), scene.sun, self.cpu);
-        }
+        self.mist.begin(scene, camera, (self.half * self.width as f32 / self.height as f32, self.half));
+        let floor = self.mirror.choose(&self.sight, camera);
         self.pixels.fit(self.width * self.height);
         let stride = self.stride();
         let mut pixels = core::mem::take(&mut self.pixels);
-        workers.each(pixels.chunks_mut(stride * BAND).enumerate().take(self.height.div_ceil(BAND)).collect(), |(band, pixels)| {
-            self.cpu.run(Paint { sight: &self.sight, store: &self.store, scene, camera, smooth: self.filter, edges: true, top: band * BAND, stride, pixels });
+        let mut late = core::mem::take(&mut self.mirror.late);
+        late.clear();
+        late.resize(self.height, false);
+        workers.each(pixels.chunks_mut(stride * BAND).zip(late.chunks_mut(BAND)).enumerate().collect(), |(band, (pixels, late))| {
+            self.cpu.run(Paint { sight: &self.sight, store: &self.store, mirror: floor.map(|_| &self.mirror), scene, camera, smooth: self.filter, edges: true, top: band * BAND, stride, pixels, late });
         });
         // 帯の境目のふちは、上下の帯がそろってから混ぜる
-        for y in (BAND..self.height).step_by(BAND) {
+        for y in (BAND..self.height).step_by(BAND).filter(|y| !late[y - 1] && !late[*y]) {
             let (above, below) = pixels.split_at_mut(y * stride);
             self.sight.level(y, &mut above[(y - 1) * stride..], below);
         }
         self.pixels = pixels;
-        self.reflect(scene, camera, hurry, workers);
-        self.store.fill(scene, self.texels, self.cpu, workers);
-    }
-
-    // CELL 画素四方の升ごとの、空気に散って足される光（青、緑、赤）と、奥の光が残る割合を cells に入れる。霞がなければ false。
-    // 奥行きを使うので、人物などを描き終えてから呼ぶ
-    pub(crate) fn haze(&mut self, cells: &mut Aligned) -> bool {
-        if self.mist.on {
-            self.sight.farthest(CELL, &mut self.mist.depth, true);
-            self.mist.spread(cells, self.cpu);
+        self.mirror.late = late;
+        if let Some(floor) = floor {
+            self.reflect(scene, camera, floor, hurry, workers);
         }
-        self.mist.on
+        self.store.fill(scene, self.texels, self.cpu, workers);
     }
 
     // camera から見えている面の印を、bits（面 1 つが 1 ビット）に足す。絵は描かない
@@ -290,6 +281,7 @@ impl Renderer {
 pub(crate) struct Paint<'a> {
     pub sight: &'a Sight,
     pub store: &'a Store,
+    pub mirror: Option<&'a Mirror>, // 床に景色が映るとき
     pub scene: &'a Scene,
     pub camera: &'a Camera,
     pub smooth: bool,
@@ -297,7 +289,12 @@ pub(crate) struct Paint<'a> {
     pub top: usize,
     pub stride: usize,
     pub pixels: &'a mut [u32],
+    // 行ごとの、景色の映る床が見えるか。その床の画素には、奥行きの番号の代わりに、つやの強さを入れておく。
+    // そういう行のふちは、景色を足した後（Renderer::polish）でなめらかにする
+    pub late: &'a mut [bool],
 }
+
+const COLOR: i32 = 0xFF_FFFF; // 画素のうち、色のビット
 
 impl Job for Paint<'_> {
     type Out = ();
@@ -310,7 +307,7 @@ impl Job for Paint<'_> {
 impl Paint<'_> {
     #[inline(always)]
     fn rows<L: Lanes, const SMOOTH: bool>(self) {
-        let Paint { sight, store, scene, camera, edges, top, stride, pixels, .. } = self;
+        let Paint { sight, store, mirror, scene, camera, edges, top, stride, pixels, late, .. } = self;
         let (pitch, width, height) = (sight.pitch(), sight.width as f32, sight.height as f32);
         let mut brush = Brush::<L, SMOOTH>::new(store);
         let domes = store.dome().then(|| domes(camera, pitch, width, height));
@@ -318,6 +315,7 @@ impl Paint<'_> {
             let (above, below) = pixels.split_at_mut(i * stride);
             let line = &mut below[..sight.width];
             let row = &sight.rows[y][..];
+            let mut glossy = false;
             let mut cuts = None; // この行での、空の絵の面の区切り
             for (from, to, face) in stretches(row) {
                 if face == WALL as usize {
@@ -332,6 +330,9 @@ impl Paint<'_> {
                     background(line, from, to, scene, |x| camera.right * ((x as f32 - width * 0.5) * pitch) + across);
                     continue;
                 }
+                let floor = mirror.is_some_and(|mirror| mirror.shows(face));
+                glossy |= floor;
+                let veil = if floor { Veil::Gloss } else if face == SKY as usize { Veil::Sky } else { Veil::Depth };
                 let mut at = from;
                 while at < to {
                     let (setup, face, end) = match &domes {
@@ -342,27 +343,30 @@ impl Paint<'_> {
                         }
                         _ => (&sight.setups[face], face, to),
                     };
-                    unsafe { brush.texture(setup, face, line, y, at, end) };
+                    unsafe { brush.texture(setup, face, line, y, (at, end), veil) };
                     at = end;
                 }
             }
-            if !edges {
+            if glossy {
+                late[i] = true;
+            }
+            if !edges || glossy {
                 continue;
             }
-            // 縦に近いふちは、左か右の画素と混ぜる
-            for span in &row[1..row.len() - 1] {
-                let (at, part) = (span.from() as usize, span.part() as i32);
-                if part > 0 {
-                    line[at] = mix(line[at], line[at - 1], part as u32);
-                } else if part < 0 {
-                    line[at - 1] = mix(line[at - 1], line[at], -part as u32);
-                }
-            }
-            if i > 0 {
+            sight.upright(y, line);
+            if i > 0 && !late[i - 1] {
                 sight.level(y, &mut above[(i - 1) * stride..], below);
             }
         }
     }
+}
+
+// 画素の上の 8 ビットに入れるもの
+#[derive(Clone, Copy, PartialEq)]
+enum Veil {
+    Depth, // 面の奥行きの番号
+    Sky,
+    Gloss, // ページにある、つやの強さ
 }
 
 const LEAVES: usize = 64; // 帯ごとに覚えておくページの数
@@ -395,6 +399,8 @@ struct Walk {
     v: i32,
     du: i32,
     dv: i32,
+    code: u32, // 奥行きの番号（air::codes）
+    more: u32,
 }
 
 impl<'a, L: Lanes, const SMOOTH: bool> Brush<'a, L, SMOOTH> {
@@ -408,7 +414,7 @@ impl<'a, L: Lanes, const SMOOTH: bool> Brush<'a, L, SMOOTH> {
     // 1 区間を塗る。奥行きの割り算は何画素かごとで、間は直線でつなぐ。
     // 右端の先は、次の区間が塗り直すので、4 の倍数の所まではみ出してよい。line は 16 の倍数の場所から始まり、長さは 4 の倍数
     #[inline(always)]
-    unsafe fn texture(&mut self, setup: &Setup, face: usize, line: &mut [u32], y: usize, from: usize, to: usize) {
+    unsafe fn texture(&mut self, setup: &Setup, face: usize, line: &mut [u32], y: usize, (from, to): (usize, usize), veil: Veil) {
         debug_assert!(from < to && to <= line.len() && line.len() % 4 == 0);
         let line = line.as_mut_ptr();
         let all = L::allf;
@@ -427,7 +433,12 @@ impl<'a, L: Lanes, const SMOOTH: bool> Brush<'a, L, SMOOTH> {
         let mut ends = L::setf([1.0, 2.0, 3.0, 4.0].map(|i| start as f32 + wide * i));
         let last = all((to - 1) as f32); // 区間の中で終える（はみ出すと、奥行きが壊れることがある）
         let mut before_x = all(from as f32);
-        let (_, mut before_s, mut before_t) = place(before_x);
+        let (before_z, mut before_s, mut before_t) = place(before_x);
+        // 奥行きの番号。空とつやでは、どこでも同じ値
+        let (own, same) = (L::all32(if veil == Veil::Depth { !0 } else { 0 }), L::all32(if veil == Veil::Sky { air::code(air::SKY) as i32 } else { 0 }));
+        let coded = |z: L::V| L::or(L::and(air::codes::<L>(z), own), same);
+        let keep = L::all32(if veil == Veil::Gloss { !0 } else { COLOR });
+        let mut before_code = coded(before_z);
         let sheet = &self.store.sheets[face];
         let (size_u, size_v) = (all(sheet.last.0), all(sheet.last.1));
         let low = L::all32(0xFFFF);
@@ -437,7 +448,7 @@ impl<'a, L: Lanes, const SMOOTH: bool> Brush<'a, L, SMOOTH> {
         let first = unsafe { line.add(from - back) };
         let kept = unsafe { L::load_a(first.cast()) };
         let mut lead = L::setf([back as f32, 0.0, 0.0, 0.0]);
-        let (mut x, mut stop) = (from - back, start + step);
+        let (mut x, mut stop, mut behind) = (from - back, start + step, back as u32);
         'span: loop {
             // 区切り 4 つ分をまとめて計算する
             let at = L::minf(ends, last);
@@ -474,24 +485,31 @@ impl<'a, L: Lanes, const SMOOTH: bool> Brush<'a, L, SMOOTH> {
             let (iu, iv) = (L::whole(du), L::whole(dv));
             let ones = L::get32(pair(iu, iv));
             let fours = L::get32(pair(L::shl32::<2>(iu), L::shl32::<2>(iv)));
+            // 番号の差は、符号付きの 32 ビットからあふれるので、4 分の 1 にして計算する
+            let code = coded(z);
+            let first_code = L::slide(before_code, code);
+            let gap = L::sub32(L::shr32::<2>(code), L::shr32::<2>(first_code));
+            let mores = L::get32(L::shl32::<2>(L::whole(L::mulf(L::small(gap), turn))));
+            let codes = L::get32(first_code);
             for i in 0..4 {
                 let end = stop.min(to);
                 let leaf = &self.leaves[slot(spots[i], face)];
                 unsafe {
                     if leaf.spot == spots[i] && leaf.face == face as u32 && stays >> i & 1 != 0 {
-                        self.sample(leaf, line.add(x), line.add(end), L::sub16(L::all32(starts[i] as i32), leaf.start), L::all32(ones[i] as i32), L::all32(fours[i] as i32));
+                        let code = codes[i].wrapping_sub(mores[i].wrapping_mul(behind));
+                        self.sample(leaf, line.add(x), line.add(end), L::sub16(L::all32(starts[i] as i32), leaf.start), L::all32(ones[i] as i32), L::all32(fours[i] as i32), (code, mores[i], keep));
                     } else {
                         let whole = |v: L::V| L::get32(L::whole(v))[i] as i32;
-                        self.stretch(face, spots[i] >> 28, line, (x.max(from), end), Walk { u: whole(u0), v: whole(v0), du: whole(du), dv: whole(dv) });
+                        self.stretch(face, spots[i] >> 28, line, (x.max(from), end), Walk { u: whole(u0), v: whole(v0), du: whole(du), dv: whole(dv), code: codes[i], more: mores[i] }, keep);
                     }
                 }
-                x = end;
+                (x, behind) = (end, 0);
                 stop += step;
                 if x == to {
                     break 'span;
                 }
             }
-            (before_x, before_s, before_t) = (at, ps, pt);
+            (before_x, before_s, before_t, before_code) = (at, ps, pt, code);
             ends = L::addf(ends, all(wide * 4.0));
             lead = L::zero();
         }
@@ -505,7 +523,7 @@ impl<'a, L: Lanes, const SMOOTH: bool> Brush<'a, L, SMOOTH> {
 
     // x から end までを、ページの境目で区切りながら塗る。ページがまだなければ、粗い段で代わりをする
     #[inline(always)]
-    unsafe fn stretch(&mut self, face: usize, level: u32, line: *mut u32, (mut x, end): (usize, usize), mut walk: Walk) {
+    unsafe fn stretch(&mut self, face: usize, level: u32, line: *mut u32, (mut x, end): (usize, usize), mut walk: Walk, keep: L::V) {
         const SIZE: i32 = 1 << SHIFT;
         let size = self.store.sheets[face].size;
         loop {
@@ -528,16 +546,17 @@ impl<'a, L: Lanes, const SMOOTH: bool> Brush<'a, L, SMOOTH> {
             }
             let leaf = &self.leaves[slot];
             let up = leaf.up;
-            let inside = Walk { u: (walk.u >> up) - leaf.corner.0, v: (walk.v >> up) - leaf.corner.1, du: walk.du >> up, dv: walk.dv >> up };
+            let inside = Walk { u: (walk.u >> up) - leaf.corner.0, v: (walk.v >> up) - leaf.corner.1, du: walk.du >> up, dv: walk.dv >> up, ..walk };
             let back = x % 4;
             let round = if SMOOTH { 1 << (SUB - 8) } else { 1 << (SUB - 1) };
             let pair = |u: i32, v: i32| L::all32((v >> (SUB - 7)) << 16 | (u >> (SUB - 7)) & 0xFFFF);
             let before = |at: i32, step: i32| at.wrapping_sub(step.wrapping_mul(back as i32)).wrapping_add(round);
             let start = pair(before(inside.u, inside.du), before(inside.v, inside.dv));
+            let code = walk.code.wrapping_sub(walk.more.wrapping_mul(back as u32));
             unsafe {
                 let first = line.add(x - back);
                 let kept = L::load_a(first.cast());
-                self.sample(leaf, first, line.add(x + count as usize), start, pair(inside.du, inside.dv), pair(inside.du.wrapping_mul(4), inside.dv.wrapping_mul(4)));
+                self.sample(leaf, first, line.add(x + count as usize), start, pair(inside.du, inside.dv), pair(inside.du.wrapping_mul(4), inside.dv.wrapping_mul(4)), (code, walk.more, keep));
                 let mask = L::load_a(KEEP[back].0.as_ptr().cast());
                 L::store_a(first.cast(), L::pick(mask, kept, L::load_a(first.cast())));
             }
@@ -547,6 +566,7 @@ impl<'a, L: Lanes, const SMOOTH: bool> Brush<'a, L, SMOOTH> {
             }
             walk.u = walk.u.wrapping_add(walk.du.wrapping_mul(count));
             walk.v = walk.v.wrapping_add(walk.dv.wrapping_mul(count));
+            walk.code = walk.code.wrapping_add(walk.more.wrapping_mul(count as u32));
         }
     }
 
@@ -573,19 +593,26 @@ impl<'a, L: Lanes, const SMOOTH: bool> Brush<'a, L, SMOOTH> {
         }
     }
 
-    // 1 ページの中を、to から end まで塗る。位置はページの中に収めるので、at がどんな値でも外は読まない
+    // 1 ページの中を、to から end まで塗る。位置はページの中に収めるので、at がどんな値でも外は読まない。
+    // 上の 8 ビットには、奥行きの番号 code（1 画素ごとに more 増える）を入れる。ページの画素のうち、keep のビットは残す
     #[inline(always)]
-    unsafe fn sample(&self, leaf: &Leaf<L>, mut to: *mut u32, end: *mut u32, at: L::V, one: L::V, four: L::V) {
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn sample(&self, leaf: &Leaf<L>, mut to: *mut u32, end: *mut u32, at: L::V, one: L::V, four: L::V, (code, more, keep): (u32, u32, L::V)) {
         // 0, 1, 2, 3 画素先
         let mut at = L::add16(at, L::add16(L::low32s(L::zero(), one), L::low64(L::zero(), L::add16(one, one))));
+        let more = L::all32(more as i32);
+        let mut code = L::add32(L::all32(code as i32), L::add32(L::low32s(L::zero(), more), L::low64(L::zero(), L::add32(more, more))));
+        let more = L::shl32::<2>(more);
+        let color = L::all32(COLOR);
         let (above, below, limit, stride, order) = (leaf.above, leaf.below, leaf.limit, leaf.stride, self.order);
         loop {
             unsafe {
                 let colors = if SMOOTH { L::four(above, below, at, limit, stride, order) } else { L::near(above, at, limit, stride) };
-                L::store_a(to.cast(), colors);
+                L::store_a(to.cast(), L::or(L::and(colors, keep), L::without(code, color)));
                 to = to.add(4);
             }
             at = L::add16(at, four);
+            code = L::add32(code, more);
             if to >= end {
                 return;
             }
@@ -638,7 +665,7 @@ fn background(line: &mut [u32], from: usize, to: usize, scene: &Scene, ray: impl
     let mut x = from;
     while x < to {
         let end = (x / 8 * 8 + 8).min(to);
-        line[x..end].fill(pack(scene.sky.color(ray(x / 8 * 8 + 4).unit(), scene.sun)));
+        line[x..end].fill(pack(scene.sky.color(ray(x / 8 * 8 + 4).unit(), scene.sun)) | air::code(air::SKY));
         x = end;
     }
 }

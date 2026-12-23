@@ -1,5 +1,6 @@
 // 床に映る景色。つやのある床が見えている間、床を鏡とみなした目から見た景色を、縦横を SHRINK 分の 1 にして描き、
 // ぼかしてから床に足す。映る割合は、床を浅い角度で見る所ほど大きい
+use crate::air::code;
 use crate::figure::Batch;
 use crate::lanes::{Aligned, Job, Lanes};
 use crate::light::cbrt;
@@ -33,6 +34,7 @@ pub(crate) struct Mirror {
     power: f32,       // 映り込みの濃さ（0〜1）
     fresh: bool,      // まだ 1 枚も描いていない
     pub ready: bool,  // 今の絵で、映る側を描いたか
+    pub late: Vec<bool>, // 画面の行ごとの、映している床が見えるか（Paint）
     glass: Aligned,   // ぼかした絵。映る割合を掛けてある
     shelf: Shelf<Ring>,
 }
@@ -58,7 +60,7 @@ impl Mirror {
             *which = (found + 1).min(255) as u8;
         }
         let sight = if floors.is_empty() { Sight::default() } else { Sight::new(scene.faces.len()) };
-        Mirror { width: 0, height: 0, half: 0.0, sharp: false, pixels: Canvas::default(), sight, batch: Batch::default(), gloss: vec![0.0; floors.len()], floors, which, now: 0, power: 0.0, fresh: true, ready: false, glass: Aligned::default(), shelf: Shelf::default() }
+        Mirror { width: 0, height: 0, half: 0.0, sharp: false, pixels: Canvas::default(), sight, batch: Batch::default(), gloss: vec![0.0; floors.len()], floors, which, now: 0, power: 0.0, fresh: true, ready: false, late: Vec::new(), glass: Aligned::default(), shelf: Shelf::default() }
     }
 
     // 画面の大きさに合わせる
@@ -76,8 +78,21 @@ impl Mirror {
         ((self.width * SHRINK - width) / 2, (self.height * SHRINK - height) as f32 * 0.5)
     }
 
+    // 面 face が、映している床か
+    #[inline(always)]
+    pub fn shows(&self, face: usize) -> bool {
+        self.which.get(face).is_some_and(|which| *which as usize == self.now)
+    }
+
     // 床の見えている広さから、映す床を決め、縮めた絵のうち描く所に印を付ける。映す床があれば、その高さ
-    fn choose(&mut self, sight: &Sight) -> Option<f32> {
+    pub fn choose(&mut self, sight: &Sight, camera: &Camera) -> Option<f32> {
+        if self.floors.is_empty() {
+            return None;
+        }
+        self.pick(sight).filter(|floor| camera.eye.y > floor + 0.05)
+    }
+
+    fn pick(&mut self, sight: &Sight) -> Option<f32> {
         self.gloss.fill(0.0);
         let (ox, oy) = self.offset(sight.width, sight.height);
         let across = self.width.div_ceil(TILE);
@@ -105,7 +120,7 @@ impl Mirror {
         let same = best == self.now || self.now > 0 && best > 0 && self.gloss[self.now - 1] * 1.6 > self.gloss[best - 1];
         if core::mem::take(&mut self.fresh) {
             (self.now, self.power) = (best, 1.0);
-            return if best > 0 { self.choose(sight) } else { None };
+            return if best > 0 { self.pick(sight) } else { None };
         }
         if same {
             self.power = (self.power + FADE).min(1.0);
@@ -150,9 +165,6 @@ impl Scout {
     // 縦の視野の半分の tan が half、横が縦の aspect 倍の画面に、床に映る景色があれば、
     // 床に映る側の目と、床の高さと番号、映り込みの濃さ
     pub fn look(&mut self, scene: &Scene, camera: &Camera, half: f32, aspect: f32) -> Option<(Camera, f32, usize, f32)> {
-        if self.mirror.floors.is_empty() {
-            return None;
-        }
         let wide = ((Scout::TALL as f32 * aspect) as usize).clamp(16, 1024) / 4 * 4;
         if self.sight.width != wide {
             self.sight.resize(wide, Scout::TALL);
@@ -160,8 +172,8 @@ impl Scout {
         }
         self.sight.half = half;
         self.sight.look(scene, &self.shapes, camera, scene.visible(camera.eye));
-        let floor = self.mirror.choose(&self.sight)?;
-        (camera.eye.y > floor + 0.05).then(|| (below(camera, floor), floor, self.mirror.now, self.mirror.power))
+        let floor = self.mirror.choose(&self.sight, camera)?;
+        Some((below(camera, floor), floor, self.mirror.now, self.mirror.power))
     }
 }
 
@@ -184,16 +196,8 @@ impl Renderer {
         self.mirror.ready.then(|| below(camera, self.mirror.floors[self.mirror.now - 1]))
     }
 
-    // 床に映るマップを描く。draw が、画面のマップを描いた後に呼ぶ
-    pub(crate) fn reflect(&mut self, scene: &Scene, camera: &Camera, hurry: bool, workers: &impl Workers) {
-        self.mirror.ready = false;
-        if self.mirror.floors.is_empty() {
-            return;
-        }
-        let Some(floor) = self.mirror.choose(&self.sight) else { return };
-        if camera.eye.y <= floor + 0.05 {
-            return;
-        }
+    // 高さ floor の床に映るマップを描く。draw が、画面のマップを描いた後に呼ぶ
+    pub(crate) fn reflect(&mut self, scene: &Scene, camera: &Camera, floor: f32, hurry: bool, workers: &impl Workers) {
         let camera = below(camera, floor);
         self.mirror.half = self.half * (self.mirror.height * SHRINK) as f32 / self.height as f32;
         self.turn();
@@ -203,14 +207,14 @@ impl Renderer {
         let (width, cpu) = (self.width, self.cpu);
         let mut pixels = core::mem::take(&mut self.pixels);
         workers.each(pixels.chunks_mut(width * BAND).enumerate().collect(), |(band, pixels)| {
-            cpu.run(Paint { sight: &self.sight, store: &self.store, scene, camera: &camera, smooth: true, edges: false, top: band * BAND, stride: width, pixels });
+            cpu.run(Paint { sight: &self.sight, store: &self.store, mirror: None, scene, camera: &camera, smooth: true, edges: false, top: band * BAND, stride: width, pixels, late: &mut [] });
         });
         self.pixels = pixels;
         self.turn();
         self.mirror.ready = true;
     }
 
-    // 映る側をぼかして、床に足す。人物を描いた後に呼ぶ（人物の画素は、つやが 0 なので変わらない）
+    // 映る側をぼかして、床に足す。床の前に立つ物は、この後に描く
     pub(crate) fn polish(&mut self, camera: &Camera, workers: &impl Workers) {
         if !core::mem::take(&mut self.mirror.ready) {
             return;
@@ -228,6 +232,11 @@ impl Renderer {
         workers.each(self.pixels.chunks_mut(stride * BAND).enumerate().take(height.div_ceil(BAND)).collect(), |(band, pixels)| {
             cpu.run(Lay { mirror, sight, offset, top: band * BAND, stride, pixels });
         });
+        // 帯の境目のふち
+        for y in (BAND..height).step_by(BAND).filter(|y| mirror.late[y - 1] || mirror.late[*y]) {
+            let (above, below) = self.pixels.split_at_mut(y * stride);
+            sight.level(y, &mut above[(y - 1) * stride..], below);
+        }
     }
 }
 
@@ -314,7 +323,7 @@ impl Job for Blur<'_> {
     }
 }
 
-// ぼかした絵を、床の画素に足す
+// ぼかした絵を、床の画素に足し、床の見える行のふちをなめらかにする
 struct Lay<'a> {
     mirror: &'a Mirror,
     sight: &'a Sight,
@@ -340,11 +349,18 @@ impl Job for Lay<'_> {
         // 画面の 4 画素が、縮めた絵の画素の真ん中をまたぐか（ずれが 4 の倍数のとき）、間に収まるか
         let split = ox % SHRINK == 0;
         let (low, high) = if split { weights([96, 32, 32, 96]) } else { weights([32, 96, 160, 224]) };
-        for (i, line) in pixels.chunks_mut(stride).enumerate().take(sight.height - top) {
+        for i in 0..BAND.min(sight.height - top) {
             let y = top + i;
+            let (past, line) = pixels.split_at_mut(i * stride);
+            if !mirror.late[y] {
+                if i > 0 && mirror.late[y - 1] {
+                    sight.level(y, &mut past[(i - 1) * stride..], line);
+                }
+                continue;
+            }
             let mut ready = false;
             for (from, to, face) in stretches(&sight.rows[y]) {
-                if mirror.which.get(face).copied().unwrap_or(0) as usize != mirror.now {
+                if !mirror.shows(face) {
                     continue;
                 }
                 if !ready {
@@ -358,6 +374,9 @@ impl Job for Lay<'_> {
                     }
                     (row[0], row[width / 4 + 1]) = ([row[1][0]; 4], [row[width / 4][3]; 4]);
                 }
+                // 水平な床の奥行きは、行の中でほとんど変わらない
+                let (at, by) = sight.setups[face].w.row(y);
+                let code = L::all32(code(1.0 / (at + by * ((from + to) / 2) as f32)) as i32);
                 for x in (from & !3..to).step_by(4) {
                     // 4 画素の組に合う、縮めた絵の画素の番号
                     let near = (x + ox) / SHRINK + 4;
@@ -381,9 +400,15 @@ impl Job for Lay<'_> {
                         if x + 4 > to {
                             keep = L::or(keep, L::xor(L::load_a(KEEP[to - x].0.as_ptr().cast()), L::all32(!0)));
                         }
-                        L::store_a(at, L::glow(own, L::without(light, keep)));
+                        // つやの強さがあった所に、奥行きの番号を入れる
+                        let lit = L::or(L::and(L::glow(own, light), L::all32(0xFF_FFFF)), code);
+                        L::store_a(at, L::pick(keep, own, lit));
                     }
                 }
+            }
+            sight.upright(y, line);
+            if i > 0 {
+                sight.level(y, &mut past[(i - 1) * stride..], line);
             }
         }
     }

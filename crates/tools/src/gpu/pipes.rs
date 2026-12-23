@@ -3,7 +3,7 @@ use super::*;
 use varm::{air, baked, light, overlay as own, shade::SIDE, sprite, surface};
 
 pub(super) const COLOR: w::TextureFormat = w::TextureFormat::Rgb10a2Unorm; // 明るさの 3 乗根
-pub(super) const CLOSE: w::TextureFormat = w::TextureFormat::R16Float; // 1/z
+pub(super) const CLOSE: w::TextureFormat = w::TextureFormat::Rg16Float; // 1/z と、霞の区切りの上での位置
 pub(super) const LIGHT: w::TextureFormat = w::TextureFormat::Rgba16Float;
 pub(super) const DEPTH: w::TextureFormat = w::TextureFormat::Depth32Float;
 pub(super) const PICTURE: w::TextureFormat = w::TextureFormat::Bgra8Unorm; // 0xAARRGGBB
@@ -80,7 +80,6 @@ fn constants() -> String {
         ("SHIFT", f(own::SHIFT)),
         ("SLICES", f(air::SLICES as f32)),
         ("NODES", vec(&[air::COLUMNS.0 as f32, air::COLUMNS.1 as f32])),
-        ("HELD", f(own::HELD)),
         ("PALE", f(own::PALE)),
         ("MOST", f(own::MOST)),
         ("EXPOSURE", vec(&[own::EXPOSURE.0, own::EXPOSURE.1])),
@@ -194,7 +193,7 @@ impl Context {
         let keep = w::BlendComponent { src_factor: w::BlendFactor::Zero, dst_factor: w::BlendFactor::One, operation: w::BlendOperation::Add };
         let hide = w::BlendComponent { dst_factor: w::BlendFactor::OneMinusSrcAlpha, ..keep };
         let shared = [&effect];
-        let stroke = |vertex, fragment, groups, alpha| pipeline(&device, Plan { module: &effects, enter: [vertex, fragment], groups, buffers: &[], targets: &[(COLOR, blend(over, over)), (LIGHT, blend(over, alpha))], depth: None, front: None });
+        let stroke = |vertex, fragment, groups, alpha| pipeline(&device, Plan { module: &effects, enter: [vertex, fragment], groups, buffers: &[], targets: &[(COLOR, blend(over, over)), (LIGHT, blend(over, alpha)), (CLOSE, blend(over, over))], depth: None, front: None });
         let wash = |fragment, targets| pipeline(&device, Plan { module: &finish, enter: ["whole", fragment], groups: &[], buffers: &[], targets, depth: None, front: None });
 
         let flat = |size, format, data| picture(&device, &queue, size, 1, 1, format, data).create_view(&Default::default());

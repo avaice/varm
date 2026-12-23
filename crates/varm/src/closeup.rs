@@ -91,7 +91,7 @@ impl Closeup {
         let Closeup { whose, strips, done, levels, .. } = self;
         let start = *done * strips.rows * strips.width;
         if let Some(pixels) = strips.read(&whose.encoded, *done) {
-            levels[0][start..][..pixels.len()].copy_from_slice(&pixels);
+            levels[0][start..].iter_mut().zip(&pixels).for_each(|(to, p)| *to = p | 0xFF00_0000);
         }
         for level in 1..SHRINKS {
             let (fine, coarse) = levels.split_at_mut(level);
@@ -101,7 +101,7 @@ impl Closeup {
                 let (above, below) = from[y * 2 * wide..][..wide * 2].split_at(wide);
                 for (out, (a, b)) in row.iter_mut().zip(above.as_chunks::<2>().0.iter().zip(below.as_chunks::<2>().0)) {
                     let sum = |mask: u32, half: u32| (a[0] & mask) + (a[1] & mask) + (b[0] & mask) + (b[1] & mask) + half >> 2 & mask;
-                    *out = sum(0xFF00FF, 0x020002) | sum(0x00FF00, 0x000200);
+                    *out = sum(0xFF00FF, 0x020002) | sum(0x00FF00, 0x000200) | 0xFF00_0000;
                 }
             }
         }

@@ -1,4 +1,5 @@
 // 動く物の形（model::Mesh）を塗る。頂点を 4 つずつ画面に写して光を当て、三角形を 4 画素ずつ塗り、最後に輪郭をなめらかにする
+use crate::air::code;
 use crate::cast::{ACCENT, ROSE, SHINE, SKIN};
 use crate::lanes::{Job, Lanes};
 use crate::light::{MAX, cbrt};
@@ -18,7 +19,7 @@ struct Dot {
     y: i32,
     w: f32, // 1/z の DEPTH 倍。目の近くか後ろなら 0
     piece: u32, // Batch::pieces の番号
-    color: [i16; 4], // 青、緑、赤の光（1/128 刻み）
+    color: [i16; 4], // 青、緑、赤の光（1/128 刻み）と、塗ると Piece::code になる値
     uv: [i16; 4],    // 模様の上の位置（1/16 画素）
 }
 
@@ -26,6 +27,7 @@ struct Dot {
 struct Piece {
     atlas: Option<(Arc<Atlas>, usize)>, // 模様と、正面から見た面に使う段
     line: f32, // 輪郭の線の濃さ
+    code: u32, // 画素の上の 8 ビットに入れる、奥行きの番号（air::code）
 }
 
 const FLAT: u32 = 1 << 31; // 三角形の全部を、最初の頂点の色で塗る
@@ -143,7 +145,8 @@ impl Renderer {
         let wide = atlas.as_ref().map_or((0.0, 0.0), |(atlas, level)| ((atlas.width >> level) as f32, (atlas.height >> level) as f32));
         let painted = atlas.is_some();
         // 遠くの物に線を引くと汚れて見えるので、近いほど濃くする
-        pieces.push(Piece { atlas, line: ((size - 60.0) / 240.0).clamp(0.0, 1.0) * LINE });
+        let code = code(middle.z.max(0.0));
+        pieces.push(Piece { atlas, line: ((size - 60.0) / 240.0).clamp(0.0, 1.0) * LINE, code });
         if let Some((shape, _)) = shape {
             moved.clear();
             moved.extend(mesh.fours.iter().map(|Four { at: [x, y, z], .. }| {
@@ -175,6 +178,7 @@ impl Renderer {
             paints: &paints,
             wide,
             piece,
+            code: code >> 24,
             dots: &mut dots[start..],
         });
 
@@ -239,15 +243,15 @@ impl Renderer {
         }
     }
 
-    // mesh で足した形を塗る
+    // mesh で足した形を塗る。形がなくても、床に映る景色を足すので、1 枚に 1 度呼ぶ
     pub fn meshes(&mut self, camera: &Camera, workers: &impl Workers) {
         if self.mirror.ready {
             self.turn();
             self.fill(workers);
             self.turn();
+            self.polish(camera, workers);
         }
         self.fill(workers);
-        self.polish(camera, workers);
     }
 
     fn fill(&mut self, workers: &impl Workers) {
@@ -284,6 +288,7 @@ struct Throw<'a> {
     paints: &'a [[f32; 4]; 32], // 材質ごとの反射率（赤、緑、青）と、つやの強さ
     wide: (f32, f32), // 模様の大きさ
     piece: u32,
+    code: u32, // 奥行きの番号（0〜255）
     dots: &'a mut [Dot],
 }
 
@@ -291,7 +296,7 @@ impl Job for Throw<'_> {
     type Out = ();
     #[inline(always)]
     fn run<L: Lanes>(self) {
-        let Throw { fours, moved, base, axes, center, spread, ways, soft, hard, paints, wide, piece, dots } = self;
+        let Throw { fours, moved, base, axes, center, spread, ways, soft, hard, paints, wide, piece, code, dots } = self;
         assert!(dots.len() == fours.len() * 4 && moved.is_none_or(|moved| moved.len() >= fours.len()));
         let all = L::allf;
         let (zero, one) = (L::zero(), all(1.0));
@@ -302,6 +307,8 @@ impl Job for Throw<'_> {
         let (soft, hard) = ([soft.z, soft.y, soft.x].map(all), [hard.z, hard.y, hard.x].map(all));
         let top = all(255.0 * 128.0 * CALM);
         let piece = L::all32(piece as i32);
+        // 模様の 255 に掛けて、ちょうど番号になる値。赤の上の 16 ビットに入れる
+        let code = L::all32(((code * 257 / 2) << 16) as i32);
         let half = |v: &[i16; 4]| unsafe {
             let v = L::load8(v.as_ptr().cast());
             L::small(L::sar32::<16>(L::low16(v, v)))
@@ -348,7 +355,7 @@ impl Job for Throw<'_> {
             let (u, v) = (uv(&four.uv[0], wide.0), uv(&four.uv[1], wide.1));
 
             let (xy, more, wp, last) = (L::low32s(x, y), L::up32s(x, y), L::low32s(w, piece), L::up32s(w, piece));
-            let (bg, uv) = (L::or(blue, L::shl32::<16>(green)), L::or(u, L::shl32::<16>(v)));
+            let (bg, red, uv) = (L::or(blue, L::shl32::<16>(green)), L::or(red, code), L::or(u, L::shl32::<16>(v)));
             let (cr, cr_more, uv, uv_more) = (L::low32s(bg, red), L::up32s(bg, red), L::low32s(uv, zero), L::up32s(uv, zero));
             unsafe {
                 let out = out.add(i * 4 * size_of::<Dot>());
@@ -371,7 +378,7 @@ struct Strip<'a> {
     depth: &'a mut [u32],
 }
 
-static WHITE: [u32; 4] = [0xFF_FFFF; 4]; // 模様のない形に使う
+static WHITE: [u32; 4] = [!0; 4]; // 模様のない形に使う
 
 // 模様の 1 段
 #[derive(Clone, Copy)]
@@ -579,7 +586,7 @@ unsafe fn edge<L: Lanes>(batch: &Batch, ends: &[u32; 3], (base, end): (i32, i32)
     let c = &batch.dots[ends[2] as usize];
     let tall_face = ((place(c.x) - ax) * ty - (place(c.y) - ay) * tx).abs();
     let inside = (INSIDE / tall_face.max(1.0)).min(0.35);
-    let mut color = 0;
+    let mut color = piece.code;
     for shift in [0, 8, 16] {
         let sum: u32 = [a, b].iter().map(|dot| {
             let at = |k: usize| (dot.uv[k] as f32 + (c.uv[k] as f32 - dot.uv[k] as f32) * inside) as i32 >> 4;
