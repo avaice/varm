@@ -141,6 +141,9 @@ impl Job for Whole<'_> {
     }
 }
 
+// 上下左右との差を足す割合（32 分の 1 単位）。4 倍の細かさで描いてから縮めた絵と、模様のはっきりした度合いが同じくらいになる
+const KEEN: i16 = 3;
+
 // 模様を半分に縮める。色は、明るさに直してから平均する
 struct Half<'a>(&'a Texture);
 
@@ -167,7 +170,33 @@ impl Job for Half<'_> {
                 out.push(L::low32(L::pack16(v, v)));
             }
         }
-        out
+        // 平均して鈍った分を、上下左右の画素との差を足して戻す
+        let (wide, tall) = (wide / 2, tall / 2);
+        if wide < 4 {
+            return out;
+        }
+        let (mut crisp, mut line) = (Vec::with_capacity(out.len()), Vec::with_capacity(wide + 2));
+        for y in 0..tall {
+            let row = |y: usize| &out[(y & (tall - 1)) * wide..][..wide];
+            let (above, here, below) = (row(y + tall - 1), row(y), row(y + 1));
+            line.clear();
+            line.push(here[wide - 1]);
+            line.extend_from_slice(here);
+            line.push(here[0]);
+            for x in (0..wide).step_by(4) {
+                let load = |row: &[u32]| unsafe { L::load(row[x..][..4].as_ptr().cast()) };
+                let (v, left, right, above, below) = (load(here), load(&line), load(&line[2..]), load(above), load(below));
+                let part = |v: L::V, left: L::V, right: L::V, above: L::V, below: L::V| {
+                    let around = L::add16(L::add16(left, right), L::add16(above, below));
+                    let gap = L::sub16(L::shl16::<2>(v), around);
+                    L::add16(v, L::sar16::<5>(L::add16(L::mul16(gap, L::all16(KEEN)), L::all16(16))))
+                };
+                let (low, up) = (|v: L::V| L::low8(v, L::zero()), |v: L::V| L::up8(v, L::zero()));
+                let v = L::pack16(part(low(v), low(left), low(right), low(above), low(below)), part(up(v), up(left), up(right), up(above), up(below)));
+                crisp.extend_from_slice(&L::get32(v));
+            }
+        }
+        crisp
     }
 }
 

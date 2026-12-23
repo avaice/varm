@@ -5,12 +5,13 @@ use varm::math::{Camera, Vec3, v3};
 use varm::render::Scout;
 use varm::scene::{ROOM, Scene, Vis};
 use varm::nav::Nav;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Mutex;
 
 const SIZE: usize = 768; // 写す絵の一辺。1 画素の角度が、ゲームより細かい
 const WIDE: f32 = 1.06; // 写す範囲の半分の tan。となりの向きと少し重ねる
 const HEIGHTS: [(f32, f32); 3] = [(1.64, 0.5), (0.3, 1.0), (2.34, 1.0)]; // 足元からの目の高さ（立つ、倒れる、跳ぶ）と、その目を置く間隔（m）
+const BESIDE: f32 = 3.0; // 面の横に立つ目から、この距離（m）までの光のまとまりは、見えるものとする
 
 // solids は、面ごとの、元になった立体の番号。
 // 光のまとまり（baked::blocks）ごとの、どこかの目から見えるかも返す。並びは、面の順に、まとまりの番号の順
@@ -38,6 +39,9 @@ pub fn bake(scene: &Scene, solids: &[usize]) -> (Vis, Vec<bool>) {
     let size = [high(|v| v.x) - vis.corner.x, high(|v| v.y) - vis.corner.y, high(|v| v.z) - vis.corner.z].map(|length| (length / ROOM) as usize + 1);
     let vis = Vis { size, ..vis };
     let mut rooms: BTreeMap<usize, Vec<Vec3>> = BTreeMap::new();
+    let cell = |at: Vec3| [at.x, at.y, at.z].map(|v| (v / BESIDE).floor() as i32);
+    let mut stands: HashMap<[i32; 3], Vec<Vec3>> = HashMap::new();
+    eyes.iter().for_each(|eye| stands.entry(cell(*eye)).or_default().push(*eye));
     for eye in eyes {
         rooms.entry(vis.room(eye).expect("目が範囲の外にあります")).or_default().push(eye);
     }
@@ -96,6 +100,14 @@ pub fn bake(scene: &Scene, solids: &[usize]) -> (Vis, Vec<bool>) {
         bits.extend(all);
     }
 
+    // 面とほぼ同じ平面にある目は、少しずれるだけで、見えなかった面が見えるようになる
+    let beside = |at: Vec3, normal: Vec3| {
+        let near = cell(at);
+        (0..27).filter_map(|step| stands.get(&std::array::from_fn(|axis| near[axis] + step / [1, 3, 9][axis] % 3 - 1))).flatten().any(|eye| {
+            let gap = *eye - at;
+            (-0.3..0.5).contains(&gap.dot(normal)) && gap.dot(gap) < BESIDE * BESIDE
+        })
+    };
     // 目と目の間や、間引いた画素の間からしか見えない所もあるので、見えるまとまりのとなりも足す
     let shown = shown.into_inner().unwrap();
     let mut near = Vec::with_capacity(count);
@@ -103,7 +115,9 @@ pub fn bake(scene: &Scene, solids: &[usize]) -> (Vis, Vec<bool>) {
         let (wide, tall) = blocks(face);
         near.extend((0..wide * tall).map(|i| {
             let (x, y) = (i % wide, i / wide);
+            let middle = |i: usize, length: f32| ((i as f32 + 0.5) * (BLOCK / CELLS) as f32).min(length);
             (y.saturating_sub(1)..(y + 2).min(tall)).any(|y| (x.saturating_sub(1)..(x + 2).min(wide)).any(|x| shown[first + y * wide + x]))
+                || beside(face.origin + face.s * middle(x, face.width) + face.t * middle(y, face.height), face.normal)
         }));
     }
     (Vis { corner, size, rooms: index, bits }, near)

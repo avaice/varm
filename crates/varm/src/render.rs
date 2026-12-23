@@ -417,8 +417,6 @@ enum Veil {
 
 const LEAVES: usize = 64; // 帯ごとに覚えておくページの数
 const AHEAD: usize = 4; // 模様は、この行数だけ先で読む所を、先に運び始める
-// 絵の細かさの段を切り替える所を、行ごとにこれだけ前後にずらす（1 << 25 が 1 段）。段の境目が、1 本の線に見えないようにする
-const BLUR: [i32; 4] = [-5 << 20, 2 << 20, -2 << 20, 5 << 20];
 const SHIFT: u32 = PAGE_BITS + SUB; // 面の絵の上の位置から、ページの番号を取り出すときにずらす数
 
 // 塗るのに使うページ 1 枚
@@ -495,7 +493,7 @@ impl<'a, L: Lanes, const SMOOTH: bool> Brush<'a, L, SMOOTH> {
         let (size_u, size_v) = (all(sheet.last.0), all(sheet.last.1));
         let low = L::all32(0xFFFF);
         let round = L::all32(if SMOOTH { 1 << (SUB - 8) } else { 1 << (SUB - 1) }); // 四捨五入の分。混ぜないときは半画素
-        let (phase, turn_at) = (all((y % 4) as f32), L::all32((125 << 23) + BLUR[y % 4]));
+        let (phase, turn_at) = (all((y % 4) as f32), L::all32(125 << 23));
         // 左端は、4 の倍数の所から塗って、はみ出した分を元に戻す
         let back = from % 4;
         let first = unsafe { line.add(from - back) };
