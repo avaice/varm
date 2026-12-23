@@ -4,7 +4,9 @@ const GOAL: f32 = 15.6;  // 1 枚の時間の上限（ms）。60 FPS なら 16.7
 const CALM: f32 = 0.80;  // GOAL のこの割合より軽い間が続いたら、細かく戻す
 const FULL: usize = 16;  // 描く細かさの段。FULL で実寸
 const LEAST: usize = 5;
-const TEXELS: (usize, usize) = (16_000, 50_000); // 面の絵を作る量（画素）の下限と上限
+// 面の絵を作る量（画素）の下限と上限。1 万画素で 0.2 ms ほど。動きながらでも、見える所の 98% を上限で、85% を下限で、
+// 本当の細かさにできる。下限をこれより下げるより、描く大きさを少し下げる方が、きれいに見える
+const TEXELS: (usize, usize) = (30_000, 100_000);
 
 pub struct Tempo {
     share: usize,
@@ -40,7 +42,7 @@ impl Tempo {
         if self.mean > GOAL {
             self.calm = 0;
             if self.texels > TEXELS.0 {
-                self.texels = (self.texels * 3 / 4).max(TEXELS.0);
+                self.texels = (self.texels / 2).max(TEXELS.0);
                 self.wait = 4;
             } else if self.share > LEAST {
                 // 描く時間の 2 / 3 くらいが、画素の数に比例する
@@ -72,7 +74,7 @@ mod tests {
     fn settle(tempo: &mut Tempo, cost: f32, frames: usize) -> (f32, f32) {
         let mut last = 0.0;
         for _ in 0..frames {
-            last = cost * (0.3 + 0.7 * tempo.share() * tempo.share()) + tempo.texels() as f32 / 20_000.0;
+            last = cost * (0.3 + 0.7 * tempo.share() * tempo.share()) + tempo.texels() as f32 / 50_000.0;
             tempo.spent(last);
         }
         (tempo.share(), last)

@@ -346,7 +346,7 @@ impl Job for Mix<'_> {
                         low = L::adds16(low, cube(L::low8(color, zero)));
                         up = L::adds16(up, cube(L::up8(color, zero)));
                     }
-                    let root = |sum: L::V| L::whole(L::addf(cbrt::<L>(L::mulf(L::small(sum), back)), L::allf(0.5)));
+                    let root = |sum: L::V| L::whole(L::addf(cbrt::<L>(L::mulf(L::small(sum), back), 1.0), L::allf(0.5)));
                     let half = |sum: L::V| L::pack32(root(L::low16(sum, zero)), root(L::up16(sum, zero)));
                     let color = L::pack16(half(low), half(up));
                     let cover = L::and(L::load(source.add(x).cast()), alpha);

@@ -1,7 +1,7 @@
 // 面の絵（模様 × 焼いた光 × 凹凸の陰影）を、PAGE 画素四方のページに分けて作る
-use crate::baked::{self, CELLS};
+use crate::baked::{self, CELLS, Dot, Kept};
 use crate::detail::SPAN;
-use crate::lanes::{Job, Lanes};
+use crate::lanes::{Aligned, Job, Lanes};
 use crate::light::{BASIS, MAX, cbrt};
 use crate::math::Vec3;
 use crate::scene::{Face, Grain, Scene, Texture};
@@ -14,9 +14,11 @@ pub const DENSITY: f32 = 256.0; // 一番細かい段の、1m あたりの画素
 pub const LEVELS: usize = 8; // 段が 1 つ上がるごとに、半分の細かさになる
 pub const PAGE_BITS: u32 = 7;
 pub const PAGE: usize = 1 << PAGE_BITS;
-const WIDE: usize = PAGE + 8; // 作業用の行の長さ。ページの余分と、高さの差を求めるための余分を含む
+const WIDE: usize = PAGE + 12; // 作業用の行の長さ。ページの余分と、高さの差を求めるための余分を含む
+const DOTS: usize = PAGE / 2 + 6; // 1 行に使う光の点の数の上限
+const LEAD: usize = 3; // 高さと模様の行は、画素 i を i + LEAD 番に置く。画素 1 から 4 つずつ読む所が、16 の倍数の場所になる
 pub const GRAIN: usize = 256; // 細かい凹凸の模様の一辺（1m 分）
-const NOISE: usize = 1024;
+const NOISE: usize = 512; // ばらつきの行の長さ
 
 // 一番細かいページの 1 画素に、uv（Face::uv）で張った size の模様が何画素入るか
 pub fn fineness(uv: &[f32; 4], size: usize) -> f32 {
@@ -46,7 +48,7 @@ pub struct Painter {
     small: Vec<Vec<Texture>>,   // 模様ごとの縮小版。0 番が半分の大きさ
     looks: Vec<(usize, f32)>,   // 模様ごとの、relief の番号と、高さの平均
     reliefs: Vec<Relief>,
-    noise: Vec<f32>, // 0〜1 の乱数。8 ビットに丸めるときの段差を散らす
+    noise: Aligned, // 8 ビットに丸めるときの段差を散らす乱数（0〜63）。1 画素に 16 ビットずつ、青、緑、赤、0
     shelf: Shelf<Bench>,
 }
 
@@ -85,11 +87,12 @@ struct Relief {
 
 impl Painter {
     pub fn new(scene: &Scene) -> Painter {
-        let mut painter = Painter { small: scene.textures.iter().map(shrink).collect(), looks: Vec::new(), reliefs: Vec::new(), noise: Vec::with_capacity(NOISE + WIDE), shelf: Shelf::default() };
+        let mut painter = Painter { small: scene.textures.iter().map(shrink).collect(), looks: Vec::new(), reliefs: Vec::new(), noise: Aligned::default(), shelf: Shelf::default() };
         let mut seed = 0x9E37_79B1u32;
+        painter.noise.resize((NOISE + WIDE) * 2);
         for i in 0..NOISE + WIDE {
-            let value = if i < NOISE { random(&mut seed) } else { painter.noise[i - NOISE] };
-            painter.noise.push(value);
+            let value = if i < NOISE { (random(&mut seed) * 64.0) as u32 } else { painter.noise[(i - NOISE) * 2 + 1] };
+            painter.noise[i * 2..][..2].copy_from_slice(&[value << 16 | value, value]);
         }
         (painter.looks, painter.reliefs) = looks(scene);
         painter
@@ -110,18 +113,28 @@ struct Weave<'a> {
 
 type Wide = [f32; WIDE];
 
-// 作業用の場所。どの値も、書いてから読む
+// 作業用の場所。どの値も、書いてから読む。どの行も 16 の倍数の場所から始め、4 画素ずつ読み書きする。
+// Core 2 は、それ以外の場所をまとめて読み書きする命令が何倍も遅い
+#[repr(C, align(16))]
 struct Bench {
-    base: [Wide; 9],  // 今の行のすぐ上にある光の点の列。3 方向 × RGB
-    step: [Wide; 9],  // その次の列との差
-    high: [Wide; 3],  // 高さ。3 行分を使い回す
-    tint: [[i16; WIDE * 4]; 2], // 模様の色（128 倍）。2 行分
+    now: [Wide; 9],   // 今の行の光。3 方向 × RGB
+    step: [Wide; 9],  // 1 行ごとの変わり方
+    high: [Wide; 4],  // 高さ。4 行分を使い回す
+    tint: [[i16; WIDE * 4]; 4], // 模様の色と高さ（128 倍）
     line: [[i16; WIDE * 4]; 2], // 横にだけ合わせた、模様の行
+    parts: [i16; WIDE * 4],     // 横に合わせるときの、右の点の割合（32768 倍）。1 画素に 4 つずつ
+    dots: [Dot; DOTS],  // 光の点の 1 行
+    nears: [Dot; DOTS], // 点のすぐ右の画素の光と、そこから右の点までの、1 画素ごとの変わり方
+    rises: [Dot; DOTS],
+    kept: Kept,
+    waste: [u32; WIDE], // 要らない行の書き先
 }
 
 // Safety: 中身は数だけ
 unsafe impl Blank for Bench {}
 
+// SIMD の命令は、run の中に全部が展開されて初めて使える。同じ閉包を 2 か所から呼ぶと、コンパイラが別の関数に分けて
+// 遅い書き方に戻してしまうので、行ごとの計算は 1 つの繰り返しの中に 1 回ずつ書く
 impl Job for Weave<'_> {
     type Out = Level;
     #[inline(always)]
@@ -129,61 +142,20 @@ impl Job for Weave<'_> {
         let Weave { painter, scene, face, place } = self;
         let (width, height) = (place.width + 2, place.height + 2);
         let density = DENSITY / (1u32 << place.level) as f32;
-        let all = L::allf;
+        let (all, zero) = (L::allf, L::zero());
         let mut bench = painter.shelf.take();
-        let Bench { base, step, high, tint, line } = &mut *bench;
+        let Bench { now, step, high, tint, line, parts, dots, nears, rises, kept, waste } = &mut *bench;
 
         // 光の点の間の画素数。粗い段では、点を間引く
         let ratio = (DENSITY as usize / CELLS >> place.level).max(2);
         let skip = (ratio * CELLS << place.level) / DENSITY as usize;
         let glowing = face.emit != Vec3::default();
-        // 画素 i の左（上）にある光の点の番号と、右（下）の点の割合。0 番の点は、ページの始まりの 1 つ手前
-        let spot = |i: usize| {
-            let at = (i as f32 - 0.5) / ratio as f32 + 1.0;
-            (at as usize, at - (at as usize) as f32)
-        };
-        let count = spot(width - 1).0 + 2;
-        // 右の端からはみ出す所も、最後の 2 つの点から求める
-        let spots: [(usize, f32); WIDE] = core::array::from_fn(|i| {
-            let (at, part) = spot(i);
-            (at.min(count - 2), part)
-        });
-        let mut points = [[0.0f32; 12]; PAGE / 2 + 4];
-        assert!(count <= points.len() && width + 6 <= WIDE);
-        // 点の列 k を、画素ごとの値にして to に書く。past があれば、それとの差にする
-        let mut spread = |k: usize, to: &mut [Wide; 9], past: Option<&[Wide; 9]>| {
-            baked::row::<L>(scene, face, place.column * PAGE / ratio * skip, skip, (place.row * PAGE / ratio + k).saturating_sub(1) * skip, &mut points[..count]);
-            let points = points.as_ptr().cast::<L::V>();
-            for x in (0..width).step_by(4) {
-                for way in 0..3 {
-                    // spots の番号は count - 2 まで、x + 3 は WIDE 未満
-                    let one = |x: usize| unsafe {
-                        let (left, part) = *spots.get_unchecked(x);
-                        let from = points.add(left * 3 + way).cast::<u8>();
-                        let (a, b) = (L::load(from), L::load(from.add(48)));
-                        L::addf(a, L::mulf(L::subf(b, a), all(part)))
-                    };
-                    let (a, b, c, d) = (one(x), one(x + 1), one(x + 2), one(x + 3));
-                    let (rg, more, blue, last) = (L::low32s(a, b), L::low32s(c, d), L::up32s(a, b), L::up32s(c, d));
-                    for (i, v) in [L::low64(rg, more), L::up64(rg, more), L::low64(blue, last)].into_iter().enumerate() {
-                        unsafe {
-                            let v = match past {
-                                Some(past) => L::subf(v, L::load(past.get_unchecked(way * 3 + i).as_ptr().add(x).cast())),
-                                None => v,
-                            };
-                            L::store(to.get_unchecked_mut(way * 3 + i).as_mut_ptr().add(x).cast(), v);
-                        }
-                    }
-                }
-            }
-        };
-        let read = |row: &Wide, x: usize| unsafe { L::load(row[x..][..4].as_ptr().cast()) };
-        let write = |row: &mut Wide, x: usize, v: L::V| unsafe { L::store(row[x..][..4].as_mut_ptr().cast(), v) };
-        if !glowing {
-            spread(0, base, None);
-            spread(1, step, Some(base));
-        }
-        let mut row = 0;
+        // 画素 i の左（上）にある光の点の番号。0 番の点は、ページの始まりの 1 つ手前で、画素 1 + k * ratio が、点 k + 1 のすぐ右
+        let spot = |i: usize| (i + ratio - 1) / ratio;
+        let count = spot(width - 1) + 2;
+        assert!(count + 2 <= DOTS && width + 10 <= WIDE);
+        let each = all(1.0 / ratio as f32);
+        let mut lamps = 0; // 次に広げる、光の点の列
 
         // 画素より細かすぎない模様を選ぶ
         let (full, small) = (&scene.textures[face.texture], &painter.small[face.texture]);
@@ -195,25 +167,27 @@ impl Job for Weave<'_> {
         let detail = full.detail.as_ref().filter(|_| fine < 1.0);
         let (side, bump) = if detail.is_some() { (full.size * 2, full.bump * 2.0) } else { (texture.size, texture.bump) };
         let (size, mask) = (side as f32, side - 1);
-        // 画素 i（ページの外の 1 画素が 0）の、模様の上での左（上）の点の番号と、右（下）の点の割合（32768 倍）
-        let start = |page: usize| (page * PAGE) as f32 - 1.5;
-        let along = |from: f32, scale: f32, page: usize, i: usize| {
-            let at = (from + (start(page) + i as f32) / density * scale) * size - 0.5;
+        // 画素 i（ページの余分の 1 画素のさらに外が 0）の、模様の上での左（上）の点の番号と、右（下）の点の割合（32768 倍）
+        let along = |from: f32, scale: f32, page: usize, i: f32| {
+            let at = (from + ((page * PAGE) as f32 - 1.5 + i) / density * scale) * size - 0.5;
             let whole = libm::floorf(at);
             (whole as i32, ((at - whole) * 32767.0) as i16)
         };
+        let column = |i: usize| along(face.uv[0], face.uv[1], place.column, i as f32 - LEAD as f32);
+        let across = (width + 2 + LEAD).next_multiple_of(4); // 模様の行の、使う画素の数
         // detail のある段は、使う所だけを 1 行ずつ戻す。その左端（偶数）と画素の数
-        let ends = [0, WIDE - 1].map(|i| along(face.uv[0], face.uv[1], place.column, i).0);
+        let ends = [0, across - 1].map(|i| column(i).0);
         let first = ends[0].min(ends[1]) & !1;
         let reach = (ends[0].max(ends[1]) + 2 - first) as usize;
         assert!(detail.is_none() || reach <= SPAN);
-        let columns: [(u16, u16, i16); WIDE] = core::array::from_fn(|i| {
-            let (at, part) = along(face.uv[0], face.uv[1], place.column, i);
-            match detail {
-                Some(_) => ((at - first) as u16, (at + 1 - first) as u16, part),
-                None => ((at as usize & mask) as u16, ((at + 1) as usize & mask) as u16, part),
-            }
-        });
+        let mut columns = [0u16; WIDE];
+        for (i, (to, parts)) in columns.iter_mut().zip(parts.chunks_exact_mut(4)).enumerate().take(across) {
+            let (at, part) = column(i);
+            parts.fill(part);
+            *to = if detail.is_some() { (at - first) as u16 } else { (at as usize & mask) as u16 };
+        }
+        // 4 画素ごとに、右の点が模様の反対の端に回る画素があるか
+        let turns: [bool; WIDE / 4] = core::array::from_fn(|i| detail.is_none() && columns[i * 4..][..4].iter().any(|at| *at as usize == mask));
         let mut fresh = [0u32; SPAN];
         let mut held = [i32::MIN; 2]; // line に入っている、模様の行の番号
 
@@ -226,137 +200,211 @@ impl Job for Weave<'_> {
         let (steep, shade) = (relief.steep / (1u32 << place.level) as f32, relief.tint);
         // 使う行の、page の画素 i に当たる所から
         let grain_at = |page: usize, i: usize| (page * PAGE + i + GRAIN - 2) & (grain_size - 1);
-        let grain_row = |y: usize| grain.map(|level| &level[grain_at(place.row, y) * (grain_size + WIDE) + grain_at(place.column, 0)..][..WIDE]);
-        let grain_read = |row: &[i16], x: usize| unsafe {
-            let v = L::load8(row[x..][..4].as_ptr().cast());
-            L::small(L::sar32::<16>(L::low16(v, v)))
-        };
+        let grain_row = |y: usize| grain.map(|level| &level[grain_at(place.row, y) * (grain_size + WIDE) + grain_at(place.column, GRAIN - LEAD)..][..WIDE]);
 
-        // 模様の行 y（ページの外の 1 行が 0）の色と高さを用意する
-        let mut prepare = |y: usize, tint: &mut [i16; WIDE * 4], high: &mut Wide| {
-            let (at, part) = along(face.uv[2], face.uv[3], place.row, y);
-            let mut pick = |want: i32, other: i32, held: &mut [i32; 2]| -> usize {
-                if let Some(found) = held.iter().position(|held| *held == want) {
-                    return found;
-                }
-                let slot = (held[0] == other) as usize;
-                held[slot] = want;
-                let texels = match detail {
-                    Some(detail) => {
-                        detail.row::<L>(&full.texels, full.size, want as usize & mask, first as usize & mask, reach, &mut fresh);
-                        &fresh[..]
-                    }
-                    None => &texture.texels[(want as usize & mask) * side..][..side],
-                };
-                for x in (0..width + 2).step_by(4) {
-                    let four = &columns[x..][..4];
-                    let texel = |i: u16| texels[i as usize] as i32;
-                    let a = L::set32([texel(four[0].0), texel(four[1].0), texel(four[2].0), texel(four[3].0)]);
-                    let b = L::set32([texel(four[0].1), texel(four[1].1), texel(four[2].1), texel(four[3].1)]);
-                    let parts = L::set32([four[0].2 as i32, four[1].2 as i32, four[2].2 as i32, four[3].2 as i32]);
-                    let parts = L::or(parts, L::shl32::<16>(parts));
-                    let mix = |a: L::V, b: L::V, part: L::V| {
-                        let a = L::shl16::<7>(a);
-                        L::add16(a, L::mulr16(L::sub16(L::shl16::<7>(b), a), part))
-                    };
-                    let to = line[slot][x * 4..][..16].as_mut_ptr().cast::<u8>();
-                    unsafe {
-                        L::store(to, mix(L::low8(a, L::zero()), L::low8(b, L::zero()), L::low32s(parts, parts)));
-                        L::store(to.add(16), mix(L::up8(a, L::zero()), L::up8(b, L::zero()), L::up32s(parts, parts)));
-                    }
-                }
-                slot
-            };
-            let (above, below) = (pick(at, at + 1, &mut held), pick(at + 1, at, &mut held));
-            let part = L::all16(part);
-            let grain = grain_row(y);
-            for x in (0..width + 2).step_by(4) {
-                let mut both = |i: usize| unsafe {
-                    let (a, b) = (L::load(line[above][x * 4 + i..][..8].as_ptr().cast()), L::load(line[below][x * 4 + i..][..8].as_ptr().cast()));
-                    let v = L::add16(a, L::mulr16(L::sub16(b, a), part));
-                    L::store(tint[x * 4 + i..][..8].as_mut_ptr().cast(), v);
-                    L::shr32::<16>(v)
-                };
-                // 4 つ目の値が高さ
-                let (a, b) = (both(0), both(8));
-                let mut v = L::mulf(L::small(L::up32s(L::low32s(a, b), L::up32s(a, b))), all(rise / 128.0));
-                if let Some(grain) = grain {
-                    v = L::addf(v, L::mulf(grain_read(grain, x), all(steep / 1024.0)));
-                }
-                write(high, x, v);
-            }
-        };
-
-        // 色は、光の 3 乗根と反射率の 3 乗根の積
-        let bright = 1.0 / (128.0 * libm::cbrtf(MAX));
-        let emit = [face.emit.x, face.emit.y, face.emit.z].map(|v| all(libm::cbrtf(v) * bright));
+        // 色は、光の 3 乗根と反射率の 3 乗根の積。光の 3 乗根は、MAX を 16384 とした 16 ビットの整数で掛け、答えは 64 倍になる
+        let bright = 16384.0 / libm::cbrtf(MAX);
+        let emit = [face.emit.x, face.emit.y, face.emit.z].map(|v| L::whole(all(libm::cbrtf(v) * bright)));
         let ways = [BASIS[0].x, BASIS[1].x, BASIS[1].y, BASIS[0].z].map(all);
-        let gloss = if glowing { 0.0 } else { full.skin.mirror() * 255.0 };
         // つやは、模様の低い所（目地や傷）ほど弱い
-        let (matte, polish) = (all(gloss * (1.0 - mean / 160.0)), all(gloss / (160.0 * 128.0)));
+        let gloss = if glowing { 0.0 } else { full.skin.mirror() * 255.0 };
+        let polish = L::all32((gloss * 64.0 / 160.0 * 256.0) as i32);
+        let matte = L::shl32::<16>(L::set32([0, (gloss * 64.0 * (1.0 - mean / 160.0)) as i32, 0, (gloss * 64.0 * (1.0 - mean / 160.0)) as i32]));
         let mut seed = (place.level as u32 + 1).wrapping_mul(0x9E37_79B1) ^ (place.column as u32).wrapping_mul(0x85EB_CA6B) ^ (place.row as u32).wrapping_mul(0xC2B2_AE35) ^ (face.light as u32) << 8 | 1;
         let mut pixels: Vec<u32> = Vec::with_capacity(width * height + 4);
-        prepare(0, &mut tint[1], &mut high[0]);
-        prepare(1, &mut tint[1], &mut high[1]);
-        for y in 0..height {
-            prepare(y + 2, &mut tint[y % 2], &mut high[(y + 2) % 3]);
-            let tint = &tint[(y + 1) % 2];
-            let (above, here, below) = (&high[y % 3], &high[(y + 1) % 3], &high[(y + 2) % 3]);
-            let grain = grain_row(y + 1);
-            let (k, part) = spot(y);
-            if k > row && !glowing {
-                row = k;
-                for (base, step) in base.iter_mut().zip(step.iter()) {
-                    (0..width).step_by(4).for_each(|x| write(base, x, L::addf(read(base, x), read(step, x))));
+
+        // 画素 1 から先は、2 行ずつ組にしても、光の点の間をまたがない。組にならない行では、2 行目を捨てる
+        let (mut y, mut ready) = (0, 0);
+        while y < height {
+            let rows = if y == 0 || y + 1 == height { 1 } else { 2 };
+            while ready < y + rows + 2 {
+                let y = ready;
+                // 模様の行 y の色と高さ。上下の点の行を、横に合わせてから混ぜる
+                let (at, part) = along(face.uv[2], face.uv[3], place.row, y as f32);
+                let mut slots = [0; 2];
+                for (slot, (want, other)) in slots.iter_mut().zip([(at, at + 1), (at + 1, at)]) {
+                    if let Some(found) = held.iter().position(|held| *held == want) {
+                        *slot = found;
+                        continue;
+                    }
+                    *slot = (held[0] == other) as usize;
+                    held[*slot] = want;
+                    let texels = match detail {
+                        Some(detail) => {
+                            detail.row::<L>(&full.texels, full.size, want as usize & mask, first as usize & mask, reach, &mut fresh);
+                            &fresh[..]
+                        }
+                        None => &texture.texels[(want as usize & mask) * side..][..side],
+                    };
+                    let line = &mut line[*slot];
+                    for (half, (to, parts)) in line.chunks_exact_mut(8).zip(parts.chunks_exact(8)).enumerate().take(across / 2) {
+                        // 左の点 2 つと、その右の点 2 つ
+                        let [a, b] = [columns[half * 2] as usize, columns[half * 2 + 1] as usize];
+                        let two = if turns[half / 2] {
+                            L::set32([a, b, a + 1 & mask, b + 1 & mask].map(|at| texels[at] as i32))
+                        } else {
+                            unsafe { L::low32s(L::load8(texels[a..][..2].as_ptr().cast()), L::load8(texels[b..][..2].as_ptr().cast())) }
+                        };
+                        let (a, b) = (L::shl16::<7>(L::low8(two, zero)), L::shl16::<7>(L::up8(two, zero)));
+                        unsafe { L::store_a(to.as_mut_ptr().cast(), L::add16(a, L::mulr16(L::sub16(b, a), L::load_a(parts.as_ptr().cast())))) };
+                    }
                 }
-                spread(k + 1, step, Some(base));
+                let part = L::all16(part);
+                let (above, below) = (&line[slots[0]], &line[slots[1]]);
+                let bumps = grain_row(y);
+                let (colors, highs) = (&mut tint[y % 4], &mut high[y % 4]);
+                for x in (0..across).step_by(4) {
+                    let pair: [L::V; 2] = core::array::from_fn(|half| unsafe {
+                        let i = (x + half * 2) * 4;
+                        let (a, b) = (L::load_a(above[i..][..8].as_ptr().cast()), L::load_a(below[i..][..8].as_ptr().cast()));
+                        let v = L::add16(a, L::mulr16(L::sub16(b, a), part));
+                        L::store_a(colors[i..][..8].as_mut_ptr().cast(), v);
+                        L::shr32::<16>(v)
+                    });
+                    // 4 つ目の値が高さ
+                    let mut v = L::mulf(L::small(L::up32s(L::low32s(pair[0], pair[1]), L::up32s(pair[0], pair[1]))), all(rise / 128.0));
+                    if let Some(bumps) = bumps {
+                        let bump = unsafe { L::load8(bumps[x..][..4].as_ptr().cast()) };
+                        v = L::addf(v, L::mulf(L::small(L::sar32::<16>(L::low16(bump, bump))), all(steep / 1024.0)));
+                    }
+                    unsafe { L::store_a(highs[x..][..4].as_mut_ptr().cast(), v) };
+                }
+                ready += 1;
             }
-            let part = all(part);
-            random(&mut seed);
-            let noise = &painter.noise[seed as usize >> 8 & (NOISE - 1)..][..WIDE];
+
+            // 光の点の列を画素ごとの値に広げて、行 y の値 now と、1 行ごとに足す量 step を求める
+            while lamps <= spot(y) + 1 && !glowing {
+                baked::row::<L>(scene, face, place.column * PAGE / ratio * skip, skip, (place.row * PAGE / ratio + lamps).saturating_sub(1) * skip, kept, &mut dots[..count]);
+                // 前の now は、点の列 lamps - 1 から past 行だけ先の値。新しい now は、そこから ahead 行だけ先の値にする
+                let (past, ahead) = match lamps {
+                    0 => (0.0, ratio as f32),
+                    1 => (0.0, ratio as f32 - 0.5),
+                    2 => (1.5, 0.5), // 行 0 の組は、1 行余分に進んでいる
+                    _ => (0.5, 0.5),
+                };
+                let (past, ahead, half) = (all(past), all(ahead), all(0.5));
+                let started = L::all32(if lamps > 0 { -1 } else { 0 });
+                for way in 0..3 {
+                    let load = |dot: &Dot| unsafe { L::load_a(dot.0[way].as_ptr().cast()) };
+                    let mut next = zero;
+                    let mut left = load(&dots[0]);
+                    for i in 0..count - 1 {
+                        let right = load(&dots[i + 1]);
+                        let rise = L::mulf(L::subf(right, left), each);
+                        let short = L::mulf(rise, half);
+                        if i == 0 {
+                            next = L::subf(right, short);
+                        }
+                        unsafe {
+                            L::store_a(nears[i].0[way].as_mut_ptr().cast(), L::addf(left, short));
+                            L::store_a(rises[i].0[way].as_mut_ptr().cast(), rise);
+                        }
+                        left = right;
+                    }
+                    let mut rise = zero;
+                    for x in (0..width).step_by(4) {
+                        // 画素 x は 1 つ前の点の続きで、x + 1 から先が、点 cell のすぐ右から始まる
+                        let (a, cell) = (next, 1 + x / ratio);
+                        let (b, c, d);
+                        if ratio > 2 {
+                            if x % ratio == 0 {
+                                (b, rise) = (load(&nears[cell]), load(&rises[cell]));
+                            } else {
+                                b = L::addf(a, rise);
+                            }
+                            c = L::addf(b, rise);
+                            d = L::addf(c, rise);
+                            next = L::addf(d, rise);
+                        } else {
+                            (b, d) = (load(&nears[cell]), load(&nears[cell + 1]));
+                            c = L::addf(b, load(&rises[cell]));
+                            next = L::addf(d, load(&rises[cell + 1]));
+                        }
+                        let (rg, more, blue, last) = (L::low32s(a, b), L::low32s(c, d), L::up32s(a, b), L::up32s(c, d));
+                        for (i, v) in [L::low64(rg, more), L::up64(rg, more), L::low64(blue, last)].into_iter().enumerate() {
+                            unsafe {
+                                let now = now[way * 3 + i][x..][..4].as_mut_ptr().cast();
+                                let step = step[way * 3 + i][x..][..4].as_mut_ptr().cast();
+                                let from = L::and(started, L::subf(L::load_a(now), L::mulf(L::load_a(step), past)));
+                                let each = L::mulf(L::subf(v, from), each);
+                                L::store_a(step, each);
+                                L::store_a(now, L::addf(from, L::mulf(each, ahead)));
+                            }
+                        }
+                    }
+                }
+                lamps += 1;
+            }
+
+            // 2 行の組を塗る。右の端からはみ出した分は、次の組が上書きする
+            let second = rows - 1;
+            let (tints, highs) = ([&tint[(y + 1) % 4], &tint[(y + 1 + second) % 4]], [&high[y % 4], &high[(y + 1) % 4], &high[(y + 2) % 4], &high[(y + 2 + second) % 4]]);
+            let (mut noises, mut bumps) = ([painter.noise.as_ptr(); 2], [grain_row(y + 1).unwrap_or(&[0; WIDE]); 2]);
+            for row in 0..2 {
+                random(&mut seed);
+                noises[row] = painter.noise[(seed as usize >> 8 & (NOISE - 1)) / 4 * 8..][..WIDE * 2].as_ptr();
+                bumps[row] = grain_row(y + 1 + row * second).unwrap_or(&[0; WIDE]);
+            }
+            let to = unsafe { [pixels.as_mut_ptr().add(y * width), if rows == 2 { pixels.as_mut_ptr().add((y + 1) * width) } else { waste.as_mut_ptr() }] };
+            let read = |row: &Wide, x: usize| unsafe { L::load_a(row[x..][..4].as_ptr().cast()) };
+            let mut start = zero;
             for x in (0..width).step_by(4) {
-                // 模様の色を、色ごとに 4 つずつ並べる
-                let colors = |i: usize| unsafe { L::load(tint[(x + 1) * 4 + i..][..8].as_ptr().cast()) };
-                let (a, b) = (colors(0), colors(8));
-                let (a, b) = (L::low16(a, b), L::up16(a, b));
-                let (bg, rh) = (L::low16(a, b), L::up16(a, b));
-                let zero = L::zero();
-                let wide = |v: L::V| L::small(v);
-                let (blue, green, red, rise) = (wide(L::low16(bg, zero)), wide(L::up16(bg, zero)), wide(L::low16(rh, zero)), wide(L::up16(rh, zero)));
-                let light = if glowing {
-                    emit
+                let i = x + 1 + LEAD;
+                let [red, green, blue] = if glowing {
+                    emit.map(|v| [v; 2])
                 } else {
-                    let slope = |a: &Wide, i: usize, b: &Wide, k: usize| L::subf(read(a, i), read(b, k));
-                    let (s, t) = (slope(here, x, here, x + 2), slope(above, x + 1, below, x + 1));
-                    let long = L::addf(L::addf(all(1.0), L::mulf(s, s)), L::mulf(t, t));
-                    let mut weight = L::divf(all(1.0), long);
-                    if let Some(grain) = grain {
-                        weight = L::mulf(weight, L::addf(all(1.0), L::mulf(grain_read(grain, x + 1), all(shade / 1024.0))));
+                    let middle = [read(highs[1], i), read(highs[2], i)];
+                    let mut slopes: [[L::V; 2]; 2] = core::array::from_fn(|row| {
+                        let here = highs[1 + row];
+                        let s = L::subf(L::slide(read(here, x), middle[row]), L::slip(middle[row], read(here, i + 4)));
+                        [s, if row == 0 { L::subf(read(highs[0], i), middle[1]) } else { L::subf(middle[0], read(highs[3], i)) }]
+                    });
+                    if rows == 1 {
+                        slopes[1] = slopes[0];
                     }
                     // 3 方向それぞれに向いている割合
-                    let (first, other, side) = (L::addf(L::mulf(s, ways[0]), ways[3]), L::addf(L::mulf(s, ways[1]), ways[3]), L::mulf(t, ways[2]));
-                    let faces = [first, L::addf(other, side), L::subf(other, side)].map(|v| {
-                        let v = L::maxf(v, zero);
-                        L::mulf(L::mulf(v, v), weight)
+                    let faces: [[L::V; 3]; 2] = core::array::from_fn(|row| {
+                        let [s, t] = slopes[row];
+                        let bump = unsafe { L::load8(bumps[row][i..][..4].as_ptr().cast()) };
+                        let bump = L::addf(all(1.0), L::mulf(L::small(L::sar32::<16>(L::low16(bump, bump))), all(shade / 1024.0)));
+                        let weight = L::mulf(bump, L::over(L::addf(L::addf(all(1.0), L::mulf(s, s)), L::mulf(t, t))));
+                        let (first, other, side) = (L::addf(L::mulf(s, ways[0]), ways[3]), L::addf(L::mulf(s, ways[1]), ways[3]), L::mulf(t, ways[2]));
+                        [first, L::addf(other, side), L::subf(other, side)].map(|v| {
+                            let v = L::maxf(v, zero);
+                            L::mulf(L::mulf(v, v), weight)
+                        })
                     });
-                    core::array::from_fn(|c| {
-                        let lit = |way: usize| {
-                            let i = way * 3 + c;
-                            L::mulf(L::addf(read(&base[i], x), L::mulf(read(&step[i], x), part)), faces[way])
-                        };
-                        L::mulf(cbrt::<L>(L::addf(L::addf(lit(0), lit(1)), lit(2))), all(bright))
-                    })
+                    let sums: [[L::V; 2]; 3] = core::array::from_fn(|c| {
+                        let [a, b, c]: [[L::V; 2]; 3] = core::array::from_fn(|way| unsafe {
+                            let now = now[way * 3 + c][x..][..4].as_mut_ptr().cast();
+                            let step = L::load_a(step[way * 3 + c][x..][..4].as_ptr().cast());
+                            let light = L::load_a(now);
+                            let next = L::addf(light, step);
+                            L::store_a(now, L::addf(next, step));
+                            [L::mulf(light, faces[0][way]), L::mulf(next, faces[1][way])]
+                        });
+                        [L::addf(L::addf(a[0], b[0]), c[0]), L::addf(L::addf(a[1], b[1]), c[1])]
+                    });
+                    sums.map(|pair| pair.map(|sum| L::whole(cbrt::<L>(sum, bright))))
                 };
-                let noise = unsafe { L::load(noise[x..][..4].as_ptr().cast()) };
-                let whole = |color: L::V, light: L::V| L::whole(L::addf(L::mulf(color, light), noise));
-                let alpha = if gloss > 0.0 { L::whole(L::addf(matte, L::mulf(rise, polish))) } else { zero };
-                // 青 4 つ、赤 4 つ、緑 4 つ、つや 4 つから、画素ごとに並べ直す
-                let v = L::pack16(L::pack32(whole(blue, light[2]), whole(red, light[0])), L::pack32(whole(green, light[1]), alpha));
-                let v = L::low8(v, L::up64(v, v));
-                let v = L::low16(v, L::up64(v, v));
-                // 右の端からはみ出した分は、次の行が上書きする
-                unsafe { L::store(pixels.as_mut_ptr().add(y * width + x).cast(), v) };
+                for row in 0..2 {
+                    // 画素ごとに、青、緑、赤、つやの順に並べて掛ける
+                    let (br, gp) = (L::pack32(blue[row], red[row]), L::pack32(green[row], polish));
+                    let (bg, rp) = (L::low16(br, gp), L::up16(br, gp));
+                    let [a, b] = [(L::low32s(bg, rp), 0), (L::up32s(bg, rp), 8)].map(|(light, half)| unsafe {
+                        let color = L::mulr16(light, L::load_a(tints[row][i * 4 + half..][..8].as_ptr().cast()));
+                        L::sar16::<6>(L::add16(L::add16(color, L::load_a(noises[row].add(x * 2 + half / 2).cast())), matte))
+                    });
+                    let color = L::pack16(a, b);
+                    if x == 0 {
+                        start = color;
+                    }
+                    unsafe { L::store(to[row].add(x).cast(), color) };
+                }
             }
+            // 1 行目のはみ出した分は、2 行目の左の端を壊している
+            unsafe { L::store(to[1].cast(), start) };
+            y += rows;
         }
         unsafe { pixels.set_len(width * height) };
         painter.shelf.put(bench);

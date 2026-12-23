@@ -142,7 +142,7 @@ impl Job for Settle<'_> {
         for (row, out) in clear.iter().zip(keep.chunks_exact_mut(SIDE)) {
             for x in (0..SIDE).step_by(4) {
                 let left = |k: usize, part: f32| unsafe { L::addf(all(1.0 - part), L::mulf(L::load(row[k + x..][..4].as_ptr().cast()), all(part))) };
-                let v = L::whole(L::addf(L::mulf(cbrt::<L>(L::mulf(left(0, hard), left(SIDE, soft))), all(255.0)), all(0.5)));
+                let v = L::whole(L::addf(cbrt::<L>(L::mulf(left(0, hard), left(SIDE, soft)), 255.0), all(0.5)));
                 let v = L::or(L::or(v, L::shl32::<8>(v)), L::or(L::shl32::<16>(v), L::all32(!0 << 24)));
                 unsafe { L::store(out[x..][..4].as_mut_ptr().cast(), v) };
             }

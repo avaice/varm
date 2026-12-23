@@ -313,7 +313,7 @@ impl Job for Blur<'_> {
                     let read = |x: usize| unsafe { L::load(sum[x].as_ptr().cast()) };
                     let here = read(x + k + 1);
                     let v = L::addf(L::addf(read(x + k), read(x + k + 2)), L::addf(here, here));
-                    let v = L::whole(cbrt::<L>(L::mulf(v, all(part))));
+                    let v = L::whole(cbrt::<L>(L::mulf(v, all(part)), 1.0));
                     let v = L::pack32(v, v);
                     line[x + k] = L::low32(L::pack16(v, v));
                 }

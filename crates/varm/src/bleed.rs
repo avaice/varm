@@ -152,7 +152,7 @@ impl Job for Bleed<'_> {
             let scale = L::mulf(scale, all(dim(corner, x, wide) * dim(corner, y, tall)));
             // 白く飛ぶ所では、光を足した後に残る割合が決まらないので、その手前で調べる
             let most = L::divf(all(0.9 * 0.9 * 0.9), L::mulf(scale, L::mulf(scale, scale)));
-            let dark = |light: L::V| L::subf(one, L::mulf(cbrt::<L>(light), scale));
+            let dark = |light: L::V| L::subf(one, L::mulf(cbrt::<L>(light, 1.0), scale));
             let ends = [L::minf(L::mulf(low, all(DARK)), most), L::minf(L::mulf(high, all(BRIGHT)), most)];
             let (deep, thin) = (dark(ends[0]), dark(ends[1]));
             // 霞が v（足す光と残る割合）の所の、rise と bend
@@ -209,7 +209,7 @@ fn divide<L: Lanes>(mist: &Mist, bare: &[u32], scale: L::V, (wide, tall): (usize
         let bright = |code: u8| {
             let v = mist.between::<L>(x, y, code);
             let last = L::up32s(v, v);
-            L::mulf(cbrt::<L>(L::addf(L::mulf(own, L::up64(last, last)), L::mulf(v, all(1.0 / MAX)))), scale)
+            L::mulf(cbrt::<L>(L::addf(L::mulf(own, L::up64(last, last)), L::mulf(v, all(1.0 / MAX))), 1.0), scale)
         };
         let differs = |a: L::V, b: L::V| L::signs(L::moref(L::maxf(L::subf(a, b), L::subf(b, a)), all(SEEN))) & 7 != 0;
         let (a, b) = (bright(range.low), bright(range.high));

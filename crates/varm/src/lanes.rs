@@ -77,6 +77,8 @@ pub trait Lanes: Copy {
     fn low64(a: Self::V, b: Self::V) -> Self::V;
     fn up64(a: Self::V, b: Self::V) -> Self::V;
     fn slide(a: Self::V, b: Self::V) -> Self::V; // 32 ビットずつ 1 つずらす。a の最後の 1 つと、b の前の 3 つ
+    fn slip(a: Self::V, b: Self::V) -> Self::V; // 逆にずらす。a の後ろの 3 つと、b の最初の 1 つ
+    fn lane<const N: usize>(a: Self::V) -> Self::V; // N 番の 32 ビットを、4 つに並べる
     fn pack16(a: Self::V, b: Self::V) -> Self::V; // 符号付き 16 ビットを、0〜255 に収めて 8 ビットに
     fn pack32(a: Self::V, b: Self::V) -> Self::V; // 符号付き 32 ビットを、符号付き 16 ビットに収める
 
@@ -84,6 +86,7 @@ pub trait Lanes: Copy {
     fn subf(a: Self::V, b: Self::V) -> Self::V;
     fn mulf(a: Self::V, b: Self::V) -> Self::V;
     fn divf(a: Self::V, b: Self::V) -> Self::V;
+    fn over(a: Self::V) -> Self::V; // およその逆数。誤差は 0.04% まで。割り算は、ほかの掛け算を何回分も止める
     fn minf(a: Self::V, b: Self::V) -> Self::V;
     fn maxf(a: Self::V, b: Self::V) -> Self::V;
     fn sqrtf(a: Self::V) -> Self::V;
@@ -230,6 +233,17 @@ mod x86 {
     #[inline(always)]
     fn squeeze(a: __m128i, b: __m128i) -> __m128i { unsafe { _mm_packus_epi16(a, b) } }
 
+    // v のまま。ただしコンパイラには別の値に見せて、半分ずつ書く 2 つの命令を、遅い 1 つにまとめさせない
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    fn apart(mut v: __m128i) -> __m128i {
+        unsafe { core::arch::asm!("/* {} */", inout(xmm_reg) v, options(pure, nomem, nostack, preserves_flags)) };
+        v
+    }
+    #[cfg(target_arch = "x86")]
+    #[inline(always)]
+    fn apart(v: __m128i) -> __m128i { v }
+
     #[inline(always)]
     fn f(v: __m128i) -> __m128 { unsafe { _mm_castsi128_ps(v) } }
     #[inline(always)]
@@ -249,7 +263,7 @@ mod x86 {
             // 半分ずつの方が、Core 2 では _mm_storeu_si128 より速い
             unsafe {
                 _mm_storel_epi64(p.cast(), v);
-                _mm_storeh_pd(p.add(8).cast(), _mm_castsi128_pd(v));
+                _mm_storeh_pd(p.add(8).cast(), _mm_castsi128_pd(apart(v)));
             }
         }
         #[inline(always)]
@@ -342,11 +356,13 @@ mod x86 {
             low64(a, b) = _mm_unpacklo_epi64(a, b);
             up64(a, b) = _mm_unpackhi_epi64(a, b);
             slide(a, b) = if FAST { _mm_alignr_epi8::<12>(b, a) } else { _mm_or_si128(_mm_srli_si128::<12>(a), _mm_slli_si128::<4>(b)) };
+            slip(a, b) = if FAST { _mm_alignr_epi8::<4>(b, a) } else { _mm_or_si128(_mm_srli_si128::<4>(a), _mm_slli_si128::<12>(b)) };
             pack32(a, b) = _mm_packs_epi32(a, b);
             addf(a, b) = i(_mm_add_ps(f(a), f(b)));
             subf(a, b) = i(_mm_sub_ps(f(a), f(b)));
             mulf(a, b) = i(_mm_mul_ps(f(a), f(b)));
             divf(a, b) = i(_mm_div_ps(f(a), f(b)));
+            over(a) = i(_mm_rcp_ps(f(a)));
             minf(a, b) = i(_mm_min_ps(f(a), f(b)));
             maxf(a, b) = i(_mm_max_ps(f(a), f(b)));
             sqrtf(a) = i(_mm_sqrt_ps(f(a)));
@@ -368,6 +384,17 @@ mod x86 {
         fn shr32<const N: i32>(a: __m128i) -> __m128i { unsafe { _mm_srli_epi32::<N>(a) } }
         #[inline(always)]
         fn sar32<const N: i32>(a: __m128i) -> __m128i { unsafe { _mm_srai_epi32::<N>(a) } }
+        #[inline(always)]
+        fn lane<const N: usize>(a: __m128i) -> __m128i {
+            unsafe {
+                match N {
+                    0 => _mm_shuffle_epi32::<0x00>(a),
+                    1 => _mm_shuffle_epi32::<0x55>(a),
+                    2 => _mm_shuffle_epi32::<0xAA>(a),
+                    _ => _mm_shuffle_epi32::<0xFF>(a),
+                }
+            }
+        }
         #[inline(always)]
         fn signs(a: __m128i) -> u32 { unsafe { _mm_movemask_ps(f(a)) as u32 } }
 
@@ -592,12 +619,14 @@ mod arm {
             low64(a, b) = bd(vzip1q_u64(d(a), d(b)));
             up64(a, b) = bd(vzip2q_u64(d(a), d(b)));
             slide(a, b) = vextq_u8::<12>(a, b);
+            slip(a, b) = vextq_u8::<4>(a, b);
             pack16(a, b) = vcombine_u8(vqmovun_s16(hs(a)), vqmovun_s16(hs(b)));
             pack32(a, b) = bhs(vcombine_s16(vqmovn_s32(ws(a)), vqmovn_s32(ws(b))));
             addf(a, b) = bf(vaddq_f32(f(a), f(b)));
             subf(a, b) = bf(vsubq_f32(f(a), f(b)));
             mulf(a, b) = bf(vmulq_f32(f(a), f(b)));
             divf(a, b) = bf(vdivq_f32(f(a), f(b)));
+            over(a) = { let guess = vrecpeq_f32(f(a)); bf(vmulq_f32(guess, vrecpsq_f32(f(a), guess))) };
             minf(a, b) = bf(vminq_f32(f(a), f(b)));
             maxf(a, b) = bf(vmaxq_f32(f(a), f(b)));
             sqrtf(a) = bf(vsqrtq_f32(f(a)));
@@ -617,6 +646,17 @@ mod arm {
         fn shr32<const N: i32>(a: V) -> V { unsafe { bw(vshlq_u32(w(a), vdupq_n_s32(-N))) } }
         #[inline(always)]
         fn sar32<const N: i32>(a: V) -> V { unsafe { bws(vshlq_s32(ws(a), vdupq_n_s32(-N))) } }
+        #[inline(always)]
+        fn lane<const N: usize>(a: V) -> V {
+            unsafe {
+                bw(match N {
+                    0 => vdupq_laneq_u32::<0>(w(a)),
+                    1 => vdupq_laneq_u32::<1>(w(a)),
+                    2 => vdupq_laneq_u32::<2>(w(a)),
+                    _ => vdupq_laneq_u32::<3>(w(a)),
+                })
+            }
+        }
         #[inline(always)]
         fn signs(a: V) -> u32 {
             const BITS: [u32; 4] = [1, 2, 4, 8];
@@ -749,12 +789,14 @@ mod web {
             low64(a, b) = i64x2_shuffle::<0, 2>(a, b);
             up64(a, b) = i64x2_shuffle::<1, 3>(a, b);
             slide(a, b) = i32x4_shuffle::<3, 4, 5, 6>(a, b);
+            slip(a, b) = i32x4_shuffle::<1, 2, 3, 4>(a, b);
             pack16(a, b) = u8x16_narrow_i16x8(a, b);
             pack32(a, b) = i16x8_narrow_i32x4(a, b);
             addf(a, b) = f32x4_add(a, b);
             subf(a, b) = f32x4_sub(a, b);
             mulf(a, b) = f32x4_mul(a, b);
             divf(a, b) = f32x4_div(a, b);
+            over(a) = f32x4_div(f32x4_splat(1.0), a);
             minf(a, b) = f32x4_pmin(a, b);
             maxf(a, b) = f32x4_pmax(a, b);
             sqrtf(a) = f32x4_sqrt(a);
@@ -774,6 +816,15 @@ mod web {
         fn shr32<const N: i32>(a: v128) -> v128 { u32x4_shr(a, N as u32) }
         #[inline(always)]
         fn sar32<const N: i32>(a: v128) -> v128 { i32x4_shr(a, N as u32) }
+        #[inline(always)]
+        fn lane<const N: usize>(a: v128) -> v128 {
+            match N {
+                0 => i32x4_shuffle::<0, 0, 0, 0>(a, a),
+                1 => i32x4_shuffle::<1, 1, 1, 1>(a, a),
+                2 => i32x4_shuffle::<2, 2, 2, 2>(a, a),
+                _ => i32x4_shuffle::<3, 3, 3, 3>(a, a),
+            }
+        }
         #[inline(always)]
         fn signs(a: v128) -> u32 { i32x4_bitmask(a) as u32 }
 
@@ -1010,6 +1061,13 @@ mod scalar {
             from32([a[3], b[0], b[1], b[2]])
         }
         #[inline(always)]
+        fn slip(a: Bytes, b: Bytes) -> Bytes {
+            let (a, b) = (u32s(a), u32s(b));
+            from32([a[1], a[2], a[3], b[0]])
+        }
+        #[inline(always)]
+        fn lane<const N: usize>(a: Bytes) -> Bytes { from32([u32s(a)[N]; 4]) }
+        #[inline(always)]
         fn pack16(a: Bytes, b: Bytes) -> Bytes {
             let (a, b) = (u16s(a), u16s(b));
             Bytes(from_fn(|i| (if i < 8 { a[i] } else { b[i - 8] } as i16).clamp(0, 255) as u8))
@@ -1028,6 +1086,8 @@ mod scalar {
         fn mulf(a: Bytes, b: Bytes) -> Bytes { eachf(a, b, |a, b| a * b) }
         #[inline(always)]
         fn divf(a: Bytes, b: Bytes) -> Bytes { eachf(a, b, |a, b| a / b) }
+        #[inline(always)]
+        fn over(a: Bytes) -> Bytes { eachf(a, a, |a, _| 1.0 / a) }
         #[inline(always)]
         fn minf(a: Bytes, b: Bytes) -> Bytes { eachf(a, b, |a, b| if a < b { a } else { b }) }
         #[inline(always)]
@@ -1109,7 +1169,7 @@ mod tests {
                 ($($name:ident)*) => { $(out.push((stringify!($name), L::$name(a, b)));)* };
             }
             two!(and or xor without add8 adds8 subs8 max8 min8 mean8 add16 sub16 adds16 subs16 mul16 high16 highs16 mulr16 min16 max16 pairs16);
-            two!(add32 sub32 more32 same32 low8 up8 low16 up16 low32s up32s low64 up64 slide pack16 pack32);
+            two!(add32 sub32 more32 same32 low8 up8 low16 up16 low32s up32s low64 up64 slide slip pack16 pack32);
             out.push(("shl16", L::shl16::<3>(a)));
             out.push(("shr16", L::shr16::<3>(a)));
             out.push(("sar16", L::sar16::<3>(a)));
@@ -1117,6 +1177,7 @@ mod tests {
             out.push(("shr32", L::shr32::<5>(a)));
             out.push(("sar32", L::sar32::<5>(a)));
             out.push(("pick", L::pick(c, a, b)));
+            out.push(("lane", L::xor(L::xor(L::lane::<0>(a), L::lane::<1>(b)), L::xor(L::lane::<2>(c), L::lane::<3>(a)))));
             // 小数は、桁の収まる値にしてから
             let (x, y) = (L::mulf(L::small(L::sar32::<16>(a)), L::allf(0.25)), L::mulf(L::small(L::sar32::<16>(b)), L::allf(0.5)));
             for (name, v) in [("addf", L::addf(x, y)), ("subf", L::subf(x, y)), ("mulf", L::mulf(x, y)), ("minf", L::minf(x, y)), ("maxf", L::maxf(x, y)), ("moref", L::moref(x, y)), ("whole", L::whole(x))] {
@@ -1150,6 +1211,25 @@ mod tests {
                 for (one, other) in plain.iter().zip(cpu.run(Ops(values))) {
                     assert_eq!(*one, other, "{cpu:?} {values:?}");
                 }
+            }
+        }
+    }
+
+    struct Over([f32; 4]);
+
+    impl Job for Over {
+        type Out = [f32; 4];
+        #[inline(always)]
+        fn run<L: Lanes>(self) -> [f32; 4] { L::getf(L::mulf(L::over(L::setf(self.0)), L::setf(self.0))) }
+    }
+
+    #[test]
+    fn over_is_close_on_every_cpu() {
+        for cpu in Cpu::every() {
+            for step in 0..4000 {
+                let v = libm::powf(1.007, step as f32 - 2000.0);
+                let found = cpu.run(Over([v, v * 1.3, v * 1.7, v * 1.99]));
+                assert!(found.iter().all(|one| (one - 1.0).abs() < 4e-4), "{cpu:?} {v} {found:?}");
             }
         }
     }

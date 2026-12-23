@@ -21,12 +21,12 @@ pub fn decode(value: u8) -> f32 {
     v * v * v * MAX
 }
 
-// 4 つまとめて 3 乗根。ビットの並びから見当をつけ、ニュートン法を 1 回（誤差は 0.1% ほど）
+// 4 つまとめて 3 乗根の times 倍。ビットの並びから見当をつけ、ニュートン法を 1 回（誤差は 0.2% まで）
 #[inline(always)]
-pub(crate) fn cbrt<L: Lanes>(v: L::V) -> L::V {
-    let third = L::allf(1.0 / 3.0);
-    let guess = L::add32(L::whole(L::mulf(L::small(v), third)), L::all32(709_921_077));
-    L::addf(L::mulf(guess, L::allf(2.0 / 3.0)), L::divf(L::mulf(v, third), L::mulf(guess, guess)))
+pub(crate) fn cbrt<L: Lanes>(v: L::V, times: f32) -> L::V {
+    // ビットの並びを 3 で割る。上の 16 ビットだけで足りる
+    let guess = L::add32(L::high16(v, L::all32(0x5555_0000)), L::all32(709_921_077 + (1 << 15)));
+    L::addf(L::mulf(guess, L::allf(times * 2.0 / 3.0)), L::mulf(L::mulf(v, L::allf(times / 3.0)), L::over(L::mulf(guess, guess))))
 }
 
 pub fn pack(color: Vec3) -> u32 {

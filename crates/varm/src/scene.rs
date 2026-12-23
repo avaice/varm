@@ -150,7 +150,7 @@ impl Job for Half<'_> {
                     sum = L::addf(sum, L::pick(high, v, L::mulf(L::mulf(v, v), v)));
                 }
                 let mean = L::mulf(sum, L::allf(0.25));
-                let v = L::whole(L::addf(L::pick(high, mean, cbrt::<L>(mean)), L::allf(0.5)));
+                let v = L::whole(L::addf(L::pick(high, mean, cbrt::<L>(mean, 1.0)), L::allf(0.5)));
                 let v = L::pack32(v, v);
                 out.push(L::low32(L::pack16(v, v)));
             }

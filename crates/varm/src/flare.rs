@@ -56,7 +56,6 @@ impl Job for Gain<'_> {
     fn run<L: Lanes>(self) {
         let Gain { lamps, camera, half, depth, size: (wide, tall), light, gain } = self;
         assert!(depth.len() >= wide * tall && light.len() >= wide * tall * 4 && gain.len() >= wide * tall * 2);
-        let all = L::allf;
         for k in 0..wide * tall {
             let part = |i: usize, count: usize| (small(i) + 0.5) * 2.0 / small(count) - 1.0;
             let mut more = L::setf([1.0; 4]);
@@ -76,7 +75,7 @@ impl Job for Gain<'_> {
             unsafe {
                 let at = light.as_mut_ptr().add(k * 4).cast();
                 L::store(at, L::mulf(L::load(at), more));
-                let root = L::whole(L::mulf(cbrt::<L>(more), all(ONE)));
+                let root = L::whole(cbrt::<L>(more, ONE));
                 L::store8(gain.as_mut_ptr().add(k * 2).cast(), L::pack32(root, root));
             }
         }

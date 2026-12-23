@@ -159,7 +159,7 @@ impl Job for Blot<'_> {
                     let to = line.add(x).cast();
                     let old = L::load_a(to);
                     L::store_a(to, if light {
-                        L::glow(old, scaled::<L>(high, L::whole(L::mulf(cbrt::<L>(part), all(65535.0)))))
+                        L::glow(old, scaled::<L>(high, L::whole(cbrt::<L>(part, 65535.0))))
                     } else {
                         let (low, high) = wide::<L>(L::whole(L::mulf(part, all(256.0))));
                         L::mix(old, color, low, high)
@@ -212,7 +212,7 @@ impl Job for Specks<'_> {
                         let to = pixels.as_mut_ptr().add(row * stride + column).cast();
                         let old = L::load_a(to);
                         L::store_a(to, if *light {
-                            L::glow(old, scaled::<L>(high, L::whole(L::mulf(cbrt::<L>(part), all(65535.0)))))
+                            L::glow(old, scaled::<L>(high, L::whole(cbrt::<L>(part, 65535.0))))
                         } else {
                             let (low, high) = wide::<L>(L::whole(L::mulf(part, all(256.0))));
                             L::mix(old, color, low, high)
@@ -268,7 +268,7 @@ impl Job for Trail<'_> {
                         continue;
                     }
                     let to = line.add(x).cast();
-                    L::store_a(to, L::glow(L::load_a(to), scaled::<L>(high, L::whole(L::mulf(cbrt::<L>(part), all(65535.0))))));
+                    L::store_a(to, L::glow(L::load_a(to), scaled::<L>(high, L::whole(cbrt::<L>(part, 65535.0)))));
                 }
             }
         });
@@ -389,14 +389,15 @@ impl Job for Smoke<'_> {
                 // 入る所の高さとムラで、明るさと濃さを変える
                 let point = |k: fn(&Vec3) -> f32| L::addf(all(k(&center)), L::mulf(L::addf(all(k(&row)), L::mulf(over, all(k(&camera.right)))), front));
                 let (px, py, pz) = (point(|v| v.x), point(|v| v.y), point(|v| v.z));
-                let spot = |fine: f32, drift: (f32, f32)| {
-                    let u = L::addf(L::mulf(L::addf(px, L::mulf(pz, all(0.6))), all(fine)), all(age * drift.0 + 512.0));
-                    let v = L::addf(L::mulf(L::addf(py, L::mulf(pz, all(0.45))), all(fine)), all(512.0 - age * drift.1));
-                    let fixed = |v: L::V| L::and(L::whole(L::mulf(v, all(128.0))), L::all32(CLOUD as i32 * 128 - 1));
-                    unsafe { L::four(cloud.as_ptr(), cloud[CLOUD_WIDE..].as_ptr(), L::or(fixed(u), L::shl32::<16>(fixed(v))), limit, stride, order, None) }
-                };
-                let rough = L::small(L::and(spot(17.0, (2.0, 3.5)), L::all32(255)));
-                let fine = L::small(L::shr32::<8>(spot(39.0, (-3.0, 7.0))));
+                let mut spots = [zero; 2];
+                for (spot, (fine, across, up)) in spots.iter_mut().zip([(17.0, 2.0, 3.5), (39.0, -3.0, 7.0)]) {
+                    let u = L::addf(L::mulf(L::addf(px, L::mulf(pz, all(0.6))), all(fine)), all(age * across + 512.0));
+                    let v = L::addf(L::mulf(L::addf(py, L::mulf(pz, all(0.45))), all(fine)), all(512.0 - age * up));
+                    let [u, v] = [u, v].map(|v| L::and(L::whole(L::mulf(v, all(128.0))), L::all32(CLOUD as i32 * 128 - 1)));
+                    *spot = unsafe { L::four(cloud.as_ptr(), cloud[CLOUD_WIDE..].as_ptr(), L::or(u, L::shl32::<16>(v)), limit, stride, order, None) };
+                }
+                let rough = L::small(L::and(spots[0], L::all32(255)));
+                let fine = L::small(L::shr32::<8>(spots[1]));
                 let spot = L::mulf(L::addf(L::mulf(rough, all(0.68)), L::mulf(fine, all(0.32))), all(1.0 / 255.0));
                 let grain = L::addf(all(0.12), L::mulf(L::mulf(spot, spot), all(3.2)));
                 let (mut through, mut lit, mut sum) = (one, zero, all(1e-6));
@@ -423,7 +424,7 @@ impl Job for Smoke<'_> {
         let lines = haze.as_mut_ptr();
         // 上の角の列、下の角の列、その間の、今の行の値
         let [mut above, mut below, here] = [0, 1, 2].map(|i| unsafe { lines.add(i * long) });
-        line(top, below);
+        let mut next = top; // 次に求める角の列
         let (high, code) = (L::low8(zero, L::all32(paint as i32)), L::all32(code as i32));
         let color = |shade: L::V| {
             let (low, up) = wide::<L>(shade);
@@ -431,9 +432,11 @@ impl Job for Smoke<'_> {
         };
         let (first, second) = (L::setf([0.5, 1.5, 2.5, 3.5]), L::setf([4.5, 5.5, 6.5, 7.5]));
         area.rows(|y, to, depth| unsafe {
-            if (y - top) % HAZE == 0 {
+            // line を呼ぶ所は 1 つにする。2 つあると、コンパイラが別の関数に分け、CPU の新しい命令を使えなくなる
+            while next <= y - (y - top) % HAZE + HAZE {
                 core::mem::swap(&mut above, &mut below);
-                line(y + HAZE, below);
+                line(next, below);
+                next += HAZE;
             }
             let part = all((y % HAZE) as f32 / HAZE as f32 + 0.5 / HAZE as f32);
             for i in 0..count {

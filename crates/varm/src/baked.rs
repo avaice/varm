@@ -47,10 +47,23 @@ pub fn light(scene: &Scene, face: &Face, x: usize, y: usize) -> Light {
     sum.map(|v| (v >> 18).min(1 << 24) as i32)
 }
 
-// 横に skip 個おきに並ぶ点の光を、まとめて求める。start は 0 番の点の番号に skip を足したもの（0 番だけは、面の外に出てもよい）。
-// 3 方向それぞれの (赤, 緑, 青, 0) を out に並べる
+// 1 つの点の光。3 方向それぞれの (赤, 緑, 青, 0)
+#[derive(Clone, Copy)]
+#[repr(C, align(16))]
+pub(crate) struct Dot(pub [[f32; 4]; 3]);
+
+const NEAR: usize = 4; // 点の行を取っておく、横に並ぶまとまりの数
+
+// 取り出した点の行。となりの行を求めるときに、もう一度使う
+pub(crate) struct Kept {
+    marks: [[(usize, usize); 2]; NEAR], // まとまりごとに 2 行。scene.points の中の、始まりの点の番号と、点の数
+    rows: [[[Dot; BLOCK + 1]; 2]; NEAR],
+    mixed: [Dot; BLOCK + 1], // その 2 行を混ぜたもの
+}
+
+// 横に skip 個おきに並ぶ点の光を、まとめて求める。start は 0 番の点の番号に skip を足したもの（0 番だけは、面の外に出てもよい）
 #[inline(always)]
-pub(crate) fn row<L: Lanes>(scene: &Scene, face: &Face, start: usize, skip: usize, y: usize, out: &mut [[f32; 12]]) {
+pub(crate) fn row<L: Lanes>(scene: &Scene, face: &Face, start: usize, skip: usize, y: usize, kept: &mut Kept, out: &mut [Dot]) {
     let (wide, tall) = (cells(face.width), cells(face.height));
     let y = y.min(tall);
     let row = y.min(tall - 1) / BLOCK;
@@ -58,14 +71,9 @@ pub(crate) fn row<L: Lanes>(scene: &Scene, face: &Face, start: usize, skip: usiz
     let columns = wide.div_ceil(BLOCK);
     let blocks = &scene.blocks[face.light + row * columns..][..columns];
     let (mask, place) = (L::set32([511 << 18, 511 << 9, 511, 0]), L::setf([1.0 / 262144.0, 1.0 / 512.0, 1.0, 0.0]));
-    // light::expand した値の weight 倍
-    let color = |c: u32, weight: f32| {
-        let unit = f32::from_bits(((c >> 27) + 127 - 24) << 23) * weight;
-        L::mulf(L::small(L::and(L::all32(c as i32), mask)), L::mulf(place, L::allf(unit)))
-    };
     let cell = |i: usize| (start + i * skip).saturating_sub(skip).min(wide);
     let part = |v: usize, shift: u32| ((v & ((1 << shift) - 1)) << (5 - shift)) as f32 / 32.0;
-    let mut raw = [[0.0f32; 12]; BLOCK + 2]; // まとまりの中の点を、縦だけ混ぜたもの
+    let first = cell(0).min(wide - 1) / BLOCK;
     let mut i = 0;
     while i < out.len() {
         let column = cell(i).min(wide - 1) / BLOCK;
@@ -75,30 +83,48 @@ pub(crate) fn row<L: Lanes>(scene: &Scene, face: &Face, start: usize, skip: usiz
         // まとまりの右端の点までは、このまとまりから求める
         let end = (i..out.len()).find(|i| cell(*i).min(wide - 1) / BLOCK != column).unwrap_or(out.len());
         let (from, to) = ((cell(i) - left) >> shift, (((cell(end - 1) - left) >> shift) + 1).min(count - 1));
+        let (marks, rows) = (&mut kept.marks[(column - first) % NEAR], &mut kept.rows[(column - first) % NEAR]);
         let fy = part(y, shift);
-        let above = &scene.points[((block >> 3) as usize + (y >> shift) * count) * 3..][..count * 3];
-        let below = if fy > 0.0 { &scene.points[((block >> 3) as usize + ((y >> shift) + 1) * count) * 3..][..count * 3] } else { above };
-        for k in from..=to {
-            for way in 0..3 {
-                let mut v = color(above[k * 3 + way], 1.0 - fy);
-                if fy > 0.0 {
-                    v = L::addf(v, color(below[k * 3 + way], fy));
-                }
-                unsafe { L::store(raw[k][way * 4..][..4].as_mut_ptr().cast(), v) };
+        // 上下の点の行を取り出す
+        let at = |row: usize| ((block >> 3) as usize + row * count + from, to + 1 - from);
+        let wants = [at(y >> shift), at((y >> shift) + (fy > 0.0) as usize)];
+        let mut slots = [0; 2];
+        for k in 0..2 {
+            if let Some(found) = marks.iter().position(|mark| *mark == wants[k]) {
+                slots[k] = found;
+                continue;
             }
+            slots[k] = (marks[0] == wants[1 - k]) as usize;
+            marks[slots[k]] = wants[k];
+            for (from, to) in scene.points[wants[k].0 * 3..][..wants[k].1 * 3].chunks_exact(3).zip(&mut rows[slots[k]]) {
+                // 3 方向の色を、light::expand した値にする
+                let colors = unsafe { L::low64(L::load8(from.as_ptr().cast()), L::set32([from[2] as i32, 0, 0, 0])) };
+                let units = L::shl32::<23>(L::add32(L::shr32::<27>(colors), L::all32(127 - 24)));
+                let ways = [(L::lane::<0>(colors), L::lane::<0>(units)), (L::lane::<1>(colors), L::lane::<1>(units)), (L::lane::<2>(colors), L::lane::<2>(units))];
+                for (to, (color, unit)) in to.0.iter_mut().zip(ways) {
+                    unsafe { L::store_a(to.as_mut_ptr().cast(), L::mulf(L::small(L::and(color, mask)), L::mulf(place, unit))) };
+                }
+            }
+        }
+        // 縦に混ぜてから、横に混ぜる
+        let load = |dot: &Dot, way: usize| unsafe { L::load_a(dot.0[way].as_ptr().cast()) };
+        let mut line = &rows[slots[0]];
+        if fy > 0.0 {
+            for ((above, below), to) in rows[slots[0]].iter().zip(&rows[slots[1]]).zip(&mut kept.mixed).take(to + 1 - from) {
+                for way in 0..3 {
+                    let (a, b) = (load(above, way), load(below, way));
+                    unsafe { L::store_a(to.0[way].as_mut_ptr().cast(), L::addf(a, L::mulf(L::subf(b, a), L::allf(fy)))) };
+                }
+            }
+            line = &kept.mixed;
         }
         for (i, out) in (i..end).zip(&mut out[i..end]) {
             let x = cell(i) - left;
-            let fx = part(x, shift);
-            let (a, b) = (&raw[x >> shift], &raw[(x >> shift) + 1]);
+            let at = (x >> shift) - from;
+            let fx = L::allf(part(x, shift));
             for way in 0..3 {
-                unsafe {
-                    let mut v = L::load(a[way * 4..][..4].as_ptr().cast());
-                    if fx > 0.0 {
-                        v = L::addf(v, L::mulf(L::subf(L::load(b[way * 4..][..4].as_ptr().cast()), v), L::allf(fx)));
-                    }
-                    L::store(out[way * 4..][..4].as_mut_ptr().cast(), v);
-                }
+                let (a, b) = (load(&line[at], way), load(&line[(at + 1).min(to - from)], way));
+                unsafe { L::store_a(out.0[way].as_mut_ptr().cast(), L::addf(a, L::mulf(L::subf(b, a), fx))) };
             }
         }
         i = end;

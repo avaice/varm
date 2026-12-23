@@ -378,6 +378,7 @@ struct Leaf<L: Lanes> {
     spot: u32,  // 段と、その中の縦横の番号
     face: u32,  // 面の番号。まだ作っていなくて粗い段で代わりをしていれば、その差の 65536 倍を足したもの
     up: u32,    // 粗い段との差
+    lacking: usize, // 粗い段で代わりをしているときの、本当のページの番号（Store::lacked）
     corner: (i32, i32), // 左上の、up を掛けた後の位置
     above: *const u32,
     below: *const u32,
@@ -410,7 +411,7 @@ impl<'a, L: Lanes, const SMOOTH: bool> Brush<'a, L, SMOOTH> {
     #[inline(always)]
     fn new(store: &'a Store) -> Self {
         let none = core::ptr::null();
-        let leaves = core::array::from_fn(|_| Leaf { spot: !0, face: !0, up: 0, corner: (0, 0), above: none, below: none, wide: 0, start: L::zero(), limit: L::zero(), stride: L::zero() });
+        let leaves = core::array::from_fn(|_| Leaf { spot: !0, face: !0, up: 0, lacking: 0, corner: (0, 0), above: none, below: none, wide: 0, start: L::zero(), limit: L::zero(), stride: L::zero() });
         Brush { store, order: L::order(), leaves }
     }
 
@@ -554,6 +555,9 @@ impl<'a, L: Lanes, const SMOOTH: bool> Brush<'a, L, SMOOTH> {
             }
             let leaf = &self.leaves[slot];
             let up = leaf.up;
+            if up > 0 {
+                self.store.lacked(leaf.lacking, count as usize);
+            }
             let inside = Walk { u: (walk.u >> up) - leaf.corner.0, v: (walk.v >> up) - leaf.corner.1, du: walk.du >> up, dv: walk.dv >> up, ..walk };
             let back = x % 4;
             let round = if SMOOTH { 1 << (SUB - 8) } else { 1 << (SUB - 1) };
@@ -582,7 +586,7 @@ impl<'a, L: Lanes, const SMOOTH: bool> Brush<'a, L, SMOOTH> {
     #[inline(never)]
     fn leaf(&self, spot: u32, face: usize) -> Leaf<L> {
         let (level, column, row) = (spot >> 28, (spot & 0x3FFF) as i32, (spot >> 14 & 0x3FFF) as i32);
-        let (page, up) = self.store.find(&self.store.sheets[face], level as usize, column, row);
+        let (page, up, lacking) = self.store.find(&self.store.sheets[face], level as usize, column as usize, row as usize);
         let (width, height) = (page.width as i32 + 2, page.height as i32 + 2);
         assert!(page.pixels.len() >= (width * height) as usize);
         // ページの画素 0 は、余分の 1 画素。その分と、点の真ん中の半画素をずらす
@@ -592,6 +596,7 @@ impl<'a, L: Lanes, const SMOOTH: bool> Brush<'a, L, SMOOTH> {
             spot,
             face: face as u32 | up << 16,
             up,
+            lacking,
             corner,
             above: page.pixels.as_ptr(),
             below: page.pixels[width as usize..].as_ptr(),

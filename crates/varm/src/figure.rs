@@ -339,7 +339,7 @@ impl Job for Throw<'_> {
         let base = [base.x, base.y, base.z].map(all);
         let ways = ways.map(|way| [way.x, way.y, way.z].map(all));
         let (soft, hard) = ([soft.z, soft.y, soft.x].map(all), [hard.z, hard.y, hard.x].map(all));
-        let top = all(255.0 * 128.0 * CALM);
+        let most = 255.0 * 128.0 * CALM;
         let piece = L::all32(piece as i32);
         // 模様の 255 に掛けて、ちょうど番号になる値。赤の上の 16 ビットに入れる
         let code = L::all32(((code * 257 / 2) << 16) as i32);
@@ -379,7 +379,7 @@ impl Job for Throw<'_> {
                 let light = L::addf(L::mulf(soft[k], above), L::mulf(hard[k], lit));
                 let light = L::addf(L::mulf(paint, light), L::mulf(hard[k], gloss));
                 k += 1;
-                L::whole(L::mulf(L::minf(cbrt::<L>(L::mulf(light, shade)), one), top))
+                L::whole(L::minf(cbrt::<L>(L::mulf(light, shade), most), all(most)))
             });
             let uv = |v: &[u16; 4], wide: f32| unsafe {
                 let v = L::small(L::low16(L::load8(v.as_ptr().cast()), zero));
