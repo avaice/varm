@@ -51,8 +51,11 @@
 [東京メトロのサインシステム改正事例](https://www.tokyometro.jp/corporate/newsletter/metroNews20150317_54.pdf)、
 [駅構内の観光キャンペーン掲出写真](https://dentsu-ho.com/articles/7509)を参照。
 既存の行先・番線・色を保ち、駅名、発車標、運賃表と観光ポスターの文字組みを分けた。
-広告はこの駅用のオリジナルイラストで、実在の写真やロゴは使用していない。
+広告はこの駅用のオリジナルの絵で、実在の写真やロゴは使用していない。
 
-通常のベイクは同梱 PNG のみで動く。案内板を再生成する場合は Pillow と Noto CJK の
+店の看板（灯りの入ったアクリルの箱、木の板に彫った字、金属の切り文字）と観光ポスターは、
+実物の作りに合わせて [../textures/kanban.py](../textures/kanban.py) で描く。`.glow.png` の白い所が、マップの中で光る。
+
+通常のベイクは同梱の絵のみで動く。案内板を再生成する場合は Pillow と Noto CJK の
 TTC（日本語が先頭のもの）を用意し、フォントのディレクトリを STATION_FONTS で指定して
 `python3 crates/tools/textures/station_v3.py` を実行する。
