@@ -156,19 +156,36 @@ def snow():
     save(Image.fromarray(np.clip(snow_color(20), 0, 255).astype(np.uint8)), "xm_snow")
 
 
-# 板ぶきの屋根に積もった雪。1 枚が 2.56 m
+# 板ぶきの屋根に積もった雪。1 枚が 2.56 m で、板は 8 段。雪は板の重なりの段なりに波打ち、所々で段の下の端から滑り落ちて、板がのぞく
 def roof():
-    picture = tiled("xm_hut_roof")
-    rise = 0.8 * noise(120, 31) + 0.55 * noise(44, 32) + 0.25 * noise(14, 33) + 0.06 * noise(4, 34)
-    seams = (picture.mean(axis=2) - picture.mean()) / 60      # 板の重なりの段には、雪が残りにくい
-    cover = step(-1.12, -0.90, rise + 0.10 * seams)
-    thin = step(-1.55, -0.95, rise) * 0.45                    # 解けかけた雪のふち
-    shadow = np.clip(np.roll(soft(cover, 4), 6, 0) - cover, 0, 1)
-    picture = blend(picture, (24, 20, 24), shadow * 0.7)
-    picture = blend(picture, (196, 204, 216), thin)
-    edge = np.clip(soft(cover, 5) * 1.0, 0, 1)
-    color = snow_color(40) * (0.86 + 0.14 * edge)[..., None]  # ふちは丸く落ちて、少し暗い
-    picture = picture + (color - picture) * cover[..., None]
+    rows = 8
+    tall = SIDE / rows
+    ys, xs = np.mgrid[0:SIDE, 0:SIDE].astype(float)
+    # 横に長いむら。段ごとに違う
+    def along(size, seed):
+        grain = np.random.default_rng(seed).normal(size=(rows, SIDE))
+        lines = np.fft.ifft(np.fft.fft(grain) * np.exp(-(np.fft.fftfreq(SIDE) * size) ** 2 * 6)).real
+        lines = (lines - lines.mean(axis=1, keepdims=True)) / lines.std()
+        return lines[(ys // tall).astype(int) % rows, xs.astype(int)]
+    ys = ys + 5.0 * noise(90, 35) + 3.0 * noise(26, 36)
+    v = ys / tall % 1                                         # 段の中の高さ。0 は上の板の陰、1 は下の端
+    boards = tiled("xm_hut_roof") * (0.70 + 0.30 * step(0.0, 0.22, v))[..., None]
+    slid = 0.70 * along(90, 31) + 0.55 * along(30, 32) + 0.16 * noise(14, 33)
+    bare = np.clip((slid - 0.80) * 0.17, 0, 0.30)              # 下の端から、板が見えている割合
+    cover = 1 - step(-0.05, 0.05, v - (1 - bare)) * step(0.02, 0.10, bare)
+    cover = np.maximum(cover, 1 - step(0.0, 0.03, 1 - v) * step(0.0, 0.05, bare))
+    rise = 1.1 * noise(210, 40) + 0.55 * noise(70, 41) + 0.16 * noise(22, 46)
+    deep = 0.25 + 0.75 * step(-1.1, 1.0, along(80, 45) + 0.3 * noise(40, 47))      # 雪の厚い所では、段が埋まって見えない
+    swell = 5.5 * deep * step(0.0, 0.70, v) * (1 - step(0.72, 1.0, v)) + 5.0 * rise    # 段の下の端で、丸くふくらむ
+    slope = np.roll(swell, 5, 0) - np.roll(swell, -5, 0)
+    light = np.clip(0.94 - 0.028 * slope + 0.012 * noise(9, 42), 0.70, 1.03)
+    color = np.stack([light * 232, light * 238 + 1, light * 246 + 4], axis=2) + ((noise(1.6, 43) > 3.1) * 14)[..., None]
+    thick = np.clip(soft(cover, 6), 0, 1)
+    shadow = np.clip(np.roll(soft(cover, 4), 7, 0) - cover, 0, 1)
+    picture = blend(boards, (24, 20, 24), shadow * 0.75)
+    picture = blend(picture, (200, 208, 220), np.clip(noise(26, 44) * 0.25 - 0.05, 0, 0.35))      # 板に残る粉雪
+    color = color * (0.80 + 0.20 * step(0.5, 0.95, thick))[..., None]              # ふちは丸く落ちて、少し暗い
+    picture = picture + (color - picture) * np.clip(soft(cover, 0.8), 0, 1)[..., None]
     save(Image.fromarray(np.clip(picture, 0, 255).astype(np.uint8)), "xm_snow_roof")
 
 

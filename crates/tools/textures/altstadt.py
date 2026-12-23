@@ -153,9 +153,10 @@ def copper():
     picture = mix(picture, (62, 96, 86), (1 - step_line) * 0.7)
     height = seam * 7 + step(0.0, 0.05, lap) * -1.0 + noise(shape, 50, 26) * 0.8
     picture *= lit(height, 0.8, 5)[..., None]
-    rise = noise(shape, (60, 130), 27) + 0.4 * noise(shape, 16, 28) + 1.0 * step(0.36, 0.48, u) + 0.7 * step(0.2, 0.0, lap)
-    cover = step(1.25, 1.55, rise)
-    picture = mix(picture, snow_color(shape, 70), cover * 0.95)
+    # 雪は、継ぎ目の立ち上がりの脇と、板の重なりの上にだけ、細く残る
+    held = np.maximum(step(0.33, 0.47, u) * 1.05, step(0.13, 0.0, lap) * 0.95)
+    cover = step(1.55, 1.85, held + 0.42 * noise(shape, (30, 120), 27) + 0.14 * noise(shape, 12, 28) + 0.35)
+    picture = mix(picture, snow_color(shape, 70), cover * 0.92)
     save(picture, "xm_copper", (512, 512))
 
 

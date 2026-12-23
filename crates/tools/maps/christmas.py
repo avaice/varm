@@ -102,7 +102,8 @@ def hip(x, z, rise, y=H, material="xm_roof_tile"):
 def shed(x, z, rise, toward, y=H, material="xm_roof_tile"):
     lo, hi = x if toward[1] == "x" else z
     along = z if toward[1] == "x" else x
-    low, high = (lo - OVER, hi) if toward[0] == "+" else (hi + OVER, lo)
+    along = (along[0] - 0.02, along[1] + 0.02)      # 壁と同じ平面に並ばないように、少しだけ出す
+    low, high = (lo - OVER, hi + 0.02) if toward[0] == "+" else (hi + OVER, lo - 0.02)
     beam(material, [(low, y - 0.05), (low, y - 0.05 + EDGE), (high, y + rise), (high, y - 0.05)], along, "z" if toward[1] == "x" else "x")
 
 
@@ -111,7 +112,7 @@ def gable(material, x, z, rise, front, y=H):
     (x0, x1), mid = x, (x[0] + x[1]) / 2
     beam(material, [(x0, y), (x1, y), (mid, y + rise)], z, "z")
     slope = rise / (mid - x0)
-    along = (z[0] - 0.45, z[1]) if front == "-z" else (z[0], z[1] + 0.45)
+    along = (z[0] - 0.45, z[1] + 0.02) if front == "-z" else (z[0] - 0.02, z[1] + 0.45)
     for side in (-1, 1):
         edge = mid + side * (mid - x0 + OVER)
         low = y - OVER * slope
@@ -153,6 +154,16 @@ def snowed(x, z, y, thick=0.09, out=0.05):
     m.box("xm_snow", (x[0] - out, x[1] + out), (y, y + thick), (z[0] - out, z[1] + out))
 
 
+# 平らな屋根。板を外へ出し、その上に雪を載せる。sides の側の軒に、小さな電球を並べる
+def lidded(x, z, y, sides, power=0.2, gap=0.4):
+    m.box("xm_hut_wood", (x[0] - 0.14, x[1] + 0.14), (y, y + 0.07), (z[0] - 0.14, z[1] + 0.14))
+    snowed(x, z, y + 0.07, 0.12, 0.09)
+    (x0, x1), (z0, z1), low = (x[0] - 0.09, x[1] + 0.09), (z[0] - 0.09, z[1] + 0.09), y - 0.03
+    for side, ends in (("s", ((x0, z0), (x1, z0))), ("n", ((x0, z1), (x1, z1))), ("w", ((x0, z0), (x0, z1))), ("e", ((x1, z0), (x1, z1)))):
+        if side in sides:
+            m.string([(x, low, z) for x, z in ends], [WHITE], gap=gap, radius=0.018, power=power, wink=0.25)
+
+
 # 売り場の絵を、列をまたいで順に使う
 stalls = [0]
 
@@ -162,7 +173,8 @@ stalls = [0]
 EAVE, RIDGE, EAVES_OUT = 2.25, 2.95, 0.9
 
 
-def huts(x, z, front, width=3.0):
+# rear は、裏の壁に付ける扉の、列の中の場所（0〜1）。裏が見える列では、裏の軒にも弱い電球を並べる
+def huts(x, z, front, width=3.0, rear=()):
     along_x = front[1] == "z"
     (a0, a1), (c0, c1) = (x, z) if along_x else (z, x)
     out = 1 if front[0] == "+" else -1
@@ -197,9 +209,18 @@ def huts(x, z, front, width=3.0):
     put("xm_hut_wood", (a0 - 0.08, a1 + 0.08), (r0 + out * 0.02, r1 - out * 0.02), (EAVE - 0.07, EAVE))
     put("xm_snow_roof", (a0 - 0.1, a1 + 0.1), (r0, mid), (EAVE, RIDGE), "ramp", up0)
     put("xm_snow_roof", (a0 - 0.1, a1 + 0.1), (mid, r1), (EAVE, RIDGE), "ramp", up1)
+    # 妻の板。屋根より少し小さくして、まわりに雪の厚みを見せる
+    for end, past in ((a0 - 0.1, a0 - 0.125), (a1 + 0.1, a1 + 0.125)):
+        beam("xm_hut_wood", [(r0 + out * 0.32, EAVE), (r1 - out * 0.32, EAVE), (mid, RIDGE - 0.09)], (end, past), "x" if along_x else "z")
     # 庇の先に並ぶ、小さな電球。カウンターと通路を照らす
     ends = [(along, EAVE - 0.03, r1 + out * 0.025) for along in (a0 - 0.08, a1 + 0.08)]
     m.string([p if along_x else p[::-1] for p in ends], [WHITE], gap=0.2, radius=0.018, power=0.42, wink=0.25)
+    if rear:
+        ends = [(along, EAVE - 0.1, r0 + out * 0.03) for along in (a0 - 0.08, a1 + 0.08)]
+        m.string([p if along_x else p[::-1] for p in ends], [WHITE], gap=0.4, radius=0.018, power=0.2, wink=0.25)
+    for part in rear:
+        at = (a0 + (a1 - a0) * part, 1.05, back - out * 0.06)
+        m.sign("xm_door_2", at if along_x else at[::-1], 1.15, 2.1, ("-" if out > 0 else "+") + front[1], thick=0.04, frame="xm_hut_wood", back=0.01)
 
 
 # ---- 空間 ----
@@ -245,7 +266,7 @@ hip((32, 44), (-4, 50), 5.8)
 shed((-44, -38), (14.4, 50), 5.0, "-x")
 hip((-32, -28), (22, 42), 2.7)
 shed((-44, 32), (50, 56), 5.0, "+z")
-hip((20.4, 31.6), (42, 49.6), 3.4)
+hip((20.38, 31.6), (42, 49.6), 3.4)
 for x in (-40, -28.8, -16):
     dormer((x, H + 0.55, -38.6), "+z")
 for x in (16, 28.8, 38.4):
@@ -304,7 +325,7 @@ m.note("教会", -16, 32)
 m.stairs("xm_sandstone", (-22, -10), (0, 0.8), (18.5, 20.5), "+z", 4)
 m.box("xm_sandstone", (-22, -10), (0, 0.8), (20.5, 22))
 for x in (-19.35, -12.65):                                          # 扉の両わきの灯り
-    m.box("xm_steel", (x - 0.14, x + 0.14), (3.9, 4.4), (21.56, 21.98))
+    m.box("xm_steel", (x - 0.14, x + 0.14), (3.9, 4.4), (21.55, 21.98))
     m.lamp((x, 3.86, 21.72), (0.24, 0.24), (70, 48, 26))
 # 正面と塔を下から照らす灯り。控え壁の上に置く
 for x, tx, ty in ((-23.0, -25.0, 17), (-9.0, -7.0, 17), (-22.3, -17.6, 14), (-9.7, -14.4, 14)):
@@ -360,8 +381,8 @@ huts((-10, -3), (-20, -17.3), "-z")
 huts((3, 10), (-20, -17.3), "-z")
 huts((16, 32), (-20, -17.3), "-z")
 # 西と東の端の列。建物とのあいだ（幅 6 m）が路地からの裏道になる
-huts((-26, -23.3), (-17.3, 10.5), "+x")
-huts((23.3, 26), (-17.3, 11.4), "-x")      # 北の端はツリーの囲いに付ける
+huts((-26, -23.3), (-17.3, 10.5), "+x", rear=(0.36, 0.80))
+huts((23.3, 26), (-17.3, 11.4), "-x", rear=(0.34, 0.78))      # 北の端はツリーの囲いに付ける
 # 西と東の島（背中合わせの 2 列）
 # 島の真ん中（z -4..1）を空け、グリューワインの広場から西と東の通路へ抜けられるようにする
 # 北の島の通路側は短くし、通路の出口の角を手前から確かめられるようにする
@@ -371,11 +392,11 @@ for z0, z1 in ((-12.4, -4), (1, 7.5)):
     huts((12, 14.7), (z0, z1), "-x")
     huts((14.7, 17.4), (z0, z1), "+x")
 # グリューワインの広場の北の角をふさぎ、A と B の前へは西と東の通路から入るようにする
-huts((-12.5, -7), (4.8, 7.5), "-z")
-huts((7, 12.5), (4.8, 7.5), "-z")
+huts((-12.5, -7), (4.8, 7.5), "-z", rear=(0.3,))
+huts((7, 12.5), (4.8, 7.5), "-z", rear=(0.7,))
 # 通路の途中をふさぐ短い列（南の通路を 3 つに分ける）
-huts((-12, -9.3), (-17.3, -11), "-x")
-huts((9.3, 12), (-17.3, -11), "+x")
+huts((-12, -9.3), (-17.3, -11), "-x", rear=(0.5,))
+huts((9.3, 12), (-17.3, -11), "+x", rear=(0.5,))
 # 中央
 # グリューワインの屋台。八角形で、まわりをカウンターが囲む
 GX, GZ = 0, -9.5
@@ -389,7 +410,7 @@ for i in range(8):                                                  # 八角形�
     points = [(corner(side, deep)[0], y, corner(side, deep)[1]) for deep in (-0.02, 0.02) for side, y in ((-1, 1.12), (1, 1.12), (1, 2.38), (-1, 2.38))]
     m.convex(f"xm_stall_{(5, 2)[i % 2]}", points, [(0, 1, 2, 3), (4, 5, 6, 7), (0, 1, 5, 4), (1, 2, 6, 5), (2, 3, 7, 6), (3, 0, 4, 7)])
 m.cylinder("xm_counter", (GX, 0, GZ), (GX, 1.1, GZ), 3.6, 8)       # カウンター
-m.cylinder("xm_hut_roof", (GX, 2.4, GZ), (GX, 2.5, GZ), 4.2, 8)     # 屋根の庇
+m.cylinder("xm_hut_wood", (GX, 2.4, GZ), (GX, 2.5, GZ), 4.2, 8)     # 屋根の庇と、板張りの天井
 m.cone("xm_snow_roof", (GX, 2.5, GZ), (GX, 4.3, GZ), 4.2, sides=8)   # 屋根の上
 rim = lambda r, y, sides, turn=0.0: [(r * math.cos((i + turn) * math.tau / sides), y, r * math.sin((i + turn) * math.tau / sides)) for i in range(sides + 1)]
 m.string([(GX + x, y, GZ + z) for x, y, z in rim(4.24, 2.38, 8)], [WHITE], gap=0.2, radius=0.02, power=0.42, wink=0.25)
@@ -490,8 +511,8 @@ m.note("回転木馬", cx, cz - 6)
 # 東西の裏道の路地の口より南（6×7 m の行き止まり）は、屋台の物置でふさぐ
 for x in ((25.95, 32.05), (-32.05, -25.95)):
     m.box("xm_hut_wood", x, (0, 2.6), (-17.35, -10.05))
-    m.box("xm_hut_wood", (x[0] - 0.1, x[1] + 0.1), (2.6, 2.68), (-17.4, -9.75))
-    snowed(x, (-17.35, -9.75), 2.68, 0.14, 0.12)
+    m.box("xm_hut_wood", (x[0] - 0.1, x[1] + 0.1), (2.6, 2.68), (-17.42, -9.6))
+    snowed(x, (-17.35, -9.75), 2.68, 0.14, 0.08)
     m.sign("xm_door_2", (sum(x) / 2, 1.2, -9.99), 1.35, 2.4, "+z", thick=0.04, frame="xm_hut_wood", back=0.01)
     m.string([(x[0] + 0.1, 2.56, -9.72), (x[1] - 0.1, 2.56, -9.72)], [WHITE], gap=0.2, radius=0.018, power=0.42, wink=0.25)
 # 東西の裏道の途中の、壁に付けた荷の山
@@ -540,8 +561,9 @@ m.box("xm_hut_wood", (-18, -12), (0, 2.2), (-34.6, -31.1))
 # 東：トイレの車と、電車の北に寄せたキッチンカー
 m.box("xm_hut_wood", (18, 21), (0, 2.9), (-29.5, -19.9))         # 列のカウンターに付ける。電車の端とは 3 m 空ける
 m.box("xm_hut_wood", (25, 27.5), (0, 2.9), (-35.4, -27.0))
-for x, z, y in (((-24, -20), (-28.9, -23.6), 2.9), ((-20, -16.5), (-26.2, -19.9), 2.9), ((9.6, 12.2), (-26, -23), 2.9), ((-27, -22), (-37.95, -33.8), 2.9), ((-18, -12), (-34.6, -31.25), 2.2), ((18, 21), (-29.5, -19.9), 2.9), ((25, 27.5), (-35.4, -27.0), 2.9)):
-    snowed(x, z, y, 0.12, 0.08)
+for x, z, y, sides in (((-24, -20.15), (-28.6, -23.6), 2.9, "wn"), ((-20, -16.5), (-26.2, -19.9), 2.9, "wes"), ((9.6, 12.2), (-26, -23), 2.9, "wesn"), ((-27, -22), (-37.85, -33.8), 2.9, "wen"),
+                       ((-18, -12), (-34.6, -31.35), 2.2, "wes"), ((18, 21), (-29.5, -19.9), 2.9, "wes"), ((25, 27.5), (-35.35, -27.0), 2.9, "wen")):
+    lidded(x, z, y, sides)
 # 売店の、灯りのともる売り場
 for kind, at, facing in ((1, (10.9, 1.62, -26.05), "-z"), (3, (-24.5, 1.62, -33.75), "+z"), (5, (24.95, 1.62, -31.2), "-x"), (0, (-20.6, 1.62, -23.55), "+z"), (2, (-15, 1.5, -34.65), "-z")):
     m.sign(f"xm_stall_{kind}", at, 2.4, 1.2, facing, thick=0.04, frame="xm_hut_wood", back=0.01)
@@ -604,14 +626,17 @@ for fx, fz in ((-26.62, 4.8), (26.62, 2.3), (22.28, -16.68)):
 # 教会の控え壁（階段の両わき）
 m.box("xm_sandstone", (-23.4, -22), (0, 8), (20.5, 22))
 m.box("xm_sandstone", (-10, -6.9), (0, 8), (20.5, 22))
-# 裏の通りの配達の車
-for x, z, facing in (((-24, -19), (41.95, 45.8), "+z"), ((-14, -9), (45.4, 49.6), "-z"), ((8, 14), (41.95, 45.4), "+z")):      # 市の道具をしまう小屋
+# 裏の通りの、市の道具をしまう小屋
+for x, z, facing in (((-24, -19), (41.95, 45.8), "+z"), ((-14, -9), (45.4, 49.6), "-z"), ((8, 14), (41.95, 45.4), "+z")):
     m.box("xm_hut_wood", x, (0, 2.6), z)
     beam("xm_snow_roof", [(z[0] - 0.2, 2.56), (z[0] - 0.2, 2.68), (sum(z) / 2, 3.7), (z[1] + 0.2, 2.68), (z[1] + 0.2, 2.56)], (x[0] - 0.2, x[1] + 0.2), "x")
     line, out = (z[1], 1) if facing == "+z" else (z[0], -1)
     m.sign("xm_door_2", (sum(x) / 2 - 1.0, 1.15, line + out * 0.06), 1.3, 2.3, facing, thick=0.04, frame="xm_hut_wood", back=0.01)
     m.sign("xm_dormer", (sum(x) / 2 + 1.1, 1.5, line + out * 0.06), 1.0, 1.2, facing, thick=0.04, frame="xm_hut_wood", back=0.01)
-    m.string([(x[0] - 0.1, 2.5, line + out * 0.24), (x[1] + 0.1, 2.5, line + out * 0.24)], [WHITE], gap=0.2, radius=0.018, power=0.3, wink=0.25)
+    m.box("xm_hut_wood", (x[0] - 0.22, x[1] + 0.22), (2.5, 2.555), (z[0] - 0.19, z[1] + 0.19))      # 軒の天井と、軒先の板
+    for edge, far in ((z[0] - 0.2, z[0] - 0.23), (z[1] + 0.2, z[1] + 0.23)):
+        m.box("xm_hut_wood", (x[0] - 0.22, x[1] + 0.22), (2.48, 2.67), tuple(sorted((edge, far))))
+    m.string([(x[0] - 0.1, 2.44, line + out * 0.14), (x[1] + 0.1, 2.44, line + out * 0.14)], [WHITE], gap=0.2, radius=0.018, power=0.3, wink=0.25)
 # 家の扉
 for kind, x, z, facing in ((0, -5, -44.8, "+x"), (1, 5, -41.6, "-x"), (2, 0, -52, "+z"), (0, -9.6, -38, "+z"), (2, -35.2, -38, "+z"), (0, 9.6, -38, "+z"),
                            (2, -44, -16, "+x"), (0, -36, -12.8, "-x"), (1, 44, -12.8, "-x"), (2, 36, -19.2, "+x"),
