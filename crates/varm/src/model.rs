@@ -51,12 +51,18 @@ impl Atlas {
         Some(Atlas { width, height, levels, encoded })
     }
 
-    // 描くための絵。途中から読める JPEG は大きいので、使うときまで読まずに持つ
-    fn lazy(encoded: &[u8]) -> Option<Atlas> {
+    // 描くための絵。途中から読める JPEG は大きいので、使うときまで読まずに持つ。small なら、それは使わず、ほかの大きい絵も半分の大きさで持つ
+    fn lazy(encoded: &[u8], small: bool) -> Option<Atlas> {
         match Strips::new(encoded) {
-            Some(Strips { width, height, .. }) => Some(Atlas { width, height, levels: Vec::new(), encoded: encoded.to_vec() }),
+            Some(Strips { width, height, .. }) => Some(Atlas { width, height, levels: Vec::new(), encoded: if small { Vec::new() } else { encoded.to_vec() } }),
             // 描くだけなら、読んだ後の JPEG は要らない（書き出すのは、cast ファイルから作るときだけ）
-            None => Atlas::read(encoded.to_vec()).map(|atlas| Atlas { encoded: Vec::new(), ..atlas }),
+            None => Atlas::read(encoded.to_vec()).map(|mut atlas| {
+                if small && atlas.width == atlas.height && atlas.width > 256 {
+                    atlas.levels.remove(0);
+                    (atlas.width, atlas.height) = (atlas.width / 2, atlas.height / 2);
+                }
+                Atlas { encoded: Vec::new(), ..atlas }
+            }),
         }
     }
 }
@@ -253,9 +259,18 @@ pub struct Models(pub Vec<Part>);
 
 impl Models {
     pub fn read(data: &[u8]) -> Option<Models> {
+        Models::all(data, false)
+    }
+
+    // 使えるメモリが 256MiB しかない機械のために、人物の絵を小さくして持つ
+    pub fn small(data: &[u8]) -> Option<Models> {
+        Models::all(data, true)
+    }
+
+    fn all(data: &[u8], small: bool) -> Option<Models> {
         let count = u32::from_le_bytes(data.get(4..8)?.try_into().ok()?) as usize;
         match count {
-            COUNT | PAINTED_COUNT | TABLE_COUNT => Models::parts(data, count),
+            COUNT | PAINTED_COUNT | TABLE_COUNT => Models::sized(data, count, small),
             _ => None,
         }
     }
@@ -268,6 +283,10 @@ impl Models {
 
     // 部品が count 個の Models（兵士のほかの形にも使う）
     pub fn parts(data: &[u8], count: usize) -> Option<Models> {
+        Models::sized(data, count, false)
+    }
+
+    fn sized(data: &[u8], count: usize, small: bool) -> Option<Models> {
         fn bytes<'a>(data: &mut &'a [u8], len: usize) -> Option<&'a [u8]> {
             let (head, rest) = data.split_at_checked(len)?;
             *data = rest;
@@ -281,7 +300,7 @@ impl Models {
         if word(&mut data)? != count { return None; }
         let atlases = (0..word(&mut data)?).map(|_| {
             let len = word(&mut data)?;
-            Atlas::lazy(bytes(&mut data, len)?).map(Arc::new)
+            Atlas::lazy(bytes(&mut data, len)?, small).map(Arc::new)
         }).collect::<Option<Vec<_>>>()?;
         let mesh = |data: &mut &[u8]| {
             let (corners, faces, atlas) = (word(data)?, word(data)?, word(data)?);
