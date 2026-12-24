@@ -33,6 +33,6 @@ jobs:
         run: |
           for arch in x86_64 x86; do
             kpkg="varm_${TAG#v}_$arch.kpkg"
-            mv "build/kingy/$arch/bomb.kpkg" "$kpkg"
+            mv "build/kingy/$arch/varm.kpkg" "$kpkg"
             gh release upload "$TAG" "$kpkg" --clobber --repo "$GITHUB_REPOSITORY"
           done
