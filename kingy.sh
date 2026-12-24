@@ -18,14 +18,14 @@ cargo install --quiet --git https://github.com/avaice/kingy --rev "$rev" --root 
 out="build/kingy/$arch"
 mkdir -p "$out"
 stage=$(mktemp -d "$out/.package.XXXXXXXX")
-mkdir "$stage/bomb"
+mkdir "$stage/varm"
 (cd platforms/kingy && ../../build/kingy-sdk/bin/kingy-sdk build --arch "$arch" --out "../../$stage" >/dev/null)
 for name in "${maps[@]}"; do
-    cp "build/fps/$name.bin" "$stage/bomb/$name.map"
-    cp "build/fps/$name.wire" "$stage/bomb/"
+    cp "build/fps/$name.bin" "$stage/varm/$name.map"
+    cp "build/fps/$name.wire" "$stage/varm/"
 done
-cp build/fps/{models.bin,opening.bin,loading.pcm,loading-christmas.pcm} "$stage/bomb/"
+cp build/fps/{models.bin,opening.bin,loading.pcm,loading-christmas.pcm} "$stage/varm/"
 if [ -d "$out/package" ]; then mv "$out/package" "$stage/previous"; fi
 mv "$stage" "$out/package"
 if [ -d "$out/package/previous" ]; then rm -rf "$out/package/previous"; fi
-build/kingy-sdk/bin/kingy-sdk package "$out/package/bomb.bin" --data "$out/package/bomb" --out "$out/bomb.kpkg" >/dev/null
+build/kingy-sdk/bin/kingy-sdk package "$out/package/bomb.bin" --name varm --data "$out/package/varm" --out "$out/varm.kpkg" >/dev/null
