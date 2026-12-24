@@ -4,7 +4,7 @@
 use varm::baked::blocks;
 use varm::dome;
 use varm::scene::{Face, MAX_FACES, Scene, Vis};
-use varm_tools::{air, clouds, map, pack::pack, texture, trace::{Tracer, stage}, twigs, vis};
+use varm_tools::{air, clouds, map, pack::{Baked, Packed, pack}, texture, trace::{Tracer, stage}, twigs, vis};
 use std::mem::take;
 use std::path::Path;
 
@@ -70,10 +70,11 @@ fn bake() -> Result<(), String> {
     let grids = tracer.bake(&glows, samples, &shown);
     let worn = tracer.wear(&grids, &shown);
     let lights = grids.into_iter().zip(worn).zip(&shown).filter_map(|((grid, worn), shown)| Some((grid?, worn, shown)));
-    for (face, (grid, worn, shown)) in scene.faces.iter_mut().zip(lights) {
-        face.light = scene.blocks.len();
-        pack(face, grid, worn, shown, &mut scene.blocks, &mut scene.points);
-    }
+    let lights: Vec<Baked> = scene.faces.iter().zip(lights).map(|(face, (light, stained, shown))| Baked { face, light, stained, shown }).collect();
+    let Packed { firsts, blocks, points, loose } = pack(&lights);
+    drop(lights);
+    scene.faces.iter_mut().zip(firsts).for_each(|(face, first)| face.light = first);
+    (scene.blocks, scene.points) = (blocks, points);
     stage(LIGHT_PART, 1.0);
     let mut air = air::bake(&tracer, &glows, samples);
     air.twigs = twigs::bake(&tracer, &glows, samples, &folder)?;
@@ -86,6 +87,6 @@ fn bake() -> Result<(), String> {
     }
     std::fs::write(out, &data).map_err(|e| e.to_string())?;
     let (all, seen) = (shown.iter().map(Vec::len).sum::<usize>(), shown.iter().flatten().filter(|shown| **shown).count());
-    println!("{out}: {} 面, {} KB（光 {} KB、見える面 {} KB、枝先 {twigs}、目の届く所 {} %）", scene.faces.len(), data.len() / 1024, scene.points.len() * 4 / 1024, scene.vis.bits.len() * 4 / 1024, seen * 100 / all.max(1));
+    println!("{out}: {} 面, {} KB（光 {} KB、許した違い {loose:.1} 倍、見える面 {} KB、枝先 {twigs}、目の届く所 {} %）", scene.faces.len(), data.len() / 1024, scene.points.len() * 4 / 1024, scene.vis.bits.len() * 4 / 1024, seen * 100 / all.max(1));
     Ok(())
 }

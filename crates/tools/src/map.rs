@@ -496,7 +496,7 @@ mod tests {
     use varm::model::{Bone, Corner, Mesh, Models};
     use varm::sunlit::Caster;
     use varm::player::{Input, Player};
-    use crate::pack::pack;
+    use crate::pack::{Baked, Packed, pack};
     use crate::shine::{Coat, Shine};
     use crate::trace::{Cover, Grid, Tracer};
     use varm::baked::{CELLS, cells};
@@ -845,13 +845,10 @@ mod tests {
             let shown = shown(&level, &tracer);
             (tracer.bake(&glow, samples, &shown).into_iter().zip(shown).collect::<Vec<_>>(), crate::air::bake(&tracer, &glow, 1))
         };
-        let (mut faces, mut blocks, mut points) = (vec![], vec![], vec![]);
-        for (part, (grid, shown)) in level.parts.into_iter().zip(grids) {
-            let Some(grid) = grid else { continue };
-            let first = blocks.len();
-            pack(&part.face, grid, None, &shown, &mut blocks, &mut points);
-            faces.push(Face { light: first, ..part.face });
-        }
+        let list: Vec<(&Face, crate::trace::Grid, Vec<bool>)> = level.parts.iter().zip(grids).filter_map(|(part, (grid, shown))| Some((&part.face, grid?, shown))).collect();
+        let list: Vec<Baked> = list.iter().map(|(face, light, shown)| Baked { face, light: crate::trace::Grid { width: light.width, height: light.height, light: light.light.clone() }, stained: None, shown }).collect();
+        let Packed { firsts, blocks, points, .. } = pack(&list);
+        let faces = list.iter().zip(firsts).map(|(baked, light)| Face { light, ..baked.face.clone() }).collect();
         let texture = || Texture::new((4, 4), 1.0, Skin::default(), (0..16u8).map(|i| [i * 15, i * 9, i * 3]));
         let scene = Scene { sun: level.sun, sky: level.sky, attack: level.attack, defend: vec![], sites: vec![], links: vec![], textures: vec![texture(), texture(), texture()], faces, solids: level.solids, blocks, points, vis: Default::default(), index: Default::default(), sunlit: Default::default(), minimap: None, dome: vec![], air: Default::default() };
         Scene::read(&[scene.write(crate::texture::pack), air.tail()].concat()).unwrap()

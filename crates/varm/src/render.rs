@@ -199,7 +199,7 @@ impl Renderer {
             leaves: None,
             batch: Batch::default(),
             held: Vec::new(),
-            closeups: Closeups::default(),
+            closeups: Closeups::new(limit),
             past: None,
             rush: 0,
         };
@@ -677,7 +677,7 @@ impl<'a, L: Lanes, const SMOOTH: bool> Brush<'a, L, SMOOTH> {
         let (level, column, row) = (spot >> 28, (spot & 0x3FFF) as i32, (spot >> 14 & 0x3FFF) as i32);
         let (page, up, lacking) = self.store.find(&self.store.sheets[face], level as usize, column as usize, row as usize);
         let (width, height) = (page.width as i32 + 2, page.height as i32 + 2);
-        assert!(page.pixels.len() >= (width * height) as usize);
+        assert!(page.pixels().len() >= (width * height) as usize);
         // ページの画素 0 は、余分の 1 画素。その分と、点の真ん中の半画素をずらす
         const HALF: i32 = 1 << (SUB - 1);
         let corner = (((column >> up) << SHIFT) - HALF, ((row >> up) << SHIFT) - HALF);
@@ -687,8 +687,8 @@ impl<'a, L: Lanes, const SMOOTH: bool> Brush<'a, L, SMOOTH> {
             up,
             lacking,
             corner,
-            above: page.pixels.as_ptr(),
-            below: page.pixels[width as usize..].as_ptr(),
+            above: page.pixels().as_ptr(),
+            below: page.pixels()[width as usize..].as_ptr(),
             wide: width,
             start: L::all32((corner.1 >> (SUB - 7)) << 16 | (corner.0 >> (SUB - 7)) & 0xFFFF),
             limit: L::all32((height - 2) << 16 | (width - 2)),

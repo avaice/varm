@@ -4,7 +4,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-const KEPT: usize = 2; // 一度に持つ数
+const MEMORY: usize = 40 << 20; // 面の絵に使うメモリがこれより少なければ、1 人分だけ持つ
 const LEFT: u32 = 1200; // この枚数の画面で使わなければ手放す
 
 // 決まった行数ごとに区切り（RST）の入った JPEG。区切りから区切りまでを、1 枚の JPEG として読める
@@ -112,13 +112,18 @@ impl Closeup {
     }
 }
 
-#[derive(Default)]
 pub(crate) struct Closeups {
     list: Vec<Closeup>,
+    kept: usize, // 一度に持つ数
     frame: u32,
 }
 
 impl Closeups {
+    // memory は、面の絵に使ってよいメモリ（byte）
+    pub fn new(memory: usize) -> Closeups {
+        Closeups { list: Vec::new(), kept: if memory < MEMORY { 1 } else { 2 }, frame: 0 }
+    }
+
     // 新しい画面を描き始める。読みかけの絵があれば、1 帯だけ進める
     pub fn begin(&mut self) {
         self.frame = self.frame.wrapping_add(1);
@@ -140,7 +145,7 @@ impl Closeups {
             own.used = frame;
             return own.ready.clone();
         }
-        if self.list.len() >= KEPT {
+        if self.list.len() >= self.kept {
             // 今の画面で使っていない中で、一番長く使っていないものと入れ替える
             let age = |i: &usize| frame.wrapping_sub(self.list[*i].used);
             let old = (0..self.list.len()).filter(|i| age(i) > 1).max_by_key(age)?;

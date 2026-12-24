@@ -577,7 +577,6 @@ impl Scene {
         let shifts = r.bytes(shifts)?.to_vec();
         drop(shape);
         scene.index = Index::new(&scene.solids, &scene.faces);
-        (scene.blocks, scene.points) = squash::read(&scene.faces, &shifts, light)?;
         // 面の絵を作るときに、細かすぎて使わない段は持たない
         let mut finest = alloc::vec![f32::MAX; pictures.len()];
         for face in &scene.faces {
@@ -592,6 +591,8 @@ impl Scene {
             }
             scene.textures.push(Texture { glow, ..texture.thin() });
         }
+        // 光は大きいので、絵を縮めるための一時的なメモリを返してから読む
+        (scene.blocks, scene.points) = squash::read(&scene.faces, &shifts, light)?;
         let vis = &scene.vis;
         let valid = !scene.attack.is_empty()
             && vis.size.iter().try_fold(1usize, |all, size| all.checked_mul(*size)) == Some(vis.rooms.len())

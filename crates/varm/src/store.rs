@@ -4,7 +4,9 @@ use crate::scene::Scene;
 use crate::simd::Cpu;
 use crate::surface::{DENSITY, LEVELS, Level, Mark, PAGE, Painter, Place};
 use crate::work::Workers;
+use alloc::boxed::Box;
 use alloc::vec::Vec;
+use core::ptr::{NonNull, slice_from_raw_parts_mut};
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
 
 const KEPT: usize = 5; // この段から上のページは、最初に全部作って手放さない
@@ -15,21 +17,41 @@ const WANTED: usize = 1 << SLOT; // 1 枚の間に覚えておく、足りない
 // 模様が、本当の細かさより何段か粗く見えている所を、本当の細かさにする値打ち。ひどくぼやけた所を、少しずつでも先に直す
 const WORTH: [f32; LEVELS] = [0.0, 1.0, 1.6, 2.0, 2.3, 2.5, 2.6, 2.7];
 
-// 面の絵の 1 ページ。見えたときに作り、しばらく見えなければ手放す。大きいマップでは 10 万を超えるので、詰めて持つ
+// 面の絵の 1 ページ。見えたときに作り、しばらく見えなければ手放す。大きいマップでは数十万になるので、16 byte に詰めて持つ
 pub(crate) struct Page {
-    pub pixels: Vec<u32>, // まだ作っていなければ空。1 行は width + 2 画素
-    used: AtomicU32,      // 最後に見えたときの Store::frame。まだ作っていなければ、frame << SLOT | Store::wanted の番号
+    pixels: Option<NonNull<u32>>, // len 画素の Box。まだ作っていなければ None
+    used: AtomicU32, // 最後に見えたときの Store::frame。まだ作っていなければ、frame << SLOT | Store::wanted の番号
     face: u16,
-    column: u16,
-    row: u16,
-    level: u8,
     pub width: u8, // 余分を除いた大きさ
     pub height: u8,
 }
 
+// pixels は、このページだけの持ち物
+unsafe impl Send for Page {}
+unsafe impl Sync for Page {}
+
 impl Page {
-    fn place(&self) -> Place {
-        Place { level: self.level as usize, column: self.column as usize, row: self.row as usize, width: self.width as usize, height: self.height as usize }
+    fn len(&self) -> usize {
+        (self.width as usize + 2) * (self.height as usize + 2)
+    }
+
+    // 1 行は width + 2 画素。まだ作っていなければ空
+    #[inline(always)]
+    pub fn pixels(&self) -> &[u32] {
+        self.pixels.map_or(&[], |first| unsafe { core::slice::from_raw_parts(first.as_ptr(), self.len()) })
+    }
+
+    // 絵を入れて、前の絵を返す。なければ、どちらも空
+    fn swap(&mut self, pixels: Vec<u32>) -> Vec<u32> {
+        assert!(pixels.is_empty() || pixels.len() == self.len());
+        let new = (!pixels.is_empty()).then(|| NonNull::from(Box::leak(pixels.into_boxed_slice())).cast());
+        core::mem::replace(&mut self.pixels, new).map_or(Vec::new(), |first| unsafe { Box::from_raw(slice_from_raw_parts_mut(first.as_ptr(), self.len())) }.into_vec())
+    }
+}
+
+impl Drop for Page {
+    fn drop(&mut self) {
+        self.swap(Vec::new());
     }
 }
 
@@ -43,6 +65,7 @@ struct Want {
 // 足りないページの、作る値打ち
 struct Lack {
     page: usize,
+    place: Place,
     area: u32,  // もっと細かい段が足りない所も含めた、画素の数
     lack: usize, // 代わりに使っているページとの、段の差
     ease: f32,  // 画素の数の逆数
@@ -56,18 +79,28 @@ pub(crate) struct Sheet {
 }
 
 impl Sheet {
-    // width と height は、面の大きさ（m）
-    fn new(index: usize, (width, height): (f32, f32), pages: &mut Vec<Page>) -> Sheet {
+    // 面の大きさ（m）から、一番細かい段の端の位置
+    fn size((width, height): (f32, f32)) -> (i32, i32) {
         let size = |length: f32| ((length * DENSITY * (1 << SUB) as f32) as i32 - 1).max(0);
-        let size = (size(width), size(height));
+        (size(width), size(height))
+    }
+
+    // 段 level の、横と縦の画素の数
+    fn texels(size: (i32, i32), level: usize) -> (usize, usize) {
+        let count = |size: i32| (size >> level >> SUB) as usize + 1;
+        (count(size.0), count(size.1))
+    }
+
+    // face は、面の大きさ（m）
+    fn new(index: usize, face: (f32, f32), pages: &mut Vec<Page>) -> Sheet {
+        let size = Sheet::size(face);
         let levels = core::array::from_fn(|level| {
             let first = pages.len() as u32;
-            let count = |size: i32| (size >> level >> SUB) as usize + 1; // 画素の数
-            let (width, height) = (count(size.0), count(size.1));
+            let (width, height) = Sheet::texels(size, level);
             for row in 0..height.div_ceil(PAGE) {
                 for column in 0..width.div_ceil(PAGE) {
                     let left = |size: usize, at: usize| (size - at * PAGE).min(PAGE) as u8;
-                    pages.push(Page { pixels: Vec::new(), used: AtomicU32::new(0), face: index as u16, column: column as u16, row: row as u16, level: level as u8, width: left(width, column), height: left(height, row) });
+                    pages.push(Page { pixels: None, used: AtomicU32::new(0), face: index as u16, width: left(width, column), height: left(height, row) });
                 }
             }
             (first, width.div_ceil(PAGE) as u32)
@@ -83,6 +116,18 @@ impl Sheet {
         let (first, columns) = self.levels[level];
         first as usize + row * columns as usize + column
     }
+
+    // この面の index 番のページの、段と場所
+    fn place(&self, index: usize, page: &Page) -> Place {
+        let level = self.levels.iter().rposition(|(first, _)| *first as usize <= index).unwrap_or(0);
+        let (first, columns) = self.levels[level];
+        let at = index - first as usize;
+        Place { level, column: at % columns as usize, row: at / columns as usize, width: page.width as usize, height: page.height as usize }
+    }
+}
+
+fn place(pages: &[Page], sheets: &[Sheet], index: usize) -> Place {
+    sheets[pages[index].face as usize].place(index, &pages[index])
 }
 
 pub(crate) struct Store {
@@ -102,16 +147,16 @@ pub(crate) struct Store {
 fn choose(pages: &[Page], sheets: &[Sheet], wanted: &[Want], texels: usize) -> Vec<usize> {
     let mut lacks: Vec<Lack> = wanted.iter().map(|want| {
         let page = want.page.load(Relaxed) as usize;
-        Lack { page, area: 1, lack: 0, ease: 1.0 / (pages[page].width as f32 * pages[page].height as f32) }
+        Lack { page, place: place(pages, sheets, page), area: 1, lack: 0, ease: 1.0 / (pages[page].width as f32 * pages[page].height as f32) }
     }).collect();
     // そのページを使う所は、作る前なら、もっと粗い段でも細かくなる
     for i in 0..lacks.len() {
-        let (page, area) = (&pages[lacks[i].page], wanted[i].area.load(Relaxed));
-        let (sheet, level) = (&sheets[page.face as usize], page.level as usize);
+        let (page, area) = (lacks[i].place, wanted[i].area.load(Relaxed));
+        let sheet = &sheets[pages[lacks[i].page].face as usize];
         loop {
             let up = lacks[i].lack;
-            let coarse = &pages[sheet.page(level + up, page.column as usize >> up, page.row as usize >> up)];
-            if !coarse.pixels.is_empty() {
+            let coarse = &pages[sheet.page(page.level + up, page.column >> up, page.row >> up)];
+            if coarse.pixels.is_some() {
                 break;
             }
             // 頼まれた数が多すぎて、番号のないページもある
@@ -126,13 +171,13 @@ fn choose(pages: &[Page], sheets: &[Sheet], wanted: &[Want], texels: usize) -> V
     while left > 0 {
         let worth = |lack: &Lack| WORTH[lack.lack] * lack.area as f32 * lack.ease;
         let Some(best) = lacks.iter().enumerate().filter(|(_, lack)| lack.lack > 0).max_by(|(_, a), (_, b)| worth(a).total_cmp(&worth(b))).map(|(i, _)| i) else { break };
-        let (page, area) = (&pages[lacks[best].page], lacks[best].area);
+        let (page, face, area) = (lacks[best].place, pages[lacks[best].page].face, lacks[best].area);
         picked.push(lacks[best].page);
-        left = left.saturating_sub(page.width as usize * page.height as usize);
+        left = left.saturating_sub(page.width * page.height);
         // 選んだページで細かくなる所では、その上と下の段のページの値打ちが減る
         for other in &mut lacks {
-            let another = &pages[other.page];
-            if another.face == page.face {
+            let another = other.place;
+            if pages[other.page].face == face {
                 let up = another.level as i32 - page.level as i32;
                 let (fine, coarse) = if up > 0 { (page, another) } else { (another, page) };
                 if up != 0 && fine.column >> up.abs() == coarse.column && fine.row >> up.abs() == coarse.row {
@@ -151,29 +196,31 @@ fn choose(pages: &[Page], sheets: &[Sheet], wanted: &[Want], texels: usize) -> V
 
 impl Store {
     pub fn new(scene: &Scene, limit: usize, cpu: Cpu) -> Store {
-        let mut pages = Vec::new();
-        let faces = scene.faces.len();
-        let mut sheets: Vec<Sheet> = scene.faces.iter().enumerate().map(|(i, face)| Sheet::new(i, (face.width, face.height), &mut pages)).collect();
         let dome = Dome::open(&scene.dome, LEVELS);
+        let faces = scene.faces.len();
+        let mut sizes: Vec<(f32, f32)> = scene.faces.iter().map(|face| (face.width, face.height)).collect();
         if dome.is_some() {
-            sheets.extend((0..5).map(|side| Sheet::new(faces + side, (SIDE as f32 / DENSITY, tall(side) as f32 / DENSITY), &mut pages)));
+            sizes.extend((0..5).map(|side| (SIDE as f32 / DENSITY, tall(side) as f32 / DENSITY)));
         }
-        pages.shrink_to_fit(); // 伸ばした余りを返す
+        // 数えてから置き場を取る。足りなくなるたびに広げると、広げる間は倍のメモリを使う
+        let total = sizes.iter().flat_map(|size| (0..LEVELS).map(|level| Sheet::texels(Sheet::size(*size), level))).map(|(width, height)| width.div_ceil(PAGE) * height.div_ceil(PAGE)).sum();
+        let mut pages = Vec::with_capacity(total);
+        let sheets: Vec<Sheet> = sizes.iter().enumerate().map(|(i, size)| Sheet::new(i, *size, &mut pages)).collect();
         let wanted = (0..WANTED).map(|_| Want::default()).collect();
         let mut store = Store { sheets, faces, pages, marks: Vec::new(), painter: Painter::new(scene), frame: 1, wanted, count: AtomicUsize::new(0), memory: 0, limit };
         for i in 0..store.pages.len() {
-            let page = &store.pages[i];
-            match (page.face as usize).checked_sub(faces).zip(dome.as_ref()) {
+            let (face, place) = (store.pages[i].face as usize, place(&store.pages, &store.sheets, i));
+            match face.checked_sub(faces).zip(dome.as_ref()) {
                 // 空は、どこを向いても見えるので、最初に全部作って手放さない
                 Some((side, dome)) => {
-                    let Place { level, column, row, width, height } = page.place();
+                    let Place { level, column, row, width, height } = place;
                     let at = |i: usize, start: usize| (start * PAGE + i) as i32 - 1;
                     let pixels: Vec<u32> = (0..(width + 2) * (height + 2)).map(|i| dome.texel(side, level, at(i % (width + 2), column), at(i / (width + 2), row))).collect();
-                    store.limit += pixels.capacity() * 4;
+                    store.limit += pixels.len() * 4;
                     store.put(i, pixels);
                 }
-                None if page.level as usize >= KEPT => {
-                    let image = store.painter.page(scene, &scene.faces[page.face as usize], page.place(), cpu);
+                None if place.level >= KEPT => {
+                    let image = store.painter.page(scene, &scene.faces[face], place, cpu);
                     store.put(i, image.pixels);
                 }
                 None => {}
@@ -209,7 +256,7 @@ impl Store {
         loop {
             let index = sheet.page(level + up, column >> up, row >> up);
             let page = &self.pages[index];
-            if !page.pixels.is_empty() {
+            if page.pixels.is_some() {
                 page.used.store(self.frame, Relaxed);
                 return (page, up as u32, lacking);
             }
@@ -247,8 +294,8 @@ impl Store {
     }
 
     fn put(&mut self, index: usize, pixels: Vec<u32>) {
-        self.memory += pixels.capacity() * 4;
-        self.memory -= core::mem::replace(&mut self.pages[index].pixels, pixels).capacity() * 4;
+        self.memory += pixels.len() * 4;
+        self.memory -= self.pages[index].swap(pixels).len() * 4;
     }
 
     // 面に弾痕を付ける。古いものは、ページを作り直すときに消える
@@ -257,14 +304,13 @@ impl Store {
             self.marks.remove(0);
         }
         self.marks.push((face, mark));
-        let first = self.sheets[face].levels[0].0 as usize;
-        for page in self.pages[first..].iter_mut().take_while(|page| page.face as usize == face) {
-            if !page.pixels.is_empty() {
-                let place = page.place();
-                let mut image = Level { width: place.width + 2, height: place.height + 2, pixels: core::mem::take(&mut page.pixels) };
-                mark.stamp(&mut image, place);
-                page.pixels = image.pixels;
-            }
+        let sheet = &self.sheets[face];
+        let first = sheet.levels[0].0 as usize;
+        for (i, page) in self.pages[first..].iter_mut().enumerate().take_while(|(_, page)| page.face as usize == face).filter(|(_, page)| page.pixels.is_some()) {
+            let place = sheet.place(first + i, page);
+            let mut image = Level { width: place.width + 2, height: place.height + 2, pixels: page.swap(Vec::new()) };
+            mark.stamp(&mut image, place);
+            page.swap(image.pixels);
         }
     }
 
@@ -277,9 +323,9 @@ impl Store {
         }
         let mut made: Vec<(usize, Level)> = picked.into_iter().map(|i| (i, Level::default())).collect();
         workers.each(made.iter_mut().collect(), |(i, image)| {
-            let page = &self.pages[*i];
-            *image = self.painter.page(scene, &scene.faces[page.face as usize], page.place(), cpu);
-            self.marks.iter().filter(|(face, _)| *face == page.face as usize).for_each(|(_, mark)| mark.stamp(image, page.place()));
+            let (face, place) = (self.pages[*i].face as usize, place(&self.pages, &self.sheets, *i));
+            *image = self.painter.page(scene, &scene.faces[face], place, cpu);
+            self.marks.iter().filter(|(marked, _)| *marked == face).for_each(|(_, mark)| mark.stamp(image, place));
         });
         for (i, image) in made {
             self.put(i, image.pixels);
@@ -293,7 +339,7 @@ impl Store {
     fn drop_old(&mut self) {
         let age = |page: &Page| self.frame.wrapping_sub(page.used.load(Relaxed));
         let mut old: Vec<(u32, usize)> = self.pages.iter().enumerate()
-            .filter(|(_, page)| !page.pixels.is_empty() && (page.level as usize) < KEPT && (page.face as usize) < self.faces && age(page) > 0)
+            .filter(|(i, page)| page.pixels.is_some() && (page.face as usize) < self.faces && (self.sheets[page.face as usize].levels[KEPT].0 as usize) > *i && age(page) > 0)
             .map(|(i, page)| (age(page), i)).collect();
         old.sort_unstable();
         while self.memory > self.limit / 8 * 7 {
@@ -312,14 +358,15 @@ mod tests {
     fn order(areas: [usize; 4], texels: usize) -> Vec<(u8, u16, u16)> {
         let mut pages = Vec::new();
         let sheets = [Sheet::new(0, (4.0, 4.0), &mut pages)];
-        pages.iter_mut().filter(|page| page.level as usize >= KEPT).for_each(|page| page.pixels = vec![0]);
+        let kept = sheets[0].levels[KEPT].0 as usize;
+        pages[kept..].iter_mut().for_each(|page| drop(page.swap(vec![0; page.len()])));
         let wants = [(2, 0, 0, areas[0]), (3, 0, 0, 0), (4, 0, 0, 0), (2, 1, 0, areas[1]), (2, 0, 1, areas[2]), (2, 1, 1, areas[3])];
         let wanted: Vec<Want> = wants.iter().enumerate().map(|(slot, &(level, column, row, area))| {
             let page = sheets[0].page(level, column, row);
             pages[page].used = AtomicU32::new(1 << SLOT | slot as u32);
             Want { page: AtomicU32::new(page as u32), area: AtomicU32::new(area as u32) }
         }).collect();
-        choose(&pages, &sheets, &wanted, texels).into_iter().map(|i| (pages[i].level, pages[i].column, pages[i].row)).collect()
+        choose(&pages, &sheets, &wanted, texels).into_iter().map(|i| place(&pages, &sheets, i)).map(|p| (p.level as u8, p.column as u16, p.row as u16)).collect()
     }
 
     #[test]

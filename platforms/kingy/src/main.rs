@@ -228,6 +228,7 @@ fn main() {
         app.restore(&text);
     }
     app.clock = kingy::ticks;
+    app.frugal = true; // 1 つのアプリが使えるメモリは 384MiB まで
 
     let mut keys = Keys { held: [false; 256], pressed: [false; 256], extended: false, keyboard: Keyboard::new(), typed: Typed::default() };
     let mut reading: Option<Reading> = None;
@@ -269,8 +270,13 @@ fn main() {
             }
             Some(_) => {}
         }
-        // 曲は、何も読んでいない間に少しずつ読む
-        if reading.is_none() && prologue.is_none() && next_song < SONGS.len() {
+        // 曲は、何も読んでいない間に少しずつ読む。試合の間は持たないので、タイトルに戻ったら、また読む
+        if app.hushed() {
+            next_song = 0;
+        }
+        if app.game().is_some() {
+            songs = None;
+        } else if reading.is_none() && prologue.is_none() && next_song < SONGS.len() {
             if songs.is_none() {
                 songs = Reading::file(0, format!("{MAPS}{}", SONGS[next_song].1));
                 next_song += songs.is_none() as usize;

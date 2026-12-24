@@ -349,6 +349,8 @@ pub struct App {
     pointed: Option<(f32, f32)>, // 前の step の指している位置
     pulled: bool, // 前の step から、sound で音を渡したか
     pub latency: f32, // 渡した音が鳴るまでの秒数。OS の側が入れる
+    pub frugal: bool, // 使えるメモリが少ないので、ほかのマップで遊ぶ間は、タイトルの背景と、読み込みの間の曲を手放す。OS の側が入れる
+    hushed: bool, // 曲を手放した
     pub progress: Option<usize>, // オープニングを読んだ割合（%）。OS の側が入れる
     pub clock: fn() -> u64, // 今の時刻。drawn を計るのに使う
     pub drawn: u64, // 最後の draw のうち、仕上げの前までにかかった時間（clock の単位）
@@ -398,6 +400,8 @@ impl App {
             pointed: None,
             pulled: false,
             latency: 0.0,
+            frugal: false,
+            hushed: false,
             progress: None,
             maps,
             rows,
@@ -478,6 +482,11 @@ impl App {
     // data は左右の順に並ぶ 48kHz の音、first は最初の小節の頭、bar は 1 小節の長さ（秒）
     pub fn song(&mut self, map: Option<&'static str>, data: Rc<[i16]>, first: f64, bar: f64) {
         self.songs.push(Song { map, data, first: first * RATE as f64, bar: bar * RATE as f64 });
+    }
+
+    // 試合の間に手放した曲を、また読んでほしいか。タイトルに戻ったときに、1 回だけ true
+    pub fn hushed(&mut self) -> bool {
+        self.world.is_none() && core::mem::take(&mut self.hushed)
     }
 
     // ワイヤーの生成中は、先に読めたミニマップも待たせる。
@@ -1192,6 +1201,11 @@ impl App {
             }
         }
         if wanted.is_some() && self.asked != wanted {
+            // タイトルに戻ったら、また読む
+            if self.frugal && matches!(self.backdrop, Backdrop::Ready { .. }) {
+                self.mixer.music(None);
+                (self.backdrop, self.show) = (Backdrop::Waiting, None);
+            }
             self.asked = wanted;
             return wanted.map(Ask::Load);
         }
@@ -1270,7 +1284,13 @@ impl App {
         });
         match (self.waiting, waiting) {
             (before, Some(song)) if before != waiting => self.mixer.cue(self.songs[song].data.clone()),
-            (Some(song), None) if self.world.is_some() => self.mixer.finish(self.songs[song].first, self.songs[song].bar, (self.latency * RATE as f32) as usize),
+            (Some(song), None) if self.world.is_some() => {
+                self.mixer.finish(self.songs[song].first, self.songs[song].bar, (self.latency * RATE as f32) as usize);
+                // 鳴り終わるまでは、mixer が持っている
+                if self.frugal {
+                    (self.songs, self.hushed) = (Vec::new(), true);
+                }
+            }
             (Some(_), None) => self.mixer.cut(),
             (None, None) if playing => self.mixer.cut(),
             _ => {}
