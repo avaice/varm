@@ -31,8 +31,8 @@ kingy::app! {
     permissions: [Read, Write],
     min_size: (320, 240),
     name: { en: "VARM" },
-    icon: "assets/icon.kbmp",
-    small_icon: "assets/small_icon.kbmp",
+    icon: "assets/icon.png",
+    small_icon: "assets/small_icon.png",
 }
 
 // ./dev.sh が作った、手に持つ武器（Weapon の順）、兵士の形、字
