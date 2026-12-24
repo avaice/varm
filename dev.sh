@@ -90,14 +90,21 @@ bake() {
 # 手に持つ武器の絵、兵士の形、字（platforms/kingy に入れる）。武器の <名前>-fine.bin は縦横 2 倍の細かさで、GPU で描く版が使う
 mkdir -p build/fps
 stale() { [ ! -f "$1" ] || [ -n "$(find "${@:2}" -newer "$1")" ]; }
+# 武器の絵は、作るのに 1 つで何分もかかるので、できあがりを crates/tools/arms に入れてある。元が変わったときだけ作り直して、そこも置き換える
+arms=crates/tools/arms
+sum="$(cat crates/tools/src/bin/gun.rs crates/tools/src/arms/*.rs crates/varm/src/sprite.rs | cksum)"
 for weapon in rifle sniper pistol turntable scratch; do
-    held="build/fps/$weapon"
-    [ "$weapon" = rifle ] && held=build/fps/gun
-    made=(crates/tools/src/{bin/gun.rs,arms} crates/varm/src/sprite.rs)
-    if stale "$held.bin" "${made[@]}" || stale "$held-fine.bin" "${made[@]}"; then
+    held="$weapon"
+    [ "$weapon" = rifle ] && held=gun
+    if [ "$(cat "$arms/$held.sum" 2>/dev/null)" != "$sum" ]; then
         build_bin gun
-        crates/tools/target/release/gun "$held.bin" --weapon "$weapon" --samples 200 --fine "$held-fine.bin" >&2
+        echo "武器の絵を作っています（$weapon）" >&2
+        crates/tools/target/release/gun "$arms/$held.bin" --weapon "$weapon" --samples 200 --fine "$arms/$held-fine.bin" >&2
+        echo "$sum" > "$arms/$held.sum"
     fi
+    for name in "$held" "$held-fine"; do
+        cmp -s "$arms/$name.bin" "build/fps/$name.bin" || cp "$arms/$name.bin" "build/fps/$name.bin"
+    done
 done
 if stale build/fps/models.bin crates/tools/src/{bin/models.rs,bin/models,arms} crates/tools/cast/*.kpc crates/varm/src/{body,cast,model}.rs; then
     build_bin models
