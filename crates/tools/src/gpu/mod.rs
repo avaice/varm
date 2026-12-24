@@ -1,528 +1,373 @@
-// 窓とオフスクリーン計測で共用する wgpu 描画。画素の読み戻しは計測時の確認用のみ。
+// wgpu で描く。CPU の描画（varm の render）と同じ絵になるよう、式と定数を varm のものに合わせてある。
+// 窓に出すもの（Display）と、窓を持たずに計測や確認に使うもの（Offscreen）がある。画素を読み戻すのは、確認のときだけ
 use bytemuck::{Pod, Zeroable, cast_slice};
+use std::{collections::HashMap, ops::Range};
 use varm::{
-    baked,
+    HEIGHT,
+    flare::Lamp,
+    held::Held,
     math::{Camera, Vec3, v3},
     model::{Bone, Glow, Mesh},
-    objects::{Held, Panel, Tint},
-    post::Grade,
-    render::{Draw, HALF_WIDTH},
+    overlay::Scout,
+    post::{Grade, Look},
     scene::Scene,
     surface::Mark,
-    work::Workers,
 };
-use std::{collections::HashMap, ops::Range};
 use wgpu::{self as w, util::DeviceExt};
-mod geometry;
 
+mod draw;
+mod effects;
+mod map;
+mod people;
+mod pipes;
+mod twigs;
+
+use effects::Effects;
+use map::Map;
+use people::People;
+use pipes::*;
+use twigs::Sprigs;
+pub use pipes::sources;
 pub use wgpu::SurfaceTargetUnsafe;
 
-const HDR: w::TextureFormat = w::TextureFormat::Rgba16Float;
-const COLOR: w::TextureFormat = w::TextureFormat::Bgra8Unorm;
-const DEPTH: w::TextureFormat = w::TextureFormat::Depth32Float;
-
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-struct Vertex {
-    at: [f32; 3],
-    uv: [f32; 2],
-    light: [f32; 2],
-    color: [f32; 4],
-    kind: u32,
-}
+const CELLS: usize = 48; // にじみの升の、縦の数。CPU の描画の 768 行と同じ広さの升になる
+const HEAPS: usize = 3; // 煙を重ねておく絵の数
+const LOW: usize = 384; // 床に映る側の、縦の画素の数。この半分の細かさにぼかして使う
+const CLEAR: w::LoadOp<w::Color> = w::LoadOp::Clear(w::Color::TRANSPARENT);
 
 fn rgba(v: Vec3, a: f32) -> [f32; 4] {
     [v.x, v.y, v.z, a]
-}
-
-#[derive(Default)]
-struct Batch {
-    vertices: Vec<Vertex>,
-    indices: Vec<u32>,
-    draws: Vec<(usize, Range<u32>)>,
-}
-
-impl Batch {
-    fn clear(&mut self) {
-        self.vertices.clear();
-        self.indices.clear();
-        self.draws.clear();
-    }
-
-    fn finish(&mut self, texture: usize) {
-        let end = self.indices.len() as u32;
-        let mut start = 0;
-        if let Some((last, range)) = self.draws.last_mut() {
-            if *last == texture {
-                range.end = end;
-                return;
-            }
-            start = range.end;
-        }
-        if end > start {
-            self.draws.push((texture, start..end));
-        }
-    }
-}
-
-#[derive(Default)]
-struct Buffers {
-    vertex: Option<w::Buffer>,
-    index: Option<w::Buffer>,
-}
-
-impl Buffers {
-    fn upload(&mut self, ctx: &Context, batch: &Batch) {
-        for (slot, usage, data) in [
-            (&mut self.vertex, w::BufferUsages::VERTEX, cast_slice::<_, u8>(&batch.vertices)),
-            (&mut self.index, w::BufferUsages::INDEX, cast_slice(&batch.indices)),
-        ] {
-            if data.is_empty() {
-                continue;
-            }
-            if slot.as_ref().is_none_or(|b| b.size() < data.len() as u64) {
-                *slot = Some(ctx.device.create_buffer(&w::BufferDescriptor {
-                    label: None,
-                    size: data.len().next_power_of_two() as u64,
-                    usage: usage | w::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                }));
-            }
-            ctx.queue.write_buffer(slot.as_ref().unwrap(), 0, data);
-        }
-    }
-
-    fn draw(&self, pass: &mut w::RenderPass, draws: &[(usize, Range<u32>)], textures: &[w::BindGroup]) {
-        if draws.is_empty() {
-            return;
-        }
-        pass.set_vertex_buffer(0, self.vertex.as_ref().unwrap().slice(..));
-        pass.set_index_buffer(self.index.as_ref().unwrap().slice(..), w::IndexFormat::Uint32);
-        for (id, range) in draws {
-            pass.set_bind_group(1, &textures[*id], &[]);
-            pass.draw_indexed(range.clone(), 0, 0..1);
-        }
-    }
-}
-
-struct Context {
-    device: w::Device,
-    queue: w::Queue,
-    uniform: w::Buffer,
-    linear: w::Sampler,
-    repeat: [w::Sampler; 2],
-    expose: w::ComputePipeline,
-    opaque: w::RenderPipeline,
-    transparent: w::RenderPipeline,
-    smoke: w::RenderPipeline,
-    finish: w::RenderPipeline,
-}
-
-fn bind(device: &w::Device, layout: &w::BindGroupLayout, resources: &[w::BindingResource]) -> w::BindGroup {
-    let entries: Vec<_> = resources.iter().enumerate().map(|(i, r)| w::BindGroupEntry { binding: i as u32, resource: r.clone() }).collect();
-    device.create_bind_group(&w::BindGroupDescriptor { label: None, layout, entries: &entries })
-}
-
-impl Context {
-    fn new(device: w::Device, queue: w::Queue, format: w::TextureFormat) -> Self {
-        let uniform = device.create_buffer_init(&w::util::BufferInitDescriptor {
-            label: Some("view"),
-            contents: &[0; 160],
-            usage: w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST,
-        });
-        let sampler = |mode, filter| {
-            device.create_sampler(&w::SamplerDescriptor {
-                address_mode_u: mode,
-                address_mode_v: mode,
-                mag_filter: filter,
-                min_filter: filter,
-                mipmap_filter: filter,
-                ..Default::default()
-            })
-        };
-        let linear = sampler(w::AddressMode::ClampToEdge, w::FilterMode::Linear);
-        let repeat = [w::FilterMode::Nearest, w::FilterMode::Linear].map(|f| sampler(w::AddressMode::Repeat, f));
-        let shader = |code: &'static str| {
-            device.create_shader_module(w::ShaderModuleDescriptor { label: None, source: w::ShaderSource::Wgsl(code.into()) })
-        };
-        let world = shader(include_str!("world.wgsl"));
-        let expose = device.create_compute_pipeline(&w::ComputePipelineDescriptor {
-            label: Some("auto exposure"),
-            layout: None,
-            module: &shader(include_str!("exposure.wgsl")),
-            entry_point: Some("expose"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
-        let post = shader(include_str!("finish.wgsl"));
-        let attributes = w::vertex_attr_array![0=>Float32x3,1=>Float32x2,2=>Float32x2,3=>Float32x4,4=>Uint32];
-        let vertex = [w::VertexBufferLayout {
-            array_stride: size_of::<Vertex>() as u64,
-            step_mode: w::VertexStepMode::Vertex,
-            attributes: &attributes,
-        }];
-        #[derive(Clone, Copy, PartialEq)]
-        enum Pass {
-            World,
-            Effects,
-            Smoke,
-            Finish,
-        }
-        let pipeline = |module: &w::ShaderModule, layout: Option<&w::PipelineLayout>, pass: Pass| {
-            let finish = pass == Pass::Finish;
-            let blend = matches!(pass, Pass::Effects | Pass::Smoke);
-            device.create_render_pipeline(&w::RenderPipelineDescriptor {
-                label: None,
-                layout,
-                vertex: w::VertexState {
-                    module,
-                    entry_point: Some("vertex"),
-                    buffers: if finish { &[] } else { &vertex },
-                    compilation_options: Default::default(),
-                },
-                primitive: Default::default(),
-                depth_stencil: (!finish).then_some(w::DepthStencilState {
-                    format: DEPTH,
-                    depth_write_enabled: !blend,
-                    depth_compare: w::CompareFunction::GreaterEqual,
-                    stencil: Default::default(),
-                    bias: Default::default(),
-                }),
-                multisample: Default::default(),
-                fragment: Some(w::FragmentState {
-                    module,
-                    entry_point: Some(if pass == Pass::Smoke { "with_smoke" } else { "fragment" }),
-                    compilation_options: Default::default(),
-                    targets: &[Some(w::ColorTargetState {
-                        format: if finish { format } else { HDR },
-                        blend: blend.then_some(w::BlendState::ALPHA_BLENDING),
-                        write_mask: w::ColorWrites::ALL,
-                    })],
-                }),
-                multiview: None,
-                cache: None,
-            })
-        };
-        // 不透明・半透明のパスで同じテクスチャを使う。
-        let texture = w::BindingType::Texture {
-            sample_type: w::TextureSampleType::Float { filterable: true },
-            view_dimension: w::TextureViewDimension::D2,
-            multisampled: false,
-        };
-        let filter = w::BindingType::Sampler(w::SamplerBindingType::Filtering);
-        let group = |types: &[w::BindingType]| {
-            device.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
-                label: None,
-                entries: &types
-                    .iter()
-                    .enumerate()
-                    .map(|(i, ty)| w::BindGroupLayoutEntry {
-                        binding: i as u32,
-                        visibility: w::ShaderStages::VERTEX_FRAGMENT,
-                        ty: *ty,
-                        count: None,
-                    })
-                    .collect::<Vec<_>>(),
-            })
-        };
-        let camera = group(&[
-            w::BindingType::Buffer { ty: w::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
-            texture,
-            filter,
-            filter,
-        ]);
-        let material = group(&[texture]);
-        let layout = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
-            label: None,
-            bind_group_layouts: &[&camera, &material],
-            push_constant_ranges: &[],
-        });
-        let depth = group(&[w::BindingType::Texture {
-            sample_type: w::TextureSampleType::Depth,
-            view_dimension: w::TextureViewDimension::D2,
-            multisampled: false,
-        }]);
-        let smoke_layout = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
-            label: None,
-            bind_group_layouts: &[&camera, &material, &depth],
-            push_constant_ranges: &[],
-        });
-        let opaque = pipeline(&world, Some(&layout), Pass::World);
-        let transparent = pipeline(&world, Some(&layout), Pass::Effects);
-        let smoke = pipeline(&world, Some(&smoke_layout), Pass::Smoke);
-        let finish = pipeline(&post, None, Pass::Finish);
-        Self { device, queue, uniform, linear, repeat, expose, opaque, transparent, smoke, finish }
-    }
-
-    fn image(&self, width: usize, height: usize, data: &[u8], mips: u32) -> w::TextureView {
-        self.texture(width, height, data, mips).create_view(&Default::default())
-    }
-
-    fn texture(&self, width: usize, height: usize, data: &[u8], mips: u32) -> w::Texture {
-        self.device.create_texture_with_data(
-            &self.queue,
-            &w::TextureDescriptor {
-                label: None,
-                size: extent(width, height),
-                mip_level_count: mips,
-                sample_count: 1,
-                dimension: w::TextureDimension::D2,
-                format: COLOR,
-                usage: w::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            },
-            w::util::TextureDataOrder::LayerMajor,
-            data,
-        )
-    }
-
-    fn material(&self, image: &w::TextureView) -> w::BindGroup {
-        bind(&self.device, &self.opaque.get_bind_group_layout(1), &[w::BindingResource::TextureView(image)])
-    }
 }
 
 fn extent(width: usize, height: usize) -> w::Extent3d {
     w::Extent3d { width: width as u32, height: height as u32, depth_or_array_layers: 1 }
 }
 
-struct Targets {
-    exposure: w::BindGroup,
-    size: (usize, usize, bool),
-    depth: w::TextureView,
-    depth_group: w::BindGroup,
-    scene: w::TextureView,
-    hud: w::Texture,
+// common.wgsl の View
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct View {
+    eye: [f32; 4],
+    right: [f32; 4],
+    up: [f32; 4],
+    forward: [f32; 4],
+    size: [f32; 4],
+    floor: [f32; 4],
+    look: [f32; 4],
+    noise: [f32; 4],
+    grade: [f32; 4],
+    scope: [f32; 4],
+    dark: [f32; 4],
+    lamps: [[f32; 4]; LAMPS * 2],
+}
+
+// map.wgsl の Shade
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Shadow {
+    corner: [f32; 4],
+    across: [f32; 4],
+    down: [f32; 4],
+    size: [f32; 4],
+}
+
+// 仕上げの 1 段。画面全体を塗る。targets が空なら、出す絵に塗る
+struct Step {
+    wash: Wash,
     group: w::BindGroup,
+    targets: Vec<w::TextureView>,
+    level: u32,
+}
+
+// 描く先の絵。画面の大きさが変わったら作り直す
+struct Targets {
+    size: (usize, usize, bool), // 出す絵の大きさと、実寸で描くか
+    drawn: (usize, usize),      // 描く絵の大きさ
+    low: (usize, usize),        // 床に映る側の絵の大きさ
+    cells: (usize, usize),      // にじみの升の数
+    many: [w::TextureView; 3],  // 1 画素を SAMPLES 点で描く、色と 1/z と奥行き
+    scene: w::TextureView,
+    near: w::TextureView,
+    glow: w::TextureView,
+    veil: w::TextureView,
+    heaps: [([w::TextureView; 2], w::BindGroup); HEAPS], // 煙の塊を重ねておく絵と、それを読む束
+    heaped: (usize, usize), // その大きさ
+    fold: f32, // その 1 画素の、描く絵での幅
+    mirror: [w::TextureView; 2], // 床に映る側の、色と奥行き
+    floors: w::Texture,          // 粗く見た画面の、映している床が見える所
+    frames: [w::BindGroup; 2],   // 画面と、床に映る側を描くときの、共通の束
+    blur: Step,
+    steps: Vec<Step>,
+    expose: w::BindGroup,
+    hud: w::Texture,
 }
 
 impl Targets {
-    fn new(ctx: &Context, width: usize, height: usize, fine: bool) -> Self {
-        let target = |format, size, usage| {
+    fn new(ctx: &Context, width: usize, height: usize, fine: bool) -> Targets {
+        let target = |(width, height): (usize, usize), format, sample_count| {
             ctx.device.create_texture(&w::TextureDescriptor {
                 label: None,
+                size: extent(width, height),
+                mip_level_count: 1,
+                sample_count,
+                dimension: w::TextureDimension::D2,
                 format,
-                size,
-                usage,
+                usage: w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            }).create_view(&Default::default())
+        };
+        let across = |tall: usize| (tall * width / height).max(2).next_multiple_of(2);
+        let drawn = if fine { (width, height) } else { ((width / 2).max(1), (height / 2).max(1)) };
+        let (low, cells) = ((across(LOW), LOW), (across(CELLS), CELLS));
+        let [scene, near, glow, veil] = [COLOR, CLOSE, LIGHT, CLOSE].map(|format| target(drawn, format, 1));
+        let [mirror, deep] = [COLOR, DEPTH].map(|format| target(low, format, 1));
+        let glass = target((low.0 / 2, low.1 / 2), COLOR, 1);
+        // 煙の塊は、CPU で描く絵と同じ細かさで重ねる。もっと細かいと、ふちが固く見える
+        let fold = (drawn.1 as f32 / HEIGHT as f32).max(1.0);
+        let heaped = ((drawn.0 as f32 / fold).ceil() as usize, (drawn.1 as f32 / fold).ceil() as usize);
+        let heaps = [(); HEAPS].map(|_| {
+            let heap = [(); 2].map(|_| target(heaped, LIGHT, 1));
+            let group = ctx.bind(&ctx.heap, &heap.each_ref().map(w::BindingResource::TextureView));
+            (heap, group)
+        });
+        // 絵ごとに書き込むもの
+        let [hud, floors] = [((width, height), PICTURE), (Scout::size(drawn.0, drawn.1), w::TextureFormat::R8Unorm)].map(|((width, height), format)| {
+            ctx.device.create_texture(&w::TextureDescriptor {
+                label: None,
+                size: extent(width, height),
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: w::TextureDimension::D2,
+                format,
+                usage: w::TextureUsages::TEXTURE_BINDING | w::TextureUsages::COPY_DST,
                 view_formats: &[],
             })
-        };
-        let size = if fine { extent(width, height) } else { extent(width / 2, height / 2) };
-        let depth =
-            target(DEPTH, size, w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::TEXTURE_BINDING).create_view(&Default::default());
-        let depth_group = bind(&ctx.device, &ctx.smoke.get_bind_group_layout(2), &[w::BindingResource::TextureView(&depth)]);
-        let scene =
-            target(HDR, size, w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::TEXTURE_BINDING).create_view(&Default::default());
-        let hud = target(COLOR, extent(width, height), w::TextureUsages::TEXTURE_BINDING | w::TextureUsages::COPY_DST);
-        let value = ctx.device.create_buffer(&w::BufferDescriptor {
-            label: Some("exposure"),
-            size: 4,
-            usage: w::BufferUsages::STORAGE,
-            mapped_at_creation: false,
         });
-        let exposure = bind(
-            &ctx.device,
-            &ctx.expose.get_bind_group_layout(0),
-            &[w::BindingResource::TextureView(&scene), value.as_entire_binding(), ctx.uniform.as_entire_binding()],
-        );
-        let group = bind(
-            &ctx.device,
-            &ctx.finish.get_bind_group_layout(0),
-            &[
-                ctx.uniform.as_entire_binding(),
-                w::BindingResource::TextureView(&scene),
-                w::BindingResource::TextureView(&hud.create_view(&Default::default())),
-                w::BindingResource::Sampler(&ctx.linear),
-                value.as_entire_binding(),
-            ],
-        );
-        Self { exposure, depth_group, size: (width, height, fine), depth, scene, hud, group }
-    }
-}
 
-struct Map {
-    key: usize,
-    buffers: Buffers,
-    draws: Vec<(usize, Range<u32>)>,
-    materials: Vec<w::BindGroup>,
-    groups: [w::BindGroup; 2],
+        let view = |view| w::BindingResource::TextureView(view);
+        let (soft, main) = (w::BindingResource::Sampler(&ctx.soft), ctx.views[0].as_entire_binding());
+        // 番号は、finish.wgsl のもの
+        let step = |wash: Wash, own: &[(u32, w::BindingResource)], targets: &[&w::TextureView], level| {
+            let group = ctx.gather(&ctx.washes[wash as usize].get_bind_group_layout(0), own);
+            Step { wash, group, targets: targets.iter().copied().cloned().collect(), level }
+        };
+        let air = ctx.air.create_view(&Default::default());
+        let picked = [(0, main.clone()), (1, soft.clone()), (2, view(&scene)), (3, view(&near)), (4, view(&glow)), (5, view(&air)), (13, view(&veil))];
+        // 半分ずつ縮めた升と、それを粗い方から広げて足していくもの
+        let mut sizes = vec![cells];
+        for i in 0..varm::overlay::SHARE.len() - 1 {
+            sizes.push((sizes[i].0.div_ceil(2), sizes[i].1.div_ceil(2)));
+        }
+        let light = |size: &(usize, usize)| target(*size, LIGHT, 1);
+        let (small, wide): (Vec<_>, Vec<_>) = (sizes.iter().map(light).collect(), sizes[..sizes.len() - 1].iter().map(light).collect());
+        let mut steps = vec![step(Wash::Shrink, &picked, &[&small[0]], 0)];
+        steps.extend((1..small.len()).map(|i| step(Wash::Halve, &[(6, view(&small[i - 1]))], &[&small[i]], 0)));
+        steps.extend((0..wide.len()).rev().map(|i| {
+            step(Wash::Spread, &[(1, soft.clone()), (6, view(&small[i])), (7, view(wide.get(i + 1).unwrap_or(&small[i + 1])))], &[&wide[i]], i as u32)
+        }));
+        let exposure = ctx.buffer(w::BufferUsages::STORAGE, &[0; 4]);
+        let hud_view = hud.create_view(&Default::default());
+        let last = [(6, view(&wide[0])), (9, view(&ctx.grains)), (10, view(&hud_view)), (11, exposure.as_entire_binding())];
+        steps.push(step(Wash::Develop, &[&picked[..], &last].concat(), &[], 0));
+
+        let (shadows, dark) = (stacked(&ctx.shadows), ctx.dark.create_view(&Default::default()));
+        Targets {
+            size: (width, height, fine),
+            drawn,
+            low,
+            cells,
+            many: [COLOR, CLOSE, DEPTH].map(|format| target(drawn, format, SAMPLES)),
+            frames: std::array::from_fn(|i| {
+                // 床に映る側では、床に映る景色は使わない
+                let glass = if i == 0 { &glass } else { &ctx.grains };
+                ctx.bind(&ctx.frame, &[ctx.views[i].as_entire_binding(), soft.clone(), view(glass), ctx.shades.as_entire_binding(), view(&shadows), view(&dark)])
+            }),
+            blur: step(Wash::Blur, &[(1, soft.clone()), (2, view(&mirror)), (14, view(&floors.create_view(&Default::default())))], &[&glass], 0),
+            expose: ctx.gather(&ctx.expose.get_bind_group_layout(0), &[(0, main.clone()), (6, view(&small[0])), (12, exposure.as_entire_binding())]),
+            steps,
+            scene,
+            near,
+            glow,
+            veil,
+            heaps,
+            heaped,
+            fold,
+            mirror: [mirror, deep],
+            floors,
+            hud,
+        }
+    }
 }
 
 pub struct Gpu {
     ctx: Context,
     targets: Targets,
     map: Option<Map>,
-    active: bool,
-    has_smoke: bool,
-    view: [[f32; 4]; 10],
+    people: People,
+    sprigs: Sprigs,
+    effects: Effects,
+    active: bool, // この絵で、マップを描くか
+    view: View,
+    low: View, // 床に映る側
+    mirror: Option<Camera>,
+    turned: bool, // 床に映る側に描いているか
     filter: bool,
     fine: bool,
     glow: bool,
-    opaque: Batch,
-    effects: Batch,
-    meshes: Buffers,
-    sprites: Buffers,
-    images: Vec<w::BindGroup>,
-    cached: HashMap<usize, usize>,
-    marks: Vec<(usize, Mark)>,
-    record: Option<(w::Texture, usize, u8)>,
-    label: Vec<u32>,
+    haze: f32, // 霞の濃さに掛ける割合
+    lamps: Vec<Lamp>, // 次の begin から始まる絵で点く明かり
+    clock: f32, // その絵の時刻（秒）
+    shades: Vec<Shadow>,
+    sheets: usize, // 使った影の絵の数
+    seed: u32, // 粒子の模様を、1 枚ごとにずらす
+}
+
+// 奥行きは、描き終わったら捨てる。1 画素を何点かで描くときは、平均したものを 2 つめの絵に残し、元の点は keep でなければ捨てる
+fn pass<'a>(encoder: &'a mut w::CommandEncoder, colors: &[(&w::TextureView, Option<&w::TextureView>, w::LoadOp<w::Color>)], depth: Option<&w::TextureView>, keep: bool) -> w::RenderPass<'a> {
+    let attachments: Vec<_> = colors.iter().map(|&(view, resolve_target, load)| {
+        let store = if resolve_target.is_some() && !keep { w::StoreOp::Discard } else { w::StoreOp::Store };
+        Some(w::RenderPassColorAttachment { view, resolve_target, ops: w::Operations { load, store } })
+    }).collect();
+    encoder.begin_render_pass(&w::RenderPassDescriptor {
+        color_attachments: &attachments,
+        depth_stencil_attachment: depth.map(|view| w::RenderPassDepthStencilAttachment {
+            view,
+            depth_ops: Some(w::Operations { load: w::LoadOp::Clear(0.0), store: w::StoreOp::Discard }),
+            stencil_ops: None,
+        }),
+        ..Default::default()
+    })
 }
 
 impl Gpu {
-    async fn new(
-        instance: &w::Instance,
-        surface: Option<&w::Surface<'_>>,
-        width: usize,
-        height: usize,
-    ) -> Result<(Self, Option<w::SurfaceConfiguration>), String> {
+    async fn new(instance: &w::Instance, surface: Option<&w::Surface<'_>>, width: usize, height: usize) -> Result<(Gpu, Option<w::SurfaceConfiguration>), String> {
+        // CPU で動く偽の GPU は、確認のときだけ使う
+        let soft = std::env::var_os("VARM_SOFT").is_some();
         let adapter = instance
-            .request_adapter(&w::RequestAdapterOptions {
-                power_preference: w::PowerPreference::HighPerformance,
-                compatible_surface: surface,
-                force_fallback_adapter: false,
-            })
+            .request_adapter(&w::RequestAdapterOptions { power_preference: w::PowerPreference::HighPerformance, compatible_surface: surface, force_fallback_adapter: soft })
             .await
             .ok_or("VARM: GPU が見つかりません")?;
         let info = adapter.get_info();
-        if info.device_type == w::DeviceType::Cpu {
+        if info.device_type == w::DeviceType::Cpu && !soft {
             return Err("VARM: ハードウェア GPU が見つかりません".into());
         }
         eprintln!("VARM: {} ({:?})", info.name, info.backend);
         let (device, queue) = adapter.request_device(&w::DeviceDescriptor::default(), None).await.map_err(|e| e.to_string())?;
         let config = if let Some(s) = surface {
-            let mut cfg = s.get_default_config(&adapter, width as u32, height as u32).ok_or("GPU surface unavailable")?;
-            cfg.format = s
+            let mut config = s.get_default_config(&adapter, width as u32, height as u32).ok_or("GPU surface unavailable")?;
+            config.format = s
                 .get_capabilities(&adapter)
                 .formats
                 .into_iter()
                 .find(|f| matches!(f, w::TextureFormat::Bgra8Unorm | w::TextureFormat::Rgba8Unorm))
                 .ok_or("GPU surface format unsupported")?;
-            cfg.present_mode = w::PresentMode::AutoNoVsync;
-            s.configure(&device, &cfg);
-            Some(cfg)
+            config.present_mode = w::PresentMode::AutoNoVsync;
+            s.configure(&device, &config);
+            Some(config)
         } else {
             None
         };
-        let ctx = Context::new(device, queue, config.as_ref().map_or(COLOR, |c| c.format));
-        let targets = Targets::new(&ctx, width, height, true);
-        let white = ctx.material(&ctx.image(1, 1, &[255; 4], 1));
-        Ok((
-            Self {
-                ctx,
-                targets,
-                map: None,
-                active: false,
-                has_smoke: false,
-                view: [[0.; 4]; 10],
-                filter: true,
-                fine: true,
-                glow: true,
-                opaque: Batch::default(),
-                effects: Batch::default(),
-                meshes: Buffers::default(),
-                sprites: Buffers::default(),
-                images: vec![white],
-                cached: HashMap::new(),
-                marks: Vec::new(),
-                record: None,
-                label: Vec::new(),
-            },
-            config,
-        ))
+        let ctx = Context::new(device, queue, config.as_ref().map_or(PICTURE, |c| c.format));
+        let gpu = Gpu {
+            targets: Targets::new(&ctx, width, height, true),
+            map: None,
+            people: People::new(&ctx),
+            sprigs: Sprigs::new(&ctx),
+            effects: Effects::new(&ctx),
+            ctx,
+            active: false,
+            view: View::zeroed(),
+            low: View::zeroed(),
+            mirror: None,
+            turned: false,
+            filter: true,
+            fine: true,
+            glow: true,
+            haze: 1.0,
+            lamps: Vec::new(),
+            clock: 0.0,
+            shades: Vec::new(),
+            sheets: 0,
+            seed: 1,
+        };
+        Ok((gpu, config))
     }
 
+    // 次の 1 枚を始める
     fn reset(&mut self, width: usize, height: usize) {
-        self.active = false;
-        self.has_smoke = false;
-        self.view[8] = [0.; 4];
-        self.view[9] = [0.; 4];
-        self.opaque.clear();
-        self.effects.clear();
+        (self.active, self.haze) = (false, 1.0);
+        self.view = View::zeroed();
+        (self.people.clear(), self.sprigs.clear(), self.effects.clear(), self.lamps.clear(), self.shades.clear());
+        self.sheets = 0;
         if self.targets.size != (width, height, self.fine) {
             self.targets = Targets::new(&self.ctx, width, height, self.fine);
         }
+        self.seed = self.seed.wrapping_mul(0x9E37_79B1).wrapping_add(0x85EB_CA6B);
+    }
+
+    fn look(&mut self, look: Look) {
+        self.view.look = [if self.glow { look.bloom } else { 0.0 }, look.grain, look.target, look.corner];
     }
 
     fn submit(&mut self, output: &w::TextureView, hud: &[u32], seconds: f32) {
-        self.view[0][3] = (seconds * 1.8).clamp(0., 1.);
-        let ctx = &self.ctx;
-        let t = &self.targets;
+        let Gpu { ctx, targets, map, people, sprigs, effects, .. } = self;
         ctx.queue.write_texture(
-            t.hud.as_image_copy(),
+            targets.hud.as_image_copy(),
             cast_slice(hud),
-            w::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(t.hud.width() * 4), rows_per_image: None },
-            t.hud.size(),
+            w::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(targets.hud.width() * 4), rows_per_image: None },
+            targets.hud.size(),
         );
-        ctx.queue.write_buffer(&ctx.uniform, 0, cast_slice(&self.view));
+        self.view.eye[3] = (seconds * 1.8).clamp(0.0, 1.0);
+        // 面ごとの範囲をシェーダーで探せるように、面の番号の順に並べる
+        self.shades.sort_by(|a, b| a.corner[3].total_cmp(&b.corner[3]));
+        self.view.floor[2] = self.shades.len() as f32;
+        ctx.queue.write_buffer(&ctx.views[0], 0, cast_slice(&[self.view]));
+        ctx.queue.write_buffer(&ctx.shades, 0, cast_slice(&self.shades[..]));
         let mut encoder = ctx.device.create_command_encoder(&Default::default());
-        let color = |view| {
-            Some(w::RenderPassColorAttachment {
-                view,
-                resolve_target: None,
-                ops: w::Operations { load: w::LoadOp::Clear(w::Color::BLACK), store: w::StoreOp::Store },
-            })
+        let wash = |encoder: &mut w::CommandEncoder, step: &Step| {
+            let views: Vec<_> = if step.targets.is_empty() { vec![output] } else { step.targets.iter().collect() };
+            let mut pass = pass(encoder, &views.iter().map(|view| (*view, None, CLEAR)).collect::<Vec<_>>(), None, false);
+            pass.set_pipeline(&ctx.washes[step.wash as usize]);
+            pass.set_bind_group(0, &step.group, &[]);
+            pass.draw(0..3, step.level..step.level + 1);
         };
-        if self.active {
-            let map = self.map.as_ref().unwrap();
-            self.meshes.upload(ctx, &self.opaque);
-            self.sprites.upload(ctx, &self.effects);
-            let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
-                color_attachments: &[color(&t.scene)],
-                depth_stencil_attachment: Some(w::RenderPassDepthStencilAttachment {
-                    view: &t.depth,
-                    depth_ops: Some(w::Operations {
-                        load: w::LoadOp::Clear(0.),
-                        store: if self.has_smoke { w::StoreOp::Store } else { w::StoreOp::Discard },
-                    }),
-                    stencil_ops: None,
-                }),
-                ..Default::default()
-            });
-            pass.set_pipeline(&ctx.opaque);
-            pass.set_bind_group(0, &map.groups[self.filter as usize], &[]);
-            map.buffers.draw(&mut pass, &map.draws, &map.materials);
-            self.meshes.draw(&mut pass, &self.opaque.draws, &self.images);
-            if self.has_smoke {
-                // 煙のあるフレームだけ深度を保存し、読み取り専用で再利用する。
+        if let (true, Some(map)) = (self.active, &map) {
+            let bodies = people.upload(ctx);
+            // 画面では、奥行きだけを先に描く。side が 1 なら、床に映る側
+            let layers = [&[&ctx.depths, &ctx.maps[0]][..], &[&ctx.maps[1]]];
+            let world = |pass: &mut w::RenderPass, side: usize| {
+                pass.set_bind_group(0, &targets.frames[side], &[]);
+                map.draw(pass, self.filter, layers[side]);
+                pass.set_pipeline(&ctx.skies[side]);
+                pass.draw(0..3, 0..1);
+                people.draw(ctx, pass, &bodies, side);
+                if side == 0 {
+                    sprigs.draw(ctx, pass, map.leaves.as_ref());
+                }
+            };
+            if self.mirror.is_some() {
+                ctx.queue.write_buffer(&ctx.views[1], 0, cast_slice(&[self.low]));
+                let mut pass = pass(&mut encoder, &[(&targets.mirror[0], None, CLEAR)], Some(&targets.mirror[1]), false);
+                world(&mut pass, 1);
+                effects.reflect(ctx, &mut pass, targets);
                 drop(pass);
-                pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
-                    color_attachments: &[Some(w::RenderPassColorAttachment {
-                        view: &t.scene,
-                        resolve_target: None,
-                        ops: w::Operations { load: w::LoadOp::Load, store: w::StoreOp::Store },
-                    })],
-                    depth_stencil_attachment: Some(w::RenderPassDepthStencilAttachment {
-                        view: &t.depth,
-                        depth_ops: None,
-                        stencil_ops: None,
-                    }),
-                    ..Default::default()
-                });
-                pass.set_pipeline(&ctx.smoke);
-                pass.set_bind_group(0, &map.groups[self.filter as usize], &[]);
-                pass.set_bind_group(2, &t.depth_group, &[]);
-            } else {
-                pass.set_pipeline(&ctx.transparent);
+                wash(&mut encoder, &targets.blur);
             }
-            self.sprites.draw(&mut pass, &self.effects.draws, &self.images);
-            drop(pass);
-            let mut compute = encoder.begin_compute_pass(&Default::default());
-            compute.set_pipeline(&ctx.expose);
-            compute.set_bind_group(0, &t.exposure, &[]);
-            compute.dispatch_workgroups(1, 1, 1);
+            let [color, near, depth] = &targets.many;
+            world(&mut pass(&mut encoder, &[(color, Some(&targets.scene), CLEAR), (near, Some(&targets.near), CLEAR)], Some(depth), effects.fine()), 0);
+            effects.draw(ctx, &mut encoder, targets);
+            for step in &targets.steps {
+                wash(&mut encoder, step);
+                if let Wash::Shrink = step.wash {
+                    let mut pass = encoder.begin_compute_pass(&Default::default());
+                    pass.set_pipeline(&ctx.expose);
+                    pass.set_bind_group(0, &targets.expose, &[]);
+                    pass.dispatch_workgroups(1, 1, 1);
+                }
+            }
         } else {
-            self.map = None;
-            self.marks.clear();
-        }
-        {
-            let mut pass =
-                encoder.begin_render_pass(&w::RenderPassDescriptor { color_attachments: &[color(output)], ..Default::default() });
-            pass.set_pipeline(&ctx.finish);
-            pass.set_bind_group(0, &t.group, &[]);
-            pass.draw(0..3, 0..1);
+            *map = None;
+            wash(&mut encoder, targets.steps.last().unwrap());
         }
         ctx.queue.submit([encoder.finish()]);
     }
@@ -612,7 +457,7 @@ fn output(ctx: &Context, width: usize, height: usize) -> w::Texture {
     ctx.device.create_texture(&w::TextureDescriptor {
         label: None,
         size: extent(width, height),
-        format: COLOR,
+        format: PICTURE,
         usage: w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::COPY_SRC,
         mip_level_count: 1,
         sample_count: 1,

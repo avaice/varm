@@ -67,7 +67,7 @@ def build(name, only=None):
         # 1 つの階だけのときは、その階の中廊下から始める
         at = [39.0, L.LEVELS[only], -24.0 if name == "opd" else 8.0]
     return {
-        "sun": SUN, "sky": SKY, "areas": lib.areas,
+        "sun": SUN, "sky": SKY, "wear": 0.7, "areas": lib.areas,
         "spawns": {"attack": [{"at": at, "yaw": yaw}], "defend": [{"at": at, "yaw": yaw}]},
         "links": [] if only else seams.links(name),
         "solids": lib.solids,

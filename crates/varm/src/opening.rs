@@ -1,28 +1,29 @@
 // タイトルで流すオープニング。Ruins での 60 秒の場面を、曲に合わせてその場で描き、繰り返す
-// データは varm-tools の opening が作る: 台本（24 コマ/秒）、足す形、曲
+// データは varm-tools の opening が作る: 台本（24 コマ/秒）、小銃の代わりに持つ狙撃銃の形、曲
 //   台本の 1 コマ: カメラ 7（x y z yaw pitch roll zoom）、時刻、色へ寄せる割合、色 3、爆弾の高さ（-1 以下で出さない）、
 //   火花 3（経過、x z）、スコープ、煙の数と煙ごとに 10（x y z 半径 濃さ 経過 色 3 周りの光の割合）、
 //   投げ物の数と投げ物ごとに 3（x y z。y が 50 を超えるものは弾で、高さは y - 100）、人物ごとに 18
 use crate::body::{Body, Pose};
 use crate::cast::{self, Appearance, CAST, FACES};
 use crate::effects::Effects;
-use crate::game::Art;
+use crate::flare::Lamp;
+use crate::fog::{Fog, Lit, layers};
+use crate::game::{Art, bomb_shade};
 use crate::math::{Camera, Vec3, v3};
-use crate::model::{Bone, Corner, Glow, LEVELS, Mesh, Models, Part};
+use crate::model::{Bone, Glow, Models};
 use crate::player::Player;
 use crate::post::{Grade, Look, Post};
 use crate::render::{Draw, Renderer};
 use crate::scene::Scene;
 use crate::sound::RATE;
+use crate::sunlit::Cast;
 use crate::work::Workers;
 use alloc::rc::Rc;
 use alloc::vec::Vec;
+use core::cell::OnceCell;
 
-pub const MAGIC: u32 = u32::from_le_bytes(*b"KOP1");
+pub const MAGIC: u32 = u32::from_le_bytes(*b"KOP2");
 pub const MAP: &str = "ruins";
-// 足す形の並び。小銃の代わりに持つスナイパー、続いて CAST の順に、両手を床へ下ろした上半身
-pub const SNIPER: usize = 0;
-pub const PARTS: usize = 1 + CAST.len();
 
 const FPS: f32 = 24.0;
 const HEAD: usize = 17; // 煙の数の位置
@@ -30,9 +31,11 @@ const ACTOR: usize = 18;
 const PLANTED: f32 = 18.73; // 設置が終わる
 const BLAST: f32 = 58.73;
 const SPOT: Vec3 = v3(90., 4.827, -33.);
-const SCOPED: usize = 7; // スナイパーを持つ人物の番号
+const SCOPED: usize = 7; // 狙撃銃を持つ人物の番号
 // 人物の番号（0〜4 が攻め、5〜9 が守り）ごとの、CAST の見た目。攻めの主役は Shiori、守りの主役は Nana
 const LOOKS: [usize; 10] = [3, 1, 2, 0, 4, 2, 1, 0, 3, 4];
+const HAZE: f32 = 0.3; // 霞の濃さに掛ける割合。奥の暗さを残して、煙と火を引き立てる
+pub const LOOK: Look = Look { bloom: 0.125, grain: 0.7, target: 0.172, corner: 0.0 };
 const FILLS: usize = 12; // 描き始めに、面の絵が揃うのを待って描く回数の上限
 
 struct Cursor<'a>(&'a [u8]);
@@ -52,7 +55,8 @@ impl<'a> Cursor<'a> {
 pub struct Opening {
     frames: Vec<Vec<f32>>,
     cuts: Vec<bool>, // i 番目のコマと次のコマの間で、場面が切り替わる
-    parts: Models,
+    sniper: Models, // 1 つだけ
+    blast: OnceCell<Effects>, // 1 度作った爆発を、時刻だけ変えて描く
     pub music: Rc<[i16]>,
 }
 
@@ -73,14 +77,14 @@ impl Opening {
             frames.push(frame);
         }
         let len = data.word()?;
-        let parts = Models::parts(data.bytes(len)?, PARTS)?;
+        let sniper = Models::parts(data.bytes(len)?, 1)?;
         let len = data.word()?;
         let music: Vec<i16> = data.bytes(len * 4)?.chunks_exact(2).map(|v| i16::from_le_bytes([v[0], v[1]])).collect();
         if frames.is_empty() {
             return None;
         }
         let cuts = cuts(&frames);
-        Some(Opening { frames, cuts, parts, music: music.into() })
+        Some(Opening { frames, cuts, sniper, blast: OnceCell::new(), music: music.into() })
     }
 
     // 1 周の秒数
@@ -188,21 +192,6 @@ fn bulb(t: f32) -> f32 {
     }
 }
 
-// 頂点ごとに混ぜた形。つながりは同じ
-fn blend(from: &Mesh, to: &Mesh, k: f32) -> Mesh {
-    let corners = from.corners.iter().zip(&to.corners).map(|(a, b)| Corner {
-        at: a.at + (b.at - a.at) * k,
-        normal: (a.normal + (b.normal - a.normal) * k).unit(),
-        stuff: b.stuff,
-        shade: a.shade + (b.shade - a.shade) * k,
-        uv: b.uv,
-    }).collect();
-    match &to.atlas {
-        Some(atlas) => Mesh::painted(corners, to.faces.clone(), atlas.clone()),
-        None => Mesh::new(corners, to.faces.clone()),
-    }
-}
-
 // 描く道具。タイトルにいる間だけ持つ
 pub struct Show {
     renderer: Renderer,
@@ -213,7 +202,7 @@ pub struct Show {
 impl Show {
     pub fn new(scene: &Scene, width: usize, height: usize, limit: usize) -> Show {
         let mut post = Post::new();
-        post.look = Look { bloom: 0.115, grain: 3, target: 0.172 };
+        post.look = LOOK;
         Show { renderer: Renderer::new(scene, width, height, limit), post, fresh: true }
     }
 
@@ -224,15 +213,29 @@ impl Show {
         }
     }
 
+    pub fn rushing(&self) -> bool {
+        self.renderer.rushing()
+    }
+
     pub fn quality(&mut self, filter: bool, sharp: bool, glow: bool) {
         (self.renderer.filter, self.renderer.sharp, self.post.glow) = (filter, sharp, glow);
     }
 
-    // 時刻 t の場面を描き、仕上げて out（縦横が scale 倍、1 行 stride 画素）に書く
+    // 時刻 t の場面を描き、仕上げて out（size の大きさ、1 行 stride 画素）に書く
     #[allow(clippy::too_many_arguments)]
-    pub fn draw(&mut self, opening: &Opening, scene: &Scene, art: &Art, t: f32, seconds: f32, out: &mut [u32], stride: usize, scale: usize, workers: &impl Workers) {
-        self.post.grade = Some(Self::render(&mut self.renderer, opening, scene, art, t, core::mem::take(&mut self.fresh), workers));
-        self.post.finish(&mut self.renderer, seconds, out, stride, scale, workers);
+    pub fn draw(&mut self, opening: &Opening, scene: &Scene, art: &Art, t: f32, seconds: f32, out: &mut [u32], stride: usize, size: (usize, usize), workers: &impl Workers) {
+        let Show { renderer, post, fresh } = self;
+        let fresh = core::mem::take(fresh);
+        let mut paint = |renderer: &mut Renderer| {
+            post.grade = Some(Self::render(renderer, opening, scene, art, t, fresh, workers));
+            post.develop(renderer, seconds, workers);
+        };
+        if size == (renderer.width, renderer.height) && renderer.fits(out, stride) {
+            renderer.on(out, stride, paint);
+        } else {
+            paint(renderer);
+            post.enlarge(renderer, out, stride, size, workers);
+        }
     }
 
     pub fn render(r: &mut impl Draw, opening: &Opening, scene: &Scene, art: &Art, t: f32, fresh: bool, workers: &impl Workers) -> Grade {
@@ -240,14 +243,6 @@ impl Show {
         let mut c = Camera::new(v3(a[0], a[1], a[2]), a[3].to_radians(), a[4].to_radians());
         let (s, k) = (libm::sinf(a[5].to_radians()), libm::cosf(a[5].to_radians()));
         (c.right, c.up) = (c.right * k + c.up * s, c.up * k - c.right * s);
-        r.begin(scene, &c, a[6], workers);
-        for _ in 0..if fresh { FILLS } else { 0 } {
-            if r.settled() {
-                break;
-            }
-            r.begin(scene, &c, a[6], workers);
-        }
-
         let t = a[7];
         let spot = SPOT + v3(0., a[12], 0.);
         let shown = a[12] > -1.;
@@ -260,9 +255,17 @@ impl Show {
         let grenades: Vec<&[f32]> = a[at + 1..at + 1 + count * 3].chunks_exact(3).collect();
         at += 1 + count * 3;
 
+        let blast = (t >= BLAST && shown).then(|| opening.blast.get_or_init(|| {
+            let mut effects = Effects::new(727);
+            effects.explode(scene, spot + v3(0., 0.34, 0.));
+            effects
+        }));
+        let mut lamps = blast.map_or(Vec::new(), |blast| blast.lamps(t - BLAST));
+
         let models = &art.models;
         let mut lights = Vec::new();
         let mut flashes: f32 = 0.;
+        let mut people = Vec::new();
         for m in a[at..].chunks_exact(ACTOR) {
             let id = m[0] as usize;
             let place = v3(m[1], m[2], m[3]);
@@ -273,81 +276,96 @@ impl Show {
             }
             let blue = if place.x > 32. { v3(0.10, 0.15, 0.23) } else { v3(0.21, 0.12, 0.075) };
             let local = scene.light_at(place + v3(0., 1., 0.));
-            // 爆弾のランプは顔の色を変えない程度に。撃ったときの光は橙
-            let warm = v3(1., 0.36, 0.14) * (bulb * 0.16 / libm::powf(0.4 + (spot - place).length(), 2.0)) + v3(1., 0.42, 0.12) * (m[8] * 0.55);
+            // 爆弾のランプは、顔の色を変えない程度に
+            let warm = v3(1., 0.36, 0.14) * (bulb * 0.16 / libm::powf(0.4 + (spot - place).length(), 2.0));
             let glow = Glow { soft: blue * 0.56 + local * 0.245 + warm, hard: v3(0.225, 0.176, 0.142) + local * 0.245 + warm, dir: v3(-0.42, 0.78, -0.47) };
             body.stage(m[5], m[6].to_radians(), (m[9], m[10]), m[7], glow);
             let pose = Pose { glance: m[11].to_radians(), tilt: m[12].to_radians(), kneel: m[13], twist: m[14].to_radians(), sway: m[16], reach: m[17] };
-            let look = LOOKS[id % LOOKS.len()];
-            let who = CAST[look];
-            let reached = &opening.parts.0[SNIPER + 1 + look];
-            let stock = &models.0[who.start() + cast::UPPER];
-            // 伸ばしている途中は、伸ばす前と伸ばした形を混ぜる
-            // Blender で作ったキャラは、手を伸ばした形がないので、そのままの上半身
-            let fits = (0..LEVELS).all(|l| stock[l].corners.len() == reached[l].corners.len());
-            let blended: Option<Part> = (fits && pose.reach > 0. && pose.reach < 1.)
-                .then(|| core::array::from_fn(|l| blend(&stock[l], &reached[l], pose.reach)));
-            let upper = if pose.reach <= 0. || !fits { None } else { Some(blended.as_ref().unwrap_or(reached)) };
-            let extra = (id == SCOPED).then_some(&opening.parts.0[SNIPER]);
+            let who = CAST[LOOKS[id % LOOKS.len()]];
+            let sniper = (id == SCOPED).then_some(&opening.sniper.0[0]);
             let expression = FACES[(m[15] as usize).min(FACES.len() - 1)];
-            body.draw_posed(r, &c, models, &art.shadow, Appearance { who, side: id / CAST.len(), expression }, Some((pose, upper, extra)));
+            let (looks, staged) = (Appearance { who, side: id / CAST.len(), expression }, Some((pose, sniper)));
             if m[8] > 0. {
-                lights.push((body.muzzle_posed(pose, extra.is_some()), m[8]));
+                let (muzzle, way) = body.muzzle_posed(pose, sniper.is_some());
+                lights.push((muzzle, way, m[8]));
+                lamps.push(Lamp { at: muzzle, power: v3(2.6, 1.1, 0.35) * m[8], size: 0.45, dark: None });
                 flashes = flashes.max(m[8]);
             }
+            people.push((body, looks, staged));
+        }
+        // 煙は、ランプと撃った光が中から照らす
+        let lamp = Bone::new(spot, 0.6, 0.).place(v3(0.125, 0.175, 0.078));
+        let mut glows: Vec<(Vec3, Vec3)> = lights.iter().map(|(at, _, l)| (*at, v3(2.6, 1.3, 0.42) * *l)).collect();
+        glows.push((lamp, v3(1., 0.1, 0.03) * bulb));
+        if let Some(blast) = blast {
+            glows.extend(blast.lamps(t - BLAST).iter().map(|lamp| (lamp.at, lamp.power * 0.12)));
+        }
+        let lits: Vec<[Lit; 1]> = smokes.iter().map(|m| {
+            let at = v3(m[0], m[1], m[2]);
+            let soft = (scene.light_at(at) * m[9] + v3(m[6], m[7], m[8])) * 1.3;
+            [Lit { at, soft, over: soft, sun: Vec3::default() }]
+        }).collect();
+        let fogs: Vec<Fog> = smokes.iter().zip(&lits).map(|(m, lits)| Fog { at: lits[0].at, radius: m[3], age: m[5], cover: m[4], lights: lits, sun: scene.sun, lamps: &glows }).collect();
+        for i in 0..if fresh { 1 + FILLS } else { 1 } {
+            if i > 0 && r.settled() {
+                break;
+            }
+            fogs.iter().for_each(|fog| r.shroud(&fog.core()));
+            r.haze(HAZE);
+            r.lamps(lamps.clone());
+            r.clock(t);
+            r.begin(scene, &c, a[6], workers);
+        }
+        if let Some(blast) = blast {
+            blast.stain(r, &c);
+        }
+        for (body, looks, staged) in &people {
+            body.shade_posed(r, &c, scene, models, *looks, *staged, false, (&mut Cast::default(), false));
+            body.draw_posed(r, &c, models, *looks, *staged);
         }
         let b = Bone::new(spot, 0.6, 0.);
         if shown {
             let glow = Glow { soft: v3(0.21, 0.24, 0.33), hard: v3(0.54, 0.4, 0.32), dir: v3(-0.42, 0.78, -0.47) };
+            bomb_shade(r, scene, &c, &models.0[cast::BOMB], &b);
             r.mesh(&c, &models.0[cast::BOMB][0], &b, &cast::colors(CAST[0], 0), &glow);
         }
-        r.meshes(workers);
-        let lamp = b.place(v3(0.125, 0.175, 0.078));
-        if bulb > 0. {
-            r.disc(&c, lamp, 0.28, v3(5., 0.08, 0.015), bulb * 0.74, true);
-            r.disc(&c, lamp, 0.075, v3(6., 1.2, 0.1), bulb, true);
-        }
-        for g in &grenades {
-            if g[1] > 50. {
-                // 弾。光る点
-                let p = v3(g[0], g[1] - 100., g[2]);
-                r.disc(&c, p, 0.016, v3(5., 3.2, 1.2), 0.8, true);
-                r.disc(&c, p, 0.006, v3(8., 7., 5.), 1.0, true);
-            } else {
-                r.disc(&c, v3(g[0], g[1], g[2]), 0.06, v3(0.05, 0.06, 0.05), 1.0, false);
-            }
-        }
-        for (p, l) in &lights {
-            r.disc(&c, *p, 0.46, v3(5., 1.7, 0.3), l * 0.78, true);
-            r.disc(&c, *p, 0.135, v3(7., 5., 2.), *l, true);
-        }
-        // 火花と爆発は、毎回始めから同じように動かす
+        r.meshes(&c, workers);
+        // 火花は、毎回始めから同じように動かす
         let mut fx = Effects::new(727);
         if a[13] > 0. {
             for _ in 0..3 {
                 fx.burst(v3(a[14], 4.95, a[15]), v3(0., 1., 0.), v3(4., 1.6, 0.2), 20);
             }
             fx.step(a[13]);
-            fx.draw(r, &c);
         }
-        if t >= BLAST && shown {
-            fx.explode(spot + v3(0., 0.34, 0.));
-            fx.step(t - BLAST);
-            fx.draw(r, &c);
-        }
-        // 煙は遠い順に重ねる。ランプと撃った光が中から照らす
-        let mut order = smokes;
-        let far = |m: &[f32]| (v3(m[0], m[1], m[2]) - c.eye).length();
-        order.sort_by(|p, q| far(q).total_cmp(&far(p)));
-        for m in order {
-            let p = v3(m[0], m[1], m[2]);
-            let mut color = scene.light_at(p) * m[9] + v3(m[6], m[7], m[8]);
-            color = color + v3(1., 0.1, 0.03) * (bulb * 0.9 / libm::powf(0.6 + (lamp - p).length(), 2.0));
-            for (q, l) in &lights {
-                color = color + v3(1., 0.5, 0.16) * (l * 1.6 / libm::powf(0.8 + (*q - p).length(), 2.0));
+        layers(r, &c, fogs, |r, here| {
+            if bulb > 0. && here(lamp) {
+                r.disc(&c, lamp, 0.28, v3(5., 0.08, 0.015), bulb * 0.74, true);
+                r.disc(&c, lamp, 0.075, v3(6., 1.2, 0.1), bulb, true);
             }
-            r.smoke(&c, p, m[3], color, m[4], m[5], workers);
-        }
+            for g in &grenades {
+                // 高さに 100 を足してあるのは、弾。光る点
+                let bullet = g[1] > 50.;
+                let p = v3(g[0], if bullet { g[1] - 100. } else { g[1] }, g[2]);
+                if !here(p) {
+                    continue;
+                }
+                if bullet {
+                    r.disc(&c, p, 0.016, v3(5., 3.2, 1.2), 0.8, true);
+                    r.disc(&c, p, 0.006, v3(8., 7., 5.), 1.0, true);
+                } else {
+                    r.disc(&c, p, 0.06, v3(0.05, 0.06, 0.05), 1.0, false);
+                }
+            }
+            for (i, (p, way, l)) in lights.iter().enumerate().filter(|(_, (p, ..))| here(*p)) {
+                // 炎の形は、撃つたびに変える
+                r.blaze(&c, *p, *way, 0.42, libm::floorf(t * 12.0) * 2.4 + i as f32, *l);
+            }
+            fx.draw(r, &c, 0.0, here);
+            if let Some(blast) = blast {
+                blast.draw(r, &c, t - BLAST, here);
+            }
+        });
         Grade { flash: flashes, mix: a[8], color: [a[9], a[10], a[11]], scope: a[16] }
     }
 }
@@ -375,7 +393,7 @@ mod tests {
 
     #[test]
     fn yaw_turns_the_short_way() {
-        let opening = Opening { frames: alloc::vec![frame(0.0, 170.0), frame(0.0, -170.0), frame(0.0, -150.0)], cuts: alloc::vec![false, false, true], parts: Models(Vec::new()), music: Rc::from([0i16; 2]) };
+        let opening = Opening { frames: alloc::vec![frame(0.0, 170.0), frame(0.0, -170.0), frame(0.0, -150.0)], cuts: alloc::vec![false, false, true], sniper: Models(Vec::new()), blast: OnceCell::new(), music: Rc::from([0i16; 2]) };
         let yaw = opening.at(0.5 / FPS)[3];
         assert!((yaw - 180.0).abs() < 0.01, "{yaw}");
     }

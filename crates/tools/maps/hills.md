@@ -4,13 +4,25 @@
 
 ![平面図](../../../docs/hills-layout.svg)
 
-[hills.py](hills.py) が hills.json と平面図を、[../textures/hills.swift](../textures/hills.swift) が材質の絵（`hl_*.png`、93 枚）を書く。
+[hills.py](hills.py) が hills.json と平面図を書く。材質の絵（`hl_*`）は、3 つのスクリプトが分けて描く。
+
+| スクリプト | 描く物 |
+|---|---|
+| [../textures/hills.swift](../textures/hills.swift) | 石、床、木、金物、荷さばき場、机まわり、館名の外の看板 |
+| [../textures/midtown.py](../textures/midtown.py) | 葉、ガラスの壁、窓、手すりのガラス、高層棟、となりと向かいのビル、店先、館名 |
+| [../textures/twigs.py](../textures/twigs.py) | 木と生け垣の表面に散らす枝先 |
+| [../textures/niwa.py](../textures/niwa.py) | 木の幹 |
 
 ```bash
 swiftc -O crates/tools/textures/hills.swift -o build/fps/hills-textures && build/fps/hills-textures crates/tools/textures
+python3 crates/tools/textures/midtown.py
+python3 crates/tools/textures/twigs.py hl_twig hl_hedge_twig
+python3 crates/tools/textures/niwa.py hl_bark
 python3 crates/tools/maps/hills.py
 ./dev.sh bake hills
 ```
+
+hills.swift の絵のうち、並べて貼る物は、[finer.py](../textures/finer.py) で 2 倍の細かさにしてある。swift で描き直した材質には、かけ直す（使い方はファイルの先頭にある）。同じ名前の `.jpg` が残っていると、ゲームは描き直した `.png` を使わない。
 
 ## 歩いて確かめる
 
@@ -22,7 +34,7 @@ python3 crates/tools/maps/hills.py
 
 ## 形
 
-低層部は 48 × 32 m、2 階建て（2F の EV ホールだけ北へ 5 m 出る）。歩ける床は 2,588 m²。
+低層部は 48 × 32 m、2 階建て（2F の EV ホールだけ北へ 5 m 出る）。歩ける床は 2,579 m²。
 
 | 階 | 床の高さ | 西 | 中 | 東 |
 |---|---:|---|---|---|
@@ -69,8 +81,12 @@ python3 crates/tools/maps/hills.py
 | B | 島型の机 10 列（低い衝立、モニター、椅子）、書庫、コピー機、ホワイトボード、窓 |
 | ギャラリア | 柱、案内カウンター、カフェの店先、自販機 2 台（広場からの射線を切る） |
 | 荷さばき場 | 荷さばき台（1 m、車止め）、2 t の箱車、パレット、カゴ台車、梁、消火栓 |
-| 広場 | 鉢植えの木 3 本、植え込み、車止め、街灯 |
+| 広場 | 植え込みの木 3 本、生け垣、車止め、街灯 |
 | 外 | 2F のカーテンウォール、館名、庇、荷さばき場のシャッターの箱、39 階建ての高層棟（屋上 165 m）、東西のとなりのビル、南の生垣と柵、通りと向かいのビル |
+
+木は、丸い葉の塊（`lump`）を 14 個重ね、その表面に枝先の絵を散らしてある（材質の `twig`。当たり判定はない）。枝先は、1 本ずつ風で揺れる。生け垣と植え込みは、これまでどおり 1 つの箱で、同じように枝先が付く。
+
+2 階のガラスの壁の絵には、向かいの街並みがぼんやり映っている。ガラスの継ぎ目は、`hills.py` が置く 1.8 m おきの方立に重なるように描いてあるので、方立の間隔を変えたら、`midtown.py` の `curtain` も合わせる。
 
 ## check（`./dev.sh hills check`）
 
@@ -84,7 +100,7 @@ python3 crates/tools/maps/hills.py
 - 開始時の見通し：見える組なし（25 組）
 - 最初に撃ち合える時間：7.0 秒（大階段の途中と A、14 m）
 - 長い射線：30 m を超えるものなし
-- 床の明るさ：中央の 1/4 より暗い所は 4 m²
+- 床の明るさ：中央の 1/4 より暗い所は 1 m²
 - 詰まり・面の重なり・areas の外・黒い画面：なし
 
 ## BOT の試合

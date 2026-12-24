@@ -17,7 +17,7 @@ pub fn preview(map: &Path, materials: &Path) -> Result<Preview, String> {
     let floor = level.areas.iter().map(|(p, _)| p.y).fold(f32::INFINITY, f32::min).ceil();
     let mut roofs = Heights::new();
     let cell = |v: f32| (v / STEP).round() as i32;
-    for solid in &level.solids {
+    for solid in level.firm() {
         let (a, b) = (solid.min, solid.max);
         let size = b - a;
         if b.y - floor < 2.4 || size.x.min(size.z) < 1.5 || size.x * size.z < 10.0 {
@@ -44,7 +44,7 @@ pub fn preview(map: &Path, materials: &Path) -> Result<Preview, String> {
             }
         }
     }
-    let nav = varm::nav::Nav::from_parts(&level.solids, &level.attack, &level.defend);
+    let nav = varm::nav::Nav::from_parts(level.firm(), &level.attack, &level.defend);
     Ok((outline(if buildings.is_empty() { &roofs } else { &buildings }, true), nav))
 }
 

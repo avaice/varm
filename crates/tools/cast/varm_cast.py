@@ -4,16 +4,20 @@
 #   ns['survey'](GLB)                 # 大きさ・色・腕の位置を調べる（設定を書く前）
 #   ns['prepare']('<名前>', GLB)        # 読み込み・腕を構える・作業用の形
 #   ns['preview']()                   # 部位の分け方を色で見る（設定を直したら何度でも）
-#   ns['build']()                     # 段階・UV・焼き付け・表情・cast/<名前>.kpc
+#   ns['build']()                     # 段階・UV・焼き付け・表情・build/cast/<名前>.kpc（detail.py の元になる）
 # キャラごとの値は cast/<名前>.py に書く（shiori.py が例）
 # 座標は Blender のまま（Z が上、-Y が前、キャラの右手が -X）。単位は m
 import os
 import time
 from types import SimpleNamespace
 
-import bmesh
-import bpy
 import numpy as np
+
+try:
+    import bmesh
+    import bpy
+except ImportError:
+    pass  # detail.py は、設定と腕を曲げる計算だけを、Blender の外で使う
 
 HERE = os.path.dirname(__file__) + '/'
 REPO = os.path.normpath(HERE + '../../..') + '/'
@@ -79,6 +83,7 @@ DEFAULTS = dict(
     FACE_CENTER=(0.0, 1.565), FACE_SPAN=0.15,  # 表情の絵に写す範囲（X, Z の中心と幅）
     FACE_TOP=0.075,               # 表情の面の上端（FACE_CENTER の Z から）。前髪を含めない高さにする
     EYES=None, EYE=(80, 74), MOUTH=None,       # 表情の絵（512 四方、上が 0）の上の目と口
+    LASH_ENDS=(),                 # 開いた目のまつ毛の端が、表情の絵の外に出ている所（絵の左上からの割合で、左、上、右、下）
     LINE=(0.24, 0.11, 0.12), LIP=(0.62, 0.24, 0.28), TONGUE=(0.88, 0.48, 0.50),
     hair=colors_none,             # 髪の色
     LOD_RATIOS=None,              # optional three geometry ratios, near to far
@@ -98,6 +103,7 @@ DEFAULTS = dict(
     upper=None,                   # 腰より下でも上半身と一緒に動かす頂点（上着の裾、かばん）
     extra=None,                   # 消す頂点（原画にない物）
     bake_hide=None,               # 焼く前に元の形から消す頂点（前髪の隙間から奥の肌を焼かないため）
+    MEND=None,                    # 腕が体に付いていて、模様がない所の埋め方（detail.py が使う。書き方は SKILL.md）
 )
 
 C = SimpleNamespace(**DEFAULTS)
@@ -1342,7 +1348,7 @@ def hide_for_bake(src):
 
 
 def build(name=None, out=None):
-    # 作業用の形から、部位・段階・模様・表情を作り、cast/<名前>.kpc に書く
+    # 作業用の形から、部位・段階・模様・表情を作り、build/cast/<名前>.kpc に書く。ゲームに入れる形は、これを元に detail.py が作る
     use(name or C.NAME)
     os.makedirs(TEXTURES, exist_ok=True)
     t = time.time()
@@ -1385,7 +1391,8 @@ def build(name=None, out=None):
         if thigh is not None:
             row.append(thigh)
         parts.append(row)
-    path = out or HERE + C.NAME + '.kpc'
+    path = out or REPO + 'build/cast/' + C.NAME + '.kpc'
+    os.makedirs(os.path.dirname(path), exist_ok=True)
     report = export(path, parts, atlases, legs)
     print(f'build: {time.time() - t:.0f} 秒 → {path}（{os.path.getsize(path) // 1024} KB）')
     print('膝・足首の中心（VARM）:', np.round(legs[0], 3), np.round(legs[1], 3))

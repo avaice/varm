@@ -1,23 +1,29 @@
 // 対戦の進行。5 対 5 で、爆弾を置く側と守る側に分かれてラウンドを重ねる。TDM では倒されても生き返り、倒した数を競う
+use crate::around::Around;
 use crate::actor::{Actor, FLASH};
-use crate::body::{self, Body, Place};
+use crate::body::{Body, Fit, Place, SKYLIGHT, lit, near, rough};
 use crate::cast::{self, Appearance, CAST, Expression};
 use crate::bot::{Brain, Post, flat};
 use crate::chat::{Chat, Tone, Topic};
 use crate::effects::{Dice, Effects};
-use crate::grenade::{self, Grenade, Smoke, Toss, Tossed};
+use crate::flare::{Lamp, arriving};
+use crate::fog::{layers, probe};
+use crate::held::{Held, Shine};
+use crate::grenade::{self, Grenade, SMOKE, Smoke, Toss, Tossed};
 use crate::math::{Camera, Vec3, v3};
 use crate::mind::Mind;
-use crate::model::{Bone, Glow, Models};
+use crate::model::{Bone, Models, Part};
+use crate::motes::{self, Mote, Motes};
 use crate::nav::{Nav, covered, sees, walled};
-use crate::objects::{Held, Panel, Picture, Tint};
 use crate::player::{Input, Player, SPEED};
 use crate::radio::{Area, Radio, Say};
-use crate::render::Draw;
+use crate::render::{Draw, HALF_WIDTH};
 use crate::roster::{LUCK, PEOPLE, between, draft};
 use crate::scene::Scene;
+use crate::shade::{Limb, Shade};
 use crate::sound::{Noise, Sound};
 use crate::sprite::Sprite;
+use crate::sunlit::{Cast, Caster};
 use crate::surface::Mark;
 use crate::sweep::Sweep;
 use crate::tactics::Tactics;
@@ -43,6 +49,9 @@ pub const DEFUSE: f32 = 6.0;
 pub const SITE_REACH: f32 = 0.6;
 const ARM: f32 = 1.3; // 爆弾に手の届く距離
 const BLAST: f32 = 14.0;
+const FIRE: Vec3 = v3(2.6, 1.6, 0.75); // 撃った瞬間の火が、まわりを照らす強さ
+const LIFT: Vec3 = v3(0.0, 0.3, 0.0); // 爆発の始まる所の、爆弾の底からの高さ
+const CORNER: f32 = HALF_WIDTH * 1.3; // 画面の角までの傾き
 pub const HIT: f32 = 0.25; // 当たった印を出す秒数
 pub const BADGE: f32 = 2.4; // キルバッジを出す秒数
 const DYING: f32 = 2.0; // 倒れてから、味方の視点に移るまで
@@ -63,12 +72,11 @@ pub struct Art {
     pub guns: [Held; WEAPONS], // Weapon の順
     pub scratch: Held,
     pub models: Models,
-    pub shadow: Picture,
 }
 
 impl Art {
     pub fn new(guns: [Sprite; WEAPONS], scratch: Sprite, models: Models) -> Art {
-        Art { guns: guns.map(Held::new), scratch: Held::new(scratch), models, shadow: body::shadow() }
+        Art { guns: guns.map(Held::new), scratch: Held::new(scratch), models }
     }
 }
 
@@ -166,6 +174,9 @@ pub struct Game {
     pub phase: Phase,
     pub time: f32, // この段階の残り
     elapsed: f32, // 試合時計が止まっている間も表情は動く
+    motes: Motes,
+    casts: Vec<Cast>, // 兵士の、日なたに落ちる影
+    drawn: usize, // 描いた枚数
     pub round: u32, // 0 から
     pub score: [u32; 2], // 陣営ごと
     pub won: (usize, Why), // 前のラウンドを取った陣営と、その理由
@@ -208,6 +219,7 @@ pub struct Game {
     pub swapped: f32, // その武器に持ち替えてからの秒数
     stride: f32,
     light: Vec3,
+    around: Around, // 手に持った物に映る、まわりの明るさ
     fired: bool,
     pub noises: Vec<Noise>, // この周で鳴った音
     pub scratch: f32, // 盤を押さえた位置からの移動量（8 分音符単位）
@@ -286,6 +298,9 @@ impl Game {
             phase: Phase::Ready,
             time: READY,
             elapsed: 0.0,
+            motes: Motes::new(),
+            casts: Vec::new(),
+            drawn: 0,
             round: 0,
             score: [0, 0],
             won: (0, Why::Time),
@@ -328,6 +343,7 @@ impl Game {
             swapped: f32::MAX,
             stride: 0.0,
             light: v3(0.5, 0.5, 0.5),
+            around: Around::default(),
             fired: false,
             noises: Vec::new(),
             haptics: Haptics::default(),
@@ -402,6 +418,7 @@ impl Game {
         self.badge = None;
         self.grenades.clear();
         self.smokes.clear();
+        self.effects.clear();
         self.tossed.clear();
         self.sweep.reset();
 
@@ -437,6 +454,7 @@ impl Game {
         self.greet();
         self.watched = self.me.unwrap_or(self.watched);
         self.light = scene.light_at(self.actors[self.watched].chest());
+        self.around = Around::default();
     }
 
     // TDM で生き返らせる。敵から見えず、なるべく遠い所に出す
@@ -476,6 +494,7 @@ impl Game {
             (self.dead, self.badge) = (0.0, None);
             self.hurt.clear();
             self.light = scene.light_at(self.actors[i].chest());
+            self.around = Around::default();
         }
     }
 
@@ -662,7 +681,8 @@ impl Game {
             self.suspect(1 - grenade.team, at);
             self.noises.push(Noise { sound: Sound::Pop, at: Some(at), level: if smoke { 0.3 } else { 1.0 } });
             if smoke {
-                self.smokes.push(Smoke { at: at + v3(0.0, 1.2, 0.0), age: 0.0 });
+                let at = at + v3(0.0, 1.2, 0.0);
+                self.smokes.push(Smoke { at, age: 0.0, light: probe(scene, at, SMOKE) });
                 continue;
             }
             self.effects.burst(at, v3(0.0, 1.0, 0.0), v3(0.8, 0.8, 0.8), 14);
@@ -862,6 +882,7 @@ impl Game {
         let mut seconds = seconds;
         if let (Phase::Fight, Bomb::Planted { at, left }) = (self.phase, self.bomb) {
             self.bomb = Bomb::Planted { at, left: left - seconds };
+            self.effects.prepare(scene, at + LIFT, 16);
             if left <= seconds {
                 self.explode(scene, at);
             }
@@ -1264,7 +1285,7 @@ impl Game {
             camera.eye + dir * range
         };
         let eyes = who == self.watched;
-        let muzzle = if eyes { camera.eye + camera.forward * 0.9 + camera.right * 0.11 - camera.up * 0.09 } else { self.actors[who].body.muzzle() };
+        let muzzle = if eyes { camera.eye + camera.forward * 0.9 + camera.right * 0.11 - camera.up * 0.09 } else { self.actors[who].body.muzzle().0 };
         self.effects.tracer(muzzle, end);
         if eyes {
             // スナイパーの薬莢は、次の弾を送るまで出ない
@@ -1414,7 +1435,7 @@ impl Game {
         self.bomb = Bomb::Exploded(at);
         self.haptics.blast = self.me.is_some();
         self.blast = 1.0;
-        self.effects.explode(at + v3(0.0, 0.3, 0.0));
+        self.effects.explode(scene, at + LIFT);
         for sound in [Sound::Blast, Sound::Rumble] {
             self.noises.push(Noise { sound, at: Some(at), level: 1.0 });
         }
@@ -1461,6 +1482,7 @@ impl Game {
         self.stride += actor.player.pace() * seconds * 8.5;
         let light = scene.light_at(actor.player.at + v3(0.0, 1.0, 0.0));
         self.light = self.light + (light - self.light) * (seconds * 6.0).min(1.0);
+        self.around.update(scene, actor.player.eye(), seconds);
     }
 
     // 次の味方の目に移る
@@ -1522,91 +1544,202 @@ impl Game {
         for (face, mark) in self.marks.drain(..) {
             renderer.mark(face, mark);
         }
-        let camera = self.camera();
+        let (camera, art) = (self.camera(), self.art.clone());
+        let hold = self.hold();
+        if let Some((gun, shift, zoom)) = hold {
+            renderer.covered(&art.guns[gun], shift, zoom);
+        }
+        for smoke in &self.smokes {
+            renderer.shroud(&smoke.fog(scene, &[]).core());
+        }
+        let mut lamps = self.lamps(scene, &camera);
+        // 自分の銃の火が銃と手に当てる光は、銃の絵の方に焼いてある
+        let near = arriving(&lamps, camera.eye);
+        let fire = self.actors[self.watched].flash / FLASH;
+        if fire > 0.0 && hold.is_some() {
+            lamps.push(Lamp { at: camera.eye + camera.forward * 0.9 + camera.right * 0.11, power: FIRE * fire, size: 0.5, dark: None });
+        }
+        let glows: Vec<(Vec3, Vec3)> = lamps.iter().map(|lamp| (lamp.at, lamp.power)).collect();
+        renderer.lamps(lamps);
+        renderer.clock(self.elapsed);
         renderer.begin(scene, &camera, self.zoom(), workers);
-        let art = self.art.clone();
         if self.mode == Mode::Walk {
-            for i in 1..self.actors.len() {
-                if self.actors[i].alive() {
-                    self.actors[i].body.draw(renderer, &camera, &art.models, &art.shadow, self.appearance(i));
-                }
+            let others = (1..self.actors.len()).filter(|i| self.actors[*i].alive());
+            others.clone().for_each(|i| self.actors[i].body.shade(renderer, &camera, scene, &art.models, self.appearance(i), false));
+            others.for_each(|i| self.actors[i].body.draw(renderer, &camera, &art.models, self.appearance(i)));
+            if let Some(below) = renderer.mirror(&camera) {
+                renderer.turn();
+                renderer.motes(&below, self.motes.bulbs(&scene.air, &below, CORNER / self.zoom(), self.elapsed));
+                renderer.turn();
             }
-            renderer.meshes(workers);
+            renderer.meshes(&camera, workers);
+            let drift = self.drift(scene, &camera);
+            Game::float(renderer, &camera, &drift, &|_| true);
             return;
         }
+        self.effects.stain(renderer, &camera);
         self.bomb_draw(renderer, scene, &camera);
 
         // 近い順に描くと、隠れる画素を塗らずに済む
         let mut order: Vec<usize> = (0..self.actors.len()).filter(|i| *i != self.watched || !self.actors[*i].alive() && self.dead > 0.9).collect();
         let gap = |i: usize| (self.actors[i].player.at - camera.eye).length();
         order.sort_by(|a, b| gap(*a).total_cmp(&gap(*b)));
-        for i in order {
-            let actor = &self.actors[i];
-            actor.body.draw(renderer, &camera, &art.models, &art.shadow, self.appearance(i));
-        }
-        renderer.meshes(workers);
-        for actor in self.actors.iter().enumerate().filter(|(i, actor)| *i != self.watched && actor.flash > 0.0).map(|(_, actor)| actor) {
-            renderer.disc(&camera, actor.body.muzzle(), 0.16, v3(3.6, 2.2, 0.9), actor.flash / FLASH, true);
-        }
-        if let Bomb::Planted { at, left } = self.bomb {
-            // 残りが少ないほど、速く光る
-            if beep(left) {
-                renderer.disc(&camera, bomb_bone(at).place(v3(0.125, 0.175, 0.078)), 0.22, v3(3.8, 0.35, 0.12), 0.9, true);
+        // 自分の影も落とす。体は見えない。影の形は、半分ずつ交互に作り直す
+        let mut casts = core::mem::take(&mut self.casts);
+        casts.resize_with(self.actors.len(), Cast::default);
+        self.drawn += 1;
+        for ((i, actor), cast) in self.actors.iter().enumerate().zip(&mut casts) {
+            let own = i == self.watched && !order.contains(&i);
+            if !own || actor.alive() {
+                actor.body.shade_posed(renderer, &camera, scene, &art.models, self.appearance(i), None, own, (cast, (i + self.drawn) % 2 == 0));
             }
         }
-        self.effects.draw(renderer, &camera);
-        for grenade in &self.grenades {
-            renderer.disc(&camera, grenade.at, 0.07, v3(0.05, 0.06, 0.05), 1.0, false);
+        self.casts = casts;
+        for i in &order {
+            self.actors[*i].body.draw(renderer, &camera, &art.models, self.appearance(*i));
         }
-        // 遠い煙から順に重ねる
-        self.smokes.sort_by(|a, b| (b.at - camera.eye).length().total_cmp(&(a.at - camera.eye).length()));
-        for smoke in &self.smokes {
-            let light = scene.light_at(smoke.at) * 0.34 + v3(0.03, 0.03, 0.03);
-            renderer.smoke(&camera, smoke.at, smoke.radius(), light, smoke.cover(), smoke.age, workers);
+        // 床に映る電球と人物
+        if let Some(below) = renderer.mirror(&camera) {
+            renderer.turn();
+            renderer.motes(&below, self.motes.bulbs(&scene.air, &below, CORNER / self.zoom(), self.elapsed));
+            for i in &order {
+                self.actors[*i].body.draw(renderer, &below, &art.models, self.appearance(*i));
+            }
+            renderer.turn();
         }
+        renderer.meshes(&camera, workers);
+        let drift = self.drift(scene, &camera);
+        layers(renderer, &camera, self.smokes.iter().map(|smoke| smoke.fog(scene, &glows)).collect(), |renderer, here| {
+            for (i, actor) in self.actors.iter().enumerate().filter(|(i, actor)| *i != self.watched && actor.flash > 0.0) {
+                // 炎の形は、撃つたびに変える
+                let ((at, way), turn) = (actor.body.muzzle(), (actor.ammo as usize + i) as f32 * 2.4);
+                if here(at) {
+                    renderer.blaze(&camera, at, way, 0.32, turn, actor.flash / FLASH);
+                }
+            }
+            if let Some(lamp) = self.beacon().filter(|lamp| here(*lamp)) {
+                renderer.disc(&camera, lamp, 0.22, v3(3.8, 0.35, 0.12), 0.9, true);
+            }
+            Game::float(renderer, &camera, &drift, here);
+            self.effects.draw(renderer, &camera, 0.0, here);
+            for grenade in self.grenades.iter().filter(|grenade| here(grenade.at)) {
+                renderer.disc(&camera, grenade.at, 0.07, v3(0.05, 0.06, 0.05), 1.0, false);
+            }
+        });
 
-        let actor = &self.actors[self.watched];
-        if !actor.alive() || actor.scoped {
-            return;
+        let Some((gun, shift, zoom)) = hold else { return };
+        let (gun, actor) = (&art.guns[gun], &self.actors[self.watched]);
+        let flash = actor.flash / FLASH;
+        if flash > 0.0 {
+            let (unit, muzzle) = (gun.sprite.unit, gun.sprite.muzzle);
+            renderer.flash((muzzle.0 / unit * zoom + shift.0, muzzle.1 / unit * zoom + shift.1), 0.115, self.flash_turn, flash);
         }
-        let (gun, spec) = (&art.guns[actor.weapon as usize], actor.weapon.spec());
+        let light = v3(self.light.x.clamp(0.16, 1.5), self.light.y.clamp(0.16, 1.5), self.light.z.clamp(0.16, 1.5)) + near * 0.4;
+        // 銃の明かりは、撃った瞬間の火。ターンテーブルの明かりは、点いたままのランプ
+        let fire = v3(1.5, 0.95, 0.45) * flash;
+        let lamp = if actor.weapon.gun() { fire * 6.0 } else { v3(1.0, 1.0, 1.0) };
+        let shine = Shine { all: light + fire * 0.2, lobes: self.around.lobes(&camera, scene.sun), lamp };
+        let turn = (self.record * 256.0) as i32 as u8;
+        renderer.held(gun, shift, zoom, &shine, turn);
+        if actor.weapon == Weapon::Turntable {
+            // 盤の左手前で、回転の接線に沿って手を動かす
+            let offset = 0.090 * self.scratch.clamp(-1.5, 1.5);
+            let hand = (shift.0 - offset, shift.1 - offset * 0.65);
+            renderer.held(&art.scratch, hand, zoom, &shine, 0);
+        }
+    }
+
+    // 爆弾の明かりが今点いていれば、その場所。残りが少ないほど、速く光る
+    fn beacon(&self) -> Option<Vec3> {
+        let Bomb::Planted { at, left } = self.bomb else { return None };
+        beep(left).then(|| bomb_bone(at).place(v3(0.125, 0.175, 0.078)))
+    }
+
+    // この絵の間だけ点く明かり。自分の銃の火は入れない
+    fn lamps(&self, scene: &Scene, camera: &Camera) -> Vec<Lamp> {
+        let mut lamps = self.effects.lamps(0.0);
+        // 壁や煙の向こうの明かりが、まわりの明るさで分からないようにする
+        let seen = |at: Vec3| {
+            let way = at - camera.eye;
+            scene.trace(camera.eye, way.unit(), way.length()).is_none() && !self.smokes.iter().any(|smoke| smoke.hides(camera.eye, at))
+        };
+        for (_, actor) in self.actors.iter().enumerate().filter(|(i, actor)| *i != self.watched && actor.flash > 0.0) {
+            let (muzzle, _) = actor.body.muzzle();
+            if seen(muzzle) {
+                lamps.push(Lamp { at: muzzle, power: FIRE * (actor.flash / FLASH), size: 0.4, dark: None });
+            }
+        }
+        if let Some(lamp) = self.beacon().filter(|lamp| seen(*lamp)) {
+            lamps.push(Lamp { at: lamp + v3(0.0, 0.1, 0.0), power: v3(0.16, 0.012, 0.005), size: 0.3, dark: None });
+        }
+        lamps
+    }
+
+    // 飾りの電球、湯気、雪と埃
+    fn drift(&mut self, scene: &Scene, camera: &Camera) -> [Vec<Mote>; 3] {
+        let wide = CORNER / self.zoom();
+        let bulbs = self.motes.bulbs(&scene.air, camera, wide, self.elapsed).to_vec();
+        [bulbs, motes::steam(&scene.air, camera, self.elapsed), self.motes.gather(&scene.air, camera, wide, self.elapsed).to_vec()]
+    }
+
+    // そのうち、here が true を返す場所の物を描く
+    fn float(renderer: &mut impl Draw, camera: &Camera, [bulbs, steam, motes]: &[Vec<Mote>; 3], here: &dyn Fn(Vec3) -> bool) {
+        let some = |list: &[Mote]| list.iter().copied().filter(|mote| here(mote.at)).collect::<Vec<_>>();
+        renderer.motes(camera, &some(bulbs));
+        for puff in steam.iter().filter(|puff| here(puff.at)) {
+            renderer.disc(camera, puff.at, puff.radius, puff.color, puff.cover, false);
+        }
+        renderer.motes(camera, &some(motes));
+    }
+
+    // 手に持った武器の番号と、画面の上でのずれと、大きさ。見えていなければ None
+    fn hold(&self) -> Option<(usize, (f32, f32), f32)> {
+        let actor = &self.actors[self.watched];
+        if self.mode == Mode::Walk || !actor.alive() || actor.scoped {
+            return None;
+        }
+        let spec = actor.weapon.spec();
         // 歩くと揺れ、撃つと手前に跳ね、弾倉を替える間や爆弾を触る間は下がる。持ち替えると下から出てくる
         let pace = actor.player.pace().min(1.0);
         let walk = (libm::sinf(self.stride) * 0.010 * pace, (1.0 - libm::fabsf(libm::cosf(self.stride))) * 0.012 * pace);
         let down = if actor.reload > 0.0 { ease((spec.reload - actor.reload) * 3.5).min(ease(actor.reload * 3.0)) } else { ease(actor.act * 4.0) * 1.2 };
         let down = down.max(ease(actor.raise / spec.raise) * 1.6);
         let (kick, zoom) = if actor.weapon.gun() { ((actor.kick * 0.006, actor.kick * 0.010), 1.0 + actor.kick * 0.045) } else { ((0.0, 0.0), 1.0) };
-        let shift = (walk.0 + self.sway.0 + kick.0 + down * 0.05, walk.1 + self.sway.1 + kick.1 + down * 0.40);
-        let flash = actor.flash / FLASH;
-        if flash > 0.0 {
-            let (unit, muzzle) = (gun.sprite.unit, gun.sprite.muzzle);
-            renderer.flash((muzzle.0 / unit * zoom + shift.0, muzzle.1 / unit * zoom + shift.1), 0.17, self.flash_turn, flash);
-        }
-        let fire = v3(1.5, 0.95, 0.45) * flash;
-        let light = v3(self.light.x.clamp(0.16, 1.5), self.light.y.clamp(0.16, 1.5), self.light.z.clamp(0.16, 1.5));
-        let turn = (self.record * 256.0) as i32 as u8;
-        renderer.held(gun, shift, zoom, Tint::new(light + fire), turn);
-        if actor.weapon == Weapon::Turntable {
-            // 盤の左手前で、回転の接線に沿って手を動かす
-            let offset = 0.090 * self.scratch.clamp(-1.5, 1.5);
-            let hand = (shift.0 - offset, shift.1 - offset * 0.65);
-            renderer.held(&art.scratch, hand, zoom, Tint::new(light), 0);
-        }
+        Some((actor.weapon as usize, (walk.0 + self.sway.0 + kick.0 + down * 0.05, walk.1 + self.sway.1 + kick.1 + down * 0.40), zoom))
     }
 
     fn bomb_draw(&self, renderer: &mut impl Draw, scene: &Scene, camera: &Camera) {
         let (Bomb::Dropped(at) | Bomb::Defused(at) | Bomb::Planted { at, .. }) = self.bomb else { return };
-        let Some(size) = renderer.size_at(camera, at, 0.4) else { return };
-        let light = scene.light_at(at + v3(0.0, 0.4, 0.0));
-        let glow = Glow { soft: light * 0.9, hard: light * 0.6, dir: v3(0.35, 0.80, 0.48) };
-        let side = v3(0.28, 0.0, 0.0);
-        renderer.panel(camera, &Panel { picture: &self.art.shadow, origin: at - side + v3(0.0, 0.004, -0.2), s: side * 2.0, t: v3(0.0, 0.0, 0.4), tint: Tint::new(Vec3::default()), solid: false });
-        renderer.mesh(camera, &self.art.models.0[cast::BOMB][(size < 120.0) as usize + (size < 60.0) as usize], &bomb_bone(at), &cast::colors(CAST[0], ATTACK), &glow);
+        if renderer.size_at(camera, at, 0.4).is_none() {
+            return;
+        }
+        let (glow, _) = lit(scene, at + v3(0.0, 0.4, 0.0));
+        let bone = bomb_bone(at);
+        let bomb = &self.art.models.0[cast::BOMB];
+        bomb_shade(renderer, scene, camera, bomb, &bone);
+        renderer.mesh(camera, &bomb[Fit::new(renderer, camera).level(&bomb[0], &bone)], &bone, &cast::colors(CAST[0], ATTACK), &glow);
     }
 }
 
 fn bomb_bone(at: Vec3) -> Bone {
     Bone::new(at, 0.6, 0.0)
+}
+
+// 床に置いた爆弾の影
+pub fn bomb_shade(renderer: &mut impl Draw, scene: &Scene, camera: &Camera, bomb: &Part, bone: &Bone) {
+    let (at, wide) = (bone.at, v3(0.25, 0.0, 0.25));
+    if let Some(mut caster) = Caster::new(scene, renderer, camera, at, at - wide, at + wide + v3(0.0, 0.3, 0.0)) {
+        caster.add(&bomb[rough(caster.slack())], bone, None);
+        let mut shades = Vec::new();
+        caster.cast(&mut shades);
+        shades.iter().for_each(|shade| renderer.shade(camera, shade));
+    }
+    let floors = scene.floors(at, 0.4);
+    let power = scene.sunlit.dim(scene, &floors, at);
+    if power > 0.0 {
+        let across = |y: f32, z: f32| Limb { from: bone.place(v3(-0.13, y, z)), to: bone.place(v3(0.13, y, z)), thick: (0.06, 0.06) };
+        renderer.shade(camera, &Shade::new(&[across(0.05, -0.05), across(0.05, 0.05), across(0.15, -0.04), across(0.15, 0.04)], at.y, SKYLIGHT, power, floors, near(renderer, camera, at)));
+    }
 }
 
 // 爆弾が光っている間か。残りが少ないほど間隔が短い

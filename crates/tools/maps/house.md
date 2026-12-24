@@ -72,7 +72,7 @@ python3 crates/tools/maps/house.py
 
 - 物は 1 個の箱で済ませず、部品で組む：トラック（運転台・窓・荷台・車輪）、乗用車、ソファ（座・背・ひじ掛け）、ボックス席、1 本脚のテーブル、スツール、ビールの樽、両面の棚と段ボール、便器と小便器、自販機、バス停（屋根・ガラス・両脇の広告板）
 - 看板は `wall_sign()` で部屋の壁を名前で指して貼る。口に掛かる、壁からはみ出す、天井に掛かるときは生成が止まる。非常口と関係者以外立入禁止は口の上
-- 材質は前の版の `hs_` と、HILLS の `hl_glass` `hl_tire` `hl_truck_box` `hl_carton` `hl_vend_body` `hl_vending_*`、病院の `ho_porcelain` を使う（絵は描き足していない）
+- 材質は前の版の `hs_` と、HILLS の `hl_glass` `hl_tire` `hl_truck_box` `hl_carton` `hl_vend_body` `hl_vending_*`、病院の `ho_porcelain` を使う。ポスター（`hs_poster_0`〜`5`）は、1 色刷りのチラシを壁にテープで貼ったもの（[../textures/kanban.py](../textures/kanban.py)）
 - 光：部屋ごとに天井の灯りを 5 m おき。A はピンク・青・琥珀、B・ホワイエ・エントランス・クロークは電球色、裏方は白。通りの街灯とテラスの灯り
 
 ## 確かめ方

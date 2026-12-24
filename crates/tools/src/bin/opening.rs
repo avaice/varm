@@ -1,79 +1,26 @@
 // タイトルで流すオープニングのデータを作る
 //   opening <出力.bin> <台本.txt> <曲.m4a>
 // 台本は opening/timeline.py が書く、1 行 1 コマ（24 fps）。曲は 48kHz・左右の AAC で、頭から 1 周分を使う
+#[path = "models/carve.rs"]
+mod carve;
+#[path = "models/parallel.rs"]
+mod parallel;
+#[path = "models/props.rs"]
+#[allow(dead_code)] // 残りは models が使う
+mod props;
+#[path = "models/sheet.rs"]
+mod sheet;
+#[path = "models/simplify.rs"]
 #[allow(dead_code)]
-#[path = "models/shape.rs"]
-mod shape;
+mod simplify;
+#[path = "models/tree.rs"]
 #[allow(dead_code)]
-#[path = "models/outfit.rs"]
-mod outfit;
+mod tree;
+#[path = "models/unwrap.rs"]
+mod unwrap;
 
-use varm::body::WAIST;
-use varm::cast::{self, CAST};
-use varm::math::{Vec3, v3};
-use varm::model::{Mesh, Models, Part};
-use varm::opening::{MAGIC, PARTS, SNIPER};
-use shape::Shape;
-
-// 手に持つ ASW.338。寸法は一人称の絵（gun.rs）と同じ mm で、握りを小銃の握りの位置に合わせる
-fn sniper(level: usize) -> Mesh {
-    let mut s = Shape::new(level);
-    let at = |x: f32, y: f32, z: f32| v3(100. + x, 1490. + y, 310. + z);
-    // z に沿った丸い部品。(z, 半径)
-    let round = |s: &mut Shape, stuff, y: f32, points: &[(f32, f32)]| {
-        let mut path: Vec<(Vec3, f32)> = vec![(at(0., y, points[0].0 - 0.5), 0.5)];
-        path.extend(points.iter().map(|&(z, r)| (at(0., y, z), r)));
-        let last = points[points.len() - 1].0;
-        path.push((at(0., y, last + 0.5), 0.5));
-        s.tube(stuff, &path);
-    };
-    // z に沿った角張った部品。(z, 下, 上, 半幅)
-    let bar = |s: &mut Shape, stuff, points: &[(f32, f32, f32, f32)]| {
-        let (first, last) = (points[0], points[points.len() - 1]);
-        let mut rows = vec![((first.0 - 0.5, first.1, first.2, first.3), 0.02)];
-        rows.extend(points.iter().map(|&p| (p, 1.)));
-        rows.push(((last.0 + 0.5, last.1, last.2, last.3), 0.02));
-        let square = |v: f32| v.signum() * v.abs().powf(0.35);
-        s.rings(stuff, rows.len(), [16, 12, 8, 8][level], |j, a| {
-            let ((z, low, high, wide), k) = rows[j];
-            at(wide * k * square(a.sin()), (low + high) * 0.5 + (high - low) * 0.5 * k * square(a.cos()), z)
-        });
-    };
-    let (gun, sand) = (cast::GUN, cast::TAN);
-    // 銃身、マズルブレーキ、機関部、レール、ボルト
-    round(&mut s, gun, 0., &[(95., 14.), (766., 11.)]);
-    round(&mut s, gun, 0., &[(766., 13.5), (846., 13.5)]);
-    round(&mut s, gun, 0., &[(-165., 13.5), (-135., 17.5), (95., 17.5)]);
-    bar(&mut s, gun, &[(-130., 14., 25., 10.5), (100., 14., 25., 10.5)]);
-    s.tube(gun, &[(at(12., 1., -118.), 5.5), (at(56., -10., -126.), 4.5)]);
-    s.ball(gun, at(64., -12., -127.), v3(11., 11., 11.));
-    // スコープ
-    round(&mut s, gun, 60., &[(-175., 20.5), (-110., 20.5), (-75., 15.), (125., 15.), (175., 31.), (245., 31.)]);
-    round(&mut s, cast::GLASS, 60., &[(-177., 17.), (-175.6, 17.)]);
-    round(&mut s, cast::GLASS, 60., &[(245.6, 27.), (247., 27.)]);
-    s.tube(gun, &[(at(0., 66., 25.), 14.5), (at(0., 101., 25.), 14.5), (at(0., 102., 25.), 0.5)]);
-    s.tube(gun, &[(at(10., 60., 25.), 13.), (at(40., 60., 25.), 13.), (at(41., 60., 25.), 0.5)]);
-    for z in [-50., 85.] {
-        round(&mut s, sand, 60., &[(z - 9., 19.5), (z + 9., 19.5)]);
-        bar(&mut s, sand, &[(z - 9., 22., 46., 12.), (z + 9., 22., 46., 12.)]);
-    }
-    // 砂色のストック。前の台、機関部の下、頬当て、床尾
-    bar(&mut s, sand, &[(0., -53., 15., 26.), (355., -53., 15., 26.), (398., -18., 15., 23.)]);
-    bar(&mut s, gun, &[(105., -28., -2., 26.8), (375., -28., -2., 26.8)]);
-    bar(&mut s, sand, &[(-135., -60., -12., 26.), (30., -60., -12., 26.)]);
-    bar(&mut s, sand, &[(-290., -44., 4., 21.), (-120., -44., 4., 21.)]);
-    bar(&mut s, sand, &[(-307., 8., 26., 18.5), (-183., 8., 26., 18.5)]);
-    for z in [-285., -205.] {
-        s.tube(gun, &[(at(0., 0., z), 3.5), (at(0., 10., z), 3.5)]);
-    }
-    bar(&mut s, sand, &[(-383., -124., 8., 23.), (-275., -124., 8., 23.), (-247., -60., 5., 21.)]);
-    bar(&mut s, gun, &[(-401., -125., 9.5, 22.5), (-383., -125., 9.5, 22.5)]);
-    // 握り、弾倉、用心鉄
-    s.tube(gun, &[(at(0., -54., -102.5), 0.5), (at(0., -55., -103.), 19.5), (at(0., -150., -135.), 18.5), (at(0., -151., -135.5), 0.5)]);
-    bar(&mut s, gun, &[(0., -100., -50., 14.), (68., -100., -50., 14.)]);
-    bar(&mut s, gun, &[(-82., -91., -84., 5.5), (-10., -91., -84., 5.5)]);
-    s.finish(WAIST)
-}
+use varm::model::Models;
+use varm::opening::MAGIC;
 
 const RATE: usize = 48_000;
 const FPS: usize = 24;
@@ -122,21 +69,8 @@ fn main() -> Result<(), String> {
         frame.iter().for_each(|v| data.extend_from_slice(&v.to_le_bytes()));
     }
 
-    // 部品: スナイパー、続いて 5 人の、両手を床へ下ろした上半身
-    let mut parts: Vec<Part> = (0..PARTS).map(|_| Part::default()).collect();
-    parts[SNIPER] = std::array::from_fn(sniper);
-    for (i, who) in CAST.into_iter().enumerate() {
-        parts[SNIPER + 1 + i] = std::array::from_fn(|level| {
-            let (mut low, mut high) = (Shape::new(level), Shape::new(level));
-            outfit::upper(&mut low, who);
-            outfit::reaching(&mut high, who, 1.0);
-            let (low, high) = (low.finish(WAIST), high.finish(WAIST));
-            // 途中の姿勢は、伸ばす前の形と頂点ごとに混ぜて作る
-            assert!(low.corners.len() == high.corners.len() && low.faces == high.faces, "{who:?}: 手を伸ばすと形のつながりが変わります");
-            high
-        });
-    }
-    let meshes = Models(parts).write();
+    // 小銃の代わりに持つ狙撃銃
+    let meshes = Models(vec![props::sniper()]).write();
     data.extend_from_slice(&(meshes.len() as u32).to_le_bytes());
     data.extend_from_slice(&meshes);
 

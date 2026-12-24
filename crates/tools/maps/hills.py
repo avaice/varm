@@ -8,6 +8,7 @@
 import json
 import os
 from math import cos, sin
+import random
 import re
 import sys
 
@@ -29,7 +30,7 @@ FALLBACK = [
     ("hl_stone", "wall"), ("hl_plaster", "wall"), ("hl_concrete", "wall"), ("hl_neighbor", "wall"),
     ("hl_ceiling", "ceiling"), ("hl_slab", "ceiling"),
     ("hl_wood", "crate"), ("hl_desk", "crate"), ("hl_pallet", "crate"), ("hl_carton", "crate"),
-    ("hl_leaf", "crate"), ("hl_bark", "crate"),
+    ("hl_leaf", "crate"), ("hl_hedge", "crate"), ("hl_bark", "crate"),
     ("hl_alu", "steel"), ("hl_stainless", "steel"), ("hl_gate", "steel"), ("hl_rubber", "steel"),
     ("hl_cage", "steel"), ("hl_tire", "steel"), ("hl_truck", "steel"),
 ]
@@ -43,6 +44,7 @@ def material(name):
 
 m = Map("hills")
 m.light(sun=(0.35, 0.8, -0.5), color=(5.4, 5.0, 4.3), horizon=(1.5, 1.6, 1.8), zenith=(0.55, 0.8, 1.4), glow=(1.0, 0.8, 0.55))
+m.wear = 0.25
 
 
 # 壁。gaps は扉などの開口 (a, b) か (a, b, 高さ)。開口の上は y1 まで壁で埋める
@@ -140,29 +142,28 @@ def straight(x0, x1, z0, sides, mat="hl_granite", glass=True):
         m.box("hl_stone", (xa - 0.05, xb + 0.05), (0, F2 + 1.2), (zc + 0.866 * SB - 0.4, z0 + RUN - 0.03))
 
 
-# 植え込みの木。石の鉢、幹、斜めに傾けた葉の塊を 8 つ
+# 植え込みの木。石の鉢、幹と枝、丸い葉の塊。葉の一枚ずつは、材質 hl_leaf の twig が塊の表面に散らす
 def tree(x, z, y=0.0, pot=1.8, crown=1.4, planter=True):
+    rng = random.Random(f"{x} {z}")
     y0 = y
     if planter:
         m.box("hl_stone", (x - pot / 2, x + pot / 2), (y, y + 0.75), (z - pot / 2, z + pot / 2))
         m.box("hl_soil", (x - pot / 2 + 0.08, x + pot / 2 - 0.08), (y + 0.75, y + 0.8), (z - pot / 2 + 0.08, z + pot / 2 - 0.08))
         y0 = y + 0.8
-    m.cylinder("hl_bark", (x, y0, z), (x, y0 + 2.6, z), 0.13, 8)
-    m.cylinder("hl_bark", (x, y0 + 2.0, z), (x + 0.5, y0 + 3.1, z - 0.3), 0.07, 6)
-    m.cylinder("hl_bark", (x, y0 + 2.2, z), (x - 0.45, y0 + 3.2, z + 0.35), 0.07, 6)
-    # 葉の塊。幹の上の楕円体の中に、小さな箱を散らす
-    seed = int(abs(x * 7 + z * 13)) % 97
-    for i in range(16):
-        u = ((seed + i * 0.618) * 0.6180339) % 1
-        w = ((seed * 3 + i * 0.414) * 0.7548777) % 1
-        t = ((seed * 7 + i * 0.732) * 0.5698403) % 1
-        ang = u * 6.2832
-        rad = crown * (0.25 + 0.75 * w ** 0.5)
-        cx, cz = x + rad * cos(ang), z + rad * sin(ang)
-        cy = y0 + 2.5 + crown * (0.2 + 1.2 * t) - 0.3 * rad / crown
-        r = crown * (0.32 + 0.18 * t)
-        m.box("hl_leaf", (cx - r, cx + r), (cy - r * 0.75, cy + r * 0.75), (cz - r, cz + r),
-              rotate=(round(u * 50 - 25), round(w * 90), round(t * 50 - 25)))
+    fork = (x + rng.uniform(-0.12, 0.12), y0 + 2.2, z + rng.uniform(-0.12, 0.12))
+    m.cone("hl_bark", (x, y0, z), fork, 0.15, 0.10, 7)
+    # 真ん中の大きな塊のまわりに、小さな塊を、らせんに並べる
+    middle = (fork[0], y0 + 2.5 + 0.75 * crown, fork[2])
+    around = lambda way, up, out, tall: (middle[0] + crown * out * cos(way) * (1 - up * up) ** 0.5, middle[1] + crown * tall * out * up, middle[2] + crown * out * sin(way) * (1 - up * up) ** 0.5)
+    m.lump("hl_leaf", middle, (crown * 0.80, crown * 0.62, crown * 0.80), seed=rng.randrange(1 << 30))
+    spin = rng.uniform(0, 6.28)
+    for i in range(13):
+        way, up = spin + i * 2.39996, 0.94 - 1.52 * (i + 0.5) / 13
+        # 枝先の葉に隠れるので、塊は 6 つの面で足りる
+        at, size = around(way, up, rng.uniform(0.84, 1.02), 0.80), crown * rng.uniform(0.35, 0.50) * 0.80
+        m.lump("hl_leaf", at, (size, size * rng.uniform(0.70, 0.88), size * rng.uniform(0.85, 1.1)), rng.uniform(0, 360), rng.uniform(-18, 18), sides=6, seed=rng.randrange(1 << 30))
+        if up < 0.1 and i % 2 == 0:                       # 下の方の塊へ伸びる枝
+            m.cone("hl_bark", [a - 0.12 * (b - a) for a, b in zip(fork, at)], at, 0.065, 0.03, 5)
 
 
 # 島型の机。x0..x1 に背中合わせの 2 列、真ん中に低い衝立。席ごとにモニター、1 席おきに椅子
@@ -204,7 +205,7 @@ m.box("floor", (-24, 24), (-0.3, 0), (20, 32))
 # 南の植え込み（広場の端）。向こうは歩道と車道
 # 葉は地面から 1 つの箱。石の段に重ねると、継ぎ目の縁に立てて越えられる
 m.box("hl_stone", (-24, 24), (0, 0.15), (-26.4, -25.3))
-m.box("hl_leaf", (-24, 24), (0.15, 1.4), (-26.4, -25.4))
+m.box("hl_hedge", (-24, 24), (0.15, 1.4), (-26.4, -25.4))
 # 生垣の中の柵（越えられないように 2.1 m）。支柱 2 m おき、上に横の桟
 m.box("hl_alu", (-24, 24), (2.0, 2.1), (-25.95, -25.85))
 for i in range(25):
@@ -215,16 +216,16 @@ m.box("hl_asphalt", (-40, 40), (-0.3, 0), (-40, -30))
 m.box("hl_sidewalk", (-40, 40), (-0.3, 0.15), (-44, -40))
 for x in (-30, -16, -2, 12, 26):
     tree(x, -28.2, y=0.15, crown=1.2, planter=False)
-# 東西のとなりのビル。1 階は店のガラス
+# 東西のとなりのビル。1 階は店のガラス。店の幅は 3.6 m で、端を世界の座標で 3.6 m の倍数にそろえる
 m.box("hl_neighbor_a", (-40, -23.85), (0, 34), (-27.5, 0))
-m.box("hl_neighbor_base", (-23.85, -23.75), (0, 3.6), (-25.5, -1))
+m.box("hl_neighbor_base", (-23.85, -23.75), (0, 3.6), (-25.2, -0.15))
 m.box("hl_neighbor_b", (23.85, 40), (0, 26), (-27.5, 0))
-m.box("hl_neighbor_base", (23.75, 23.85), (0, 3.6), (-25.5, -1))
+m.box("hl_neighbor_base", (23.75, 23.85), (0, 3.6), (-25.2, -0.15))
 # 通りの向かいのビル
 m.box("hl_neighbor_c", (-40, -12), (0, 28), (-60, -44))
-m.box("hl_curtain", (-12, 10), (0, 40), (-60, -44))
+m.box("hl_tower", (-12, 10), (0, 40), (-60, -44))
 m.box("hl_neighbor_a", (10, 40), (0, 22), (-60, -44))
-for x0, x1 in ((-39, -13), (-11, 9), (11, 39)):
+for x0, x1 in ((-39.6, -14.4), (-10.8, 7.2), (10.8, 39.6)):
     m.box("hl_neighbor_base", (x0, x1), (0, 3.6), (-44, -43.9))
 
 # ---- 外壁と屋根 ----
@@ -252,7 +253,7 @@ while x < 23.5:
     x += 1.8
 # ロビーの入口：庇、館名、自動扉の枠
 m.box("hl_alu", (-23.85, -6.15), (3.0, 3.2), (-3.0, -0.15))
-sign("hl_sign_name", (-15, 3.75, -0.15), 7.2, 0.8, "-z", wide=True)
+sign("hl_sign_name", (-15, 3.75, -0.15), 7.2, 0.8, "-z", 0.012, "hl_stone")   # 壁と同じ石の上の切り文字
 for a, b in ((-23.85, -19), (-18, -13), (-12, -6.15), (-5.85, 3.85)):
     m.box("hl_alu", (a, b), (2.45, 2.6), (-0.1, 0.1))
 # 荷さばき場：巻き上げたシャッターの箱、高さ制限
@@ -262,7 +263,7 @@ for a, b, _ in DOCK_GAPS:
 for x in (10, 16.5):
     sign("hl_sign_height", (x, 2.9, -0.15), 0.6, 0.6, "-z")
 # 高層棟（屋根の上に見える）
-m.box("hl_curtain", (-20, 16), (ROOF + 0.3, TOWER), (7, 30))
+m.box("hl_tower", (-20, 16), (ROOF + 0.3, TOWER), (7, 30))
 m.box("hl_alu", (-20.3, 16.3), (TOWER, TOWER + 1.5), (6.7, 30.3))     # 屋上の笠木
 m.box("hl_alu", (-12, 8), (TOWER + 1.5, TOWER + 5), (12, 25))          # 屋上の機械室の目隠し
 
@@ -288,10 +289,10 @@ wall_x(-6, 0, 12.66, F2 - SLAB, ROOF)
 straight(-21, -18, 13 - RUN, [(-21.1, -20.95), (-19.56, -19.44), (-18.05, -17.9)], mat="hl_esc_step")   # エスカレーター
 straight(-15, -11, 13 - RUN, [(-15.1, -14.95), (-11.05, -10.9)])                                     # 大階段
 # 入口の上の下がり壁（広場から 2F を見通させない）。内側はガラス越しの外
-m.box("hl_alu", (-23.85, -6.15), (2.8, ROOF), (0.15, 4), panel=("+z", "hl_window"))
+m.box("hl_alu", (-23.85, -6.15), (2.8, ROOF), (0.15, 4), panel=("+z", "hl_window_lobby"))
 column(-16.5, 16.5, 0, F2 - SLAB)
 m.box("hl_stone", (-9.6, -7.6), (0, 0.45), (6, 10))                 # ロビーの植え込み。木は 2F から葉の上に跳び降りられるので低く
-m.box("hl_leaf", (-9.5, -7.7), (0.45, 0.75), (6.1, 9.9))
+m.box("hl_hedge", (-9.5, -7.7), (0.45, 0.75), (6.1, 9.9))
 m.box("hl_stone", (-23.5, -22.9), (0, 0.45), (14, 18.5))         # ベンチ
 for x in (-20, -12):                                             # 高層階へのシャトル EV
     sign("hl_ev_door", (x, 1.3, 20), 1.5, 2.6, "-z")
@@ -306,7 +307,7 @@ straight(-5.85, 0.15, 12.66 - RUN, [])
 # 東側は床から壁。手すりにすると、上から店先・案内カウンター・自販機の上に跳び移れる
 m.box("hl_stone", (0.15, 0.35), (0, F2 + 1.2), (12.66 - RUN, 12.63))
 column(-1, 16.5, 0, F2 - SLAB, 0.8)
-m.box("hl_alu", (-5.85, 3.85), (2.8, ROOF), (0.15, 4), panel=("+z", "hl_window"))
+m.box("hl_alu", (-5.85, 3.85), (2.8, ROOF), (0.15, 4), panel=("+z", "hl_window_lobby"))
 m.box("hl_wood", (2.3, 3.85), (0, 1.1), (8.5, 11.5), panel=("-x", "hl_info"))   # 案内カウンター
 SIGNS["hl_info"] = (3.0, 1.1, 1)
 for i, (a, b) in enumerate(((1.2, 2.1), (2.1, 3.0))):           # 自販機（広場からの射線を切る）
@@ -395,7 +396,7 @@ m.box("hl_stone", (-10, -7), (F2 + 1.05, F2 + 1.1), (13.8, 14.8))
 # 石の縁は床から 1.2 m で切れ目なし（跳んで乗れない）。葉は内側
 for x0, x1, z1 in ((-18, -15, 14.6), (-24, -21, 14.3), (-11, -6, 13.7)):
     m.box("hl_stone", (x0, x1), (F2, F2 + 1.2), (13.1, z1))
-    m.box("hl_leaf", (x0 + 0.1, x1 - 0.1), (F2 + 1.0, F2 + 1.3), (13.2, z1 - 0.1))
+    m.box("hl_hedge", (x0 + 0.1, x1 - 0.1), (F2 + 1.0, F2 + 1.3), (13.2, z1 - 0.1))
 column(-16.5, 16.5, F2, ROOF)
 column(-16.5, 23, F2, ROOF)
 for x in (-21.5, -19, -14, -11.5):
@@ -436,7 +437,7 @@ for x, z in ((-18, -8), (6, -8), (18, -11)):
     tree(x, z, pot=2.4)
 for x0, x1 in ((-14, -8), (2, 6)):                               # 植え込み
     m.box("hl_stone", (x0, x1), (0, 0.45), (-3.5, -2.5))
-    m.box("hl_leaf", (x0, x1), (0.45, 0.6), (-3.5, -2.5))
+    m.box("hl_hedge", (x0, x1), (0.45, 0.6), (-3.5, -2.5))
 for x in range(7, 20, 3):                                       # 車止め
     m.cylinder("hl_stainless", (x, 0, -1.5), (x, 0.8, -1.5), 0.12, 8)
 for x, z in ((-22.5, -6), (-22.5, -18), (22.5, -6), (22.5, -18)):   # 街灯

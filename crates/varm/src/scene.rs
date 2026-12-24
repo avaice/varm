@@ -1,84 +1,209 @@
 // 焼いたマップのデータ。bake が書き、ゲームが読む
+use crate::air::Air;
 use crate::baked::{self, BLOCK, CELLS, SHIFTS, cells, points};
-use crate::light::Sky;
+use crate::glow::Glow;
+use crate::lanes::{Job, Lanes};
+use crate::light::{Sky, cbrt};
+use crate::detail::{Detail, SPAN};
 use crate::math::{Vec3, v3};
 use crate::minimap::Minimap;
+use crate::simd::Cpu;
 use crate::squash;
+use crate::sunlit::Sunlit;
 use crate::surface::fineness;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use compression::deflate::Deflate;
 use compression::inflate::{Format, Inflate};
 
-const MAGIC: u32 = 0x3953_504B; // "KPS9"
+const MAGIC: u32 = 0x4253_504B; // "KPSB"
 
-// 一辺 size の、並べてつながる模様。1 画素は R, G, B（平方根で詰めた反射率）と、法線の x, y
-pub struct Texture {
-    pub size: usize,
-    pub bump: f32, // 凹凸の強さ
-    pub texels: Vec<u8>,
+// 材質の表面の様子
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub struct Skin {
+    pub grain: Grain,
+    pub gloss: f32, // つや。1 なら鏡のように映り込む
 }
 
+impl Skin {
+    // 表面に映る光の割合（浅い角度で見たときの上限）の 3 乗根。ワックスや水の膜は薄くてもよく映るので、小さい値から立ち上げる
+    pub fn mirror(&self) -> f32 {
+        libm::cbrtf(1.0 - libm::expf(-6.0 * self.gloss))
+    }
+}
+
+// 模様の画素より細かい凹凸の種類。近くで見た面がぼやけないよう、絵を作るときに重ねる
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Grain {
+    #[default]
+    None, // 看板や画面
+    Stone, // コンクリートや漆喰
+    Metal,
+    Wood,
+    Cloth,
+    Soil, // 土や雪
+}
+
+impl Grain {
+    pub const ALL: [Grain; 6] = [Grain::None, Grain::Stone, Grain::Metal, Grain::Wood, Grain::Cloth, Grain::Soil];
+}
+
+// 横 wide、縦 tall 画素（どちらも 2 の累乗）の、並べてつながる模様。1 画素は 高さ << 24 | R << 16 | G << 8 | B で、
+// 色は反射率の 3 乗根（1 が 255）。3 乗根なら、light::encode した光との積が、そのまま面の色になる
+pub struct Texture {
+    pub wide: usize,
+    pub tall: usize,
+    pub bump: f32, // 凹凸の強さ
+    pub skin: Skin,
+    pub tone: Vec3, // 平均の反射率
+    pub texels: Vec<u32>,
+    pub(crate) detail: Option<Detail>, // texels よりさらに 2 倍細かい段。目の前で見るときに使う
+    pub glow: Option<Glow>,            // 自分で光る材質の、光る強さ
+}
+
+const THIN: usize = 128; // 横がこれ以上の模様は、一番細かい段を Detail で持つ
+
 impl Texture {
-    // 法線は、明るい所を高いとみなして作る。ファイルには色だけを入れる
-    pub fn new(size: usize, bump: f32, colors: &[[u8; 3]]) -> Texture {
-        let heights: Vec<f32> = colors.iter().map(|c| libm::sqrtf(c.iter().map(|v| *v as u32 * *v as u32).sum::<u32>() as f32)).collect();
-        let scale = bump.max(0.01) * 2.0 / 255.0;
-        let mut texels = Vec::with_capacity(size * size * TEXEL);
-        for y in 0..size {
-            let row = |y: usize| &heights[y % size * size..][..size];
-            let (above, line, below) = (row(y + size - 1), row(y), row(y + 1));
-            for x in 0..size {
-                let (s, t) = ((line[(x + size - 1) % size] - line[(x + 1) % size]) * scale, (above[x] - below[x]) * scale);
-                let part = 127.0 / libm::sqrtf(1.0 + s * s + t * t);
-                texels.extend(colors[y * size + x]);
-                texels.extend([(s * part + 128.0) as u8, (t * part + 128.0) as u8]);
-            }
-        }
-        Texture { size, bump, texels }
+    // 高さは、明るい所を高いとみなして作る。ファイルには色だけを入れる
+    pub fn new((wide, tall): (usize, usize), bump: f32, skin: Skin, colors: impl Iterator<Item = [u8; 3]>) -> Texture {
+        let texels: Vec<u32> = colors.map(|[r, g, b]| {
+            let high = (r as u32 * 77 + g as u32 * 150 + b as u32 * 29) >> 8;
+            high << 24 | (r as u32) << 16 | (g as u32) << 8 | b as u32
+        }).collect();
+        // 平均は、とびとびに拾った画素で見積もる
+        let part = |v: u32| (v & 255) as f32 / 255.0;
+        let some = texels.iter().step_by(67).map(|p| [p >> 16, p >> 8, *p].map(part)).map(|[r, g, b]| v3(r * r * r, g * g * g, b * b * b));
+        let tone = some.fold(Vec3::default(), |sum, color| sum + color) * (1.0 / texels.len().div_ceil(67).max(1) as f32);
+        Texture { wide, tall, bump, skin, tone, texels, detail: None, glow: None }
     }
 
     pub fn colors(&self) -> impl Iterator<Item = [u8; 3]> + '_ {
-        self.texels.chunks_exact(TEXEL).map(|texel| [texel[0], texel[1], texel[2]])
+        self.texels.iter().map(|texel| [(texel >> 16) as u8, (texel >> 8) as u8, *texel as u8])
     }
 
-    // 半分に縮めたもの。1 画素なら None
+    // 縦横を半分に縮めたもの。縦か横が 1 画素なら None
     pub fn half(&self) -> Option<Texture> {
-        if self.size <= 1 {
-            return None;
+        (self.wide > 1 && self.tall > 1).then(|| Texture {
+            wide: self.wide / 2,
+            tall: self.tall / 2,
+            bump: self.bump * 0.5,
+            skin: self.skin,
+            tone: self.tone,
+            texels: Cpu::detect().run(Half(self)),
+            detail: None,
+            glow: None,
+        })
+    }
+
+    // 一番細かい段を、半分の絵との差で持つ形にする
+    pub(crate) fn thin(self) -> Texture {
+        match self.half() {
+            Some(half) if self.wide >= THIN => Texture { detail: Some(Detail::new(&self.texels, &half.texels, self.wide)), ..half },
+            _ => self,
         }
-        let size = self.size / 2;
-        let mut texels = Vec::with_capacity(size * size * TEXEL);
-        for i in 0..size * size {
-            let first = (i / size * 2 * self.size + i % size * 2) * TEXEL;
-            let four = [0, TEXEL, self.size * TEXEL, (self.size + 1) * TEXEL].map(|at| &self.texels[first + at..][..TEXEL]);
-            for c in 0..TEXEL {
-                let values = four.map(|t| t[c] as u32);
-                texels.push(if c < 3 {
-                    libm::sqrtf(values.iter().map(|v| v * v).sum::<u32>() as f32 * 0.25) as u8
-                } else {
-                    (values.iter().sum::<u32>() / 4) as u8
-                });
-            }
+    }
+
+    // 一番細かい段まで戻した絵の、横と縦の画素の数と、画素。GPU に送るときに使う
+    pub fn finest(&self) -> ((usize, usize), Vec<u32>) {
+        match &self.detail {
+            Some(detail) => ((self.wide * 2, self.tall * 2), Cpu::detect().run(Whole(self, detail))),
+            None => ((self.wide, self.tall), self.texels.clone()),
         }
-        Some(Texture { size, bump: self.bump, texels })
     }
 
     // data は JPEG か PNG
-    fn read(size: usize, bump: f32, data: &[u8]) -> Option<Texture> {
+    fn read(size: (usize, usize), bump: f32, skin: Skin, data: &[u8]) -> Option<Texture> {
         let image = image::decode(data, None).ok()?;
-        if size == 0 || image.width as usize != size || image.height as usize != size {
+        if image.pixels.is_empty() || (image.width as usize, image.height as usize) != size {
             return None;
         }
-        let colors: Vec<[u8; 3]> = image.pixels.iter().map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8]).collect();
-        Some(Texture::new(size, bump, &colors))
+        Some(Texture::new(size, bump, skin, image.pixels.iter().map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8])))
     }
 }
 
-pub const TEXEL: usize = 5;
-pub const MAX_FACES: usize = 0x7FFF; // 描画で、面の番号を 15 ビットで持つ
+struct Whole<'a>(&'a Texture, &'a Detail);
+
+impl Job for Whole<'_> {
+    type Out = Vec<u32>;
+    #[inline(always)]
+    fn run<L: Lanes>(self) -> Vec<u32> {
+        let Whole(Texture { wide, tall, texels, .. }, detail) = self;
+        let mut out = Vec::with_capacity(texels.len() * 4);
+        let mut part = [0u32; SPAN];
+        for y in 0..tall * 2 {
+            for x in (0..wide * 2).step_by(THIN) {
+                detail.row::<L>(texels, (*wide, *tall), y, x, THIN, &mut part);
+                out.extend_from_slice(&part[..THIN]);
+            }
+        }
+        out
+    }
+}
+
+// 上下左右との差を足す割合（32 分の 1 単位）。4 倍の細かさで描いてから縮めた絵と、模様のはっきりした度合いが同じくらいになる
+const KEEN: i16 = 3;
+
+// 模様を半分に縮める。色は、明るさに直してから平均する
+struct Half<'a>(&'a Texture);
+
+impl Job for Half<'_> {
+    type Out = Vec<u32>;
+    #[inline(always)]
+    fn run<L: Lanes>(self) -> Vec<u32> {
+        let Texture { wide, tall, texels, .. } = self.0;
+        assert!(texels.len() == wide * tall);
+        // 高さ（一番上の 8 ビット）は、そのまま平均する
+        let high = L::set32([0, 0, 0, !0]);
+        let mut out = Vec::with_capacity(texels.len() / 4);
+        for (above, below) in texels.chunks_exact(wide * 2).map(|rows| rows.split_at(*wide)) {
+            for (a, b) in above.as_chunks::<2>().0.iter().zip(below.as_chunks::<2>().0) {
+                let mut sum = L::zero();
+                for texel in [a[0], a[1], b[0], b[1]] {
+                    let v = L::low8(L::set32([texel as i32, 0, 0, 0]), L::zero());
+                    let v = L::small(L::low16(v, L::zero()));
+                    sum = L::addf(sum, L::pick(high, v, L::mulf(L::mulf(v, v), v)));
+                }
+                let mean = L::mulf(sum, L::allf(0.25));
+                let v = L::whole(L::addf(L::pick(high, mean, cbrt::<L>(mean, 1.0)), L::allf(0.5)));
+                let v = L::pack32(v, v);
+                out.push(L::low32(L::pack16(v, v)));
+            }
+        }
+        // 平均して鈍った分を、上下左右の画素との差を足して戻す
+        let (wide, tall) = (wide / 2, tall / 2);
+        if wide < 4 {
+            return out;
+        }
+        let (mut crisp, mut line) = (Vec::with_capacity(out.len()), Vec::with_capacity(wide + 2));
+        for y in 0..tall {
+            let row = |y: usize| &out[(y & (tall - 1)) * wide..][..wide];
+            let (above, here, below) = (row(y + tall - 1), row(y), row(y + 1));
+            line.clear();
+            line.push(here[wide - 1]);
+            line.extend_from_slice(here);
+            line.push(here[0]);
+            for x in (0..wide).step_by(4) {
+                let load = |row: &[u32]| unsafe { L::load(row[x..][..4].as_ptr().cast()) };
+                let (v, left, right, above, below) = (load(here), load(&line), load(&line[2..]), load(above), load(below));
+                let part = |v: L::V, left: L::V, right: L::V, above: L::V, below: L::V| {
+                    let around = L::add16(L::add16(left, right), L::add16(above, below));
+                    let gap = L::sub16(L::shl16::<2>(v), around);
+                    L::add16(v, L::sar16::<5>(L::add16(L::mul16(gap, L::all16(KEEN)), L::all16(16))))
+                };
+                let (low, up) = (|v: L::V| L::low8(v, L::zero()), |v: L::V| L::up8(v, L::zero()));
+                let v = L::pack16(part(low(v), low(left), low(right), low(above), low(below)), part(up(v), up(left), up(right), up(above), up(below)));
+                crisp.extend_from_slice(&L::get32(v));
+            }
+        }
+        crisp
+    }
+}
+
+pub const MAX_FACES: usize = 0x7FF6; // 描画で、面の番号を 15 ビットで持つ。上の 10 個は、空と、描かない所と、煙に使う
 pub const MAX_LENGTH: f32 = 200.0; // 面の一辺（m）
 
+#[derive(Clone)]
 pub struct Face {
     pub points: Vec<Vec3>,
     pub normal: Vec3,
@@ -95,6 +220,7 @@ pub struct Face {
 }
 
 // 当たり判定に使う凸の立体。点 p が中にあるのは、全部の面で normal · p < distance のとき
+#[derive(Clone)]
 pub struct Solid {
     pub planes: Vec<(Vec3, f32)>,
     pub min: Vec3,
@@ -311,7 +437,10 @@ pub struct Scene {
     pub points: Vec<u32>, // 1 点は 3 方向で、light::squeeze した色
     pub vis: Vis,
     pub index: Index,
+    pub sunlit: Sunlit, // 日の光の当たる面。影を落とすときに使う
     pub minimap: Option<Minimap>, // 手書きのミニマップ。なければ None
+    pub dome: Vec<u8>, // 空の絵の JPEG（dome）。なければ空
+    pub air: Arc<Air>, // 空気の明るさ
 }
 
 struct Reader<'a> {
@@ -355,7 +484,7 @@ impl Writer {
 }
 
 // 元の長さが size の、圧縮したデータ
-fn unpack(data: &[u8], size: usize) -> Option<Vec<u8>> {
+pub(crate) fn unpack(data: &[u8], size: usize) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     out.try_reserve_exact(size).ok()?;
     let (mut inflate, mut over) = (Inflate::new(Format::Zlib), false);
@@ -372,6 +501,8 @@ fn unpack(data: &[u8], size: usize) -> Option<Vec<u8>> {
 impl Scene {
     pub fn read(data: &[u8]) -> Option<Scene> {
         let (data, minimap) = Minimap::split(data);
+        let (data, dome) = crate::dome::split(data);
+        let (data, air) = crate::air::split(data);
         let mut r = Reader { data };
         if r.u32()? != MAGIC {
             return None;
@@ -386,8 +517,18 @@ impl Scene {
         })?;
         let pictures = r.list(|r| {
             let size = r.u32()? as usize;
-            let (bump, len) = (r.f32()?, r.u32()? as usize);
-            Some((size, bump, r.bytes(len)?))
+            let size = (size & 0xFFFF, size >> 16);
+            let (bump, gloss) = (r.f32()?, r.f32()?);
+            let grain = *Grain::ALL.get(r.u32()? as usize)?;
+            let most = r.f32()?;
+            let glow = if most > 0.0 && size.0 * size.1 > 0 {
+                let size = Glow::size(size);
+                Some(Glow::new(size, r.bytes(size.0 * size.1)?.iter().map(|v| (*v as f32 / 255.0) * (*v as f32 / 255.0) * most).collect()))
+            } else {
+                None
+            };
+            let len = r.u32()? as usize;
+            Some((size, bump, Skin { grain, gloss }, glow, r.bytes(len)?))
         })?;
         let (size, len) = (r.u32()? as usize, r.u32()? as usize);
         let shape = unpack(r.bytes(len)?, size)?;
@@ -427,35 +568,43 @@ impl Scene {
                 bits: r.list(Reader::u32)?,
             },
             index: Index::default(),
+            sunlit: Sunlit::default(),
             minimap,
+            dome: dome.to_vec(),
+            air: Arc::new(air),
         };
         let shifts = r.u32()? as usize;
         let shifts = r.bytes(shifts)?.to_vec();
         drop(shape);
         scene.index = Index::new(&scene.solids, &scene.faces);
-        (scene.blocks, scene.points) = squash::read(&scene.faces, &shifts, light)?;
         // 面の絵を作るときに、細かすぎて使わない段は持たない
         let mut finest = alloc::vec![f32::MAX; pictures.len()];
         for face in &scene.faces {
             let finest = finest.get_mut(face.texture)?;
             *finest = finest.min(fineness(&face.uv, pictures[face.texture].0));
         }
-        for ((size, bump, data), mut fine) in pictures.into_iter().zip(finest) {
-            let mut texture = Texture::read(size, bump, data)?;
-            while fine >= 2.0 && let Some(half) = texture.half() {
+        for ((size, bump, skin, glow, data), mut fine) in pictures.into_iter().zip(finest) {
+            let mut texture = Texture::read(size, bump, skin, data)?;
+            // 一番細かいページでも使わない段は捨てる
+            while fine >= core::f32::consts::SQRT_2 && let Some(half) = texture.half() {
                 (texture, fine) = (half, fine / 2.0);
             }
-            scene.textures.push(texture);
+            scene.textures.push(Texture { glow, ..texture.thin() });
         }
-        let words = Vis::words(scene.faces.len());
+        // 光は大きいので、絵を縮めるための一時的なメモリを返してから読む
+        (scene.blocks, scene.points) = squash::read(&scene.faces, &shifts, light)?;
         let vis = &scene.vis;
         let valid = !scene.attack.is_empty()
             && vis.size.iter().try_fold(1usize, |all, size| all.checked_mul(*size)) == Some(vis.rooms.len())
-            && vis.rooms.iter().all(|room| *room == NONE || (*room as usize + 1) * words <= vis.bits.len())
+            && vis.rooms.iter().all(|room| *room == NONE || (*room as usize + 1) * Vis::words(scene.faces.len()) <= vis.bits.len())
             && scene.faces.len() <= MAX_FACES
-            && scene.textures.iter().all(|t| t.size.is_power_of_two())
+            && scene.textures.iter().all(|t| t.wide.is_power_of_two() && t.tall.is_power_of_two())
             && scene.faces.iter().all(|f| f.texture < scene.textures.len() && f.points.len() >= 3 && scene.lit(f));
-        valid.then_some(scene)
+        if !valid {
+            return None;
+        }
+        scene.sunlit = Sunlit::new(&scene, scene.air.sunlight());
+        Some(scene)
     }
 
     // dir の向きで最初に当たる立体。dir の長さは 1
@@ -508,6 +657,27 @@ impl Scene {
         found
     }
 
+    // 点 p から横に reach の中にある、p とだいたい同じ高さの床
+    pub fn floors(&self, p: Vec3, reach: f32) -> Vec<u16> {
+        const STAIR: f32 = 0.30; // 階段の 1 段より少し大きい高さの違い
+        let fits = |i: &u16| {
+            let face = &self.faces[*i as usize];
+            // 傾いた床は、p の真下での高さで比べる
+            face.normal.y > 0.5 && ((face.distance - face.normal.dot(p)) / face.normal.y).abs() < STAIR && [|p: &Vec3| p.x, |p: &Vec3| p.z].iter().all(|axis| {
+                let (low, high) = face.points.iter().map(axis).fold((f32::MAX, f32::MIN), |(low, high), v| (low.min(v), high.max(v)));
+                axis(&p) + reach > low && axis(&p) - reach < high
+            })
+        };
+        if self.index.faces.is_empty() {
+            return (0..self.faces.len() as u16).filter(fits).collect();
+        }
+        let ((left, top), (right, bottom)) = (self.index.cell(p.x - reach, p.z - reach), self.index.cell(p.x + reach, p.z + reach));
+        let mut found: Vec<u16> = (top..=bottom).flat_map(|z| (left..=right).map(move |x| z * self.index.wide + x)).flat_map(|cell| self.index.faces[cell].iter().copied()).filter(fits).collect();
+        found.sort_unstable();
+        found.dedup();
+        found
+    }
+
     // eye から見えることのある面の一覧（面 1 つが 1 ビット）。分からない場所なら None
     pub fn visible(&self, eye: Vec3) -> Option<&[u32]> {
         let room = *self.vis.rooms.get(self.vis.room(eye)?)?;
@@ -536,20 +706,59 @@ impl Scene {
         })
     }
 
+    // p から dir の向きに見える面の番号と、そこに当たっている光と、そこまでの距離
+    fn lit_at(&self, p: Vec3, dir: Vec3) -> Option<(usize, Vec3, f32)> {
+        let hit = self.trace(p, dir, 100.0)?;
+        let (face, s, t) = self.face_at(p + dir * hit.far, hit.normal)?;
+        let cell = |v: f32| (v.max(0.0) * CELLS as f32 + 0.5) as usize;
+        let light = baked::light(self, &self.faces[face], cell(s), cell(t));
+        let [r, g, b] = core::array::from_fn(|c| (light[c] + light[c + 3] + light[c + 6]) as f32 / (3.0 * 65536.0));
+        Some((face, v3(r, g, b), hit.far))
+    }
+
     // p のあたりの明るさ。真下の床に当たっている光から見積もる
     pub fn light_at(&self, p: Vec3) -> Vec3 {
-        let down = v3(0.0, -1.0, 0.0);
-        let found = self.trace(p, down, 100.0).and_then(|hit| {
-            let (face, s, t) = self.face_at(p + down * hit.far, hit.normal)?;
-            let cell = |v: f32| (v.max(0.0) * CELLS as f32 + 0.5) as usize;
-            let light = baked::light(self, &self.faces[face], cell(s), cell(t));
-            Some(core::array::from_fn::<f32, 3, _>(|c| (light[c] + light[c + 3] + light[c + 6]) as f32 / (3.0 * 65536.0)))
-        });
         // 直射日光の当たる床は明るすぎるので、上を抑える
-        found.map_or(v3(0.5, 0.5, 0.5), |[r, g, b]| {
-            let top = r.max(g).max(b);
-            v3(r, g, b) * if top > 1.0 { (1.0 + libm::logf(top) * 0.35) / top } else { 1.0 }
+        self.lit_at(p, v3(0.0, -1.0, 0.0)).map_or(v3(0.5, 0.5, 0.5), |(_, light, _)| {
+            let top = light.x.max(light.y).max(light.z);
+            light * if top > 1.0 { (1.0 + libm::logf(top) * 0.35) / top } else { 1.0 }
         })
+    }
+
+    // p の真下の床に、上から当たっている光。日の光は除く
+    pub fn light_above(&self, p: Vec3) -> Vec3 {
+        let down = v3(0.0, -1.0, 0.0);
+        self.lit_at(p, down).map_or(v3(0.5, 0.5, 0.5), |(_, light, far)| {
+            if self.cast(p + down * (far - 0.02), self.sun, 300.0, true).is_some() {
+                return light;
+            }
+            let rest = light - self.air.sunlight() * self.sun.y;
+            v3(rest.x.max(light.x * 0.15), rest.y.max(light.y * 0.15), rest.z.max(light.z * 0.15))
+        })
+    }
+
+    // 空中の p に届く、まわりからの光の平均と、日の光
+    pub fn open_light(&self, p: Vec3) -> (Vec3, Vec3) {
+        let ways = [v3(1.0, 0.0, 0.0), v3(0.0, 1.0, 0.0), v3(0.0, 0.0, 1.0)];
+        let soft = ways.into_iter().flat_map(|way| [way, way * -1.0]).fold(Vec3::default(), |sum, way| {
+            // 小さな明かりにたまたま当たっても、明るくなりすぎないようにする
+            let light = self.glance(p, way);
+            sum + v3(light.x.min(2.0), light.y.min(2.0), light.z.min(2.0)) * (1.0 / 6.0)
+        });
+        (soft, if self.cast(p, self.sun, 300.0, true).is_some() { Vec3::default() } else { self.air.sunlight() })
+    }
+
+    // p の真下の床の、平均の色
+    pub fn tone_under(&self, p: Vec3) -> Vec3 {
+        self.lit_at(p, v3(0.0, -1.0, 0.0)).map_or(v3(0.4, 0.4, 0.4), |(face, ..)| self.textures[self.faces[face].texture].tone)
+    }
+
+    // p から dir の向きに見える、だいたいの色。模様は平均の色とみなす
+    pub fn glance(&self, p: Vec3, dir: Vec3) -> Vec3 {
+        match self.lit_at(p, dir) {
+            Some((face, light, _)) => self.textures[self.faces[face].texture].tone * light + self.faces[face].emit,
+            None => self.sky.color(dir, self.sun),
+        }
     }
 
     // 面の光が、最後まで揃っているか
@@ -595,8 +804,17 @@ impl Scene {
             w.vec(link.max);
         });
         w.list(&self.textures, |w, t| {
-            w.u32(t.size);
+            w.u32(t.tall << 16 | t.wide);
             w.f32(t.bump);
+            w.f32(t.skin.gloss);
+            w.u32(t.skin.grain as usize);
+            // 光る強さは、一番強い所を 1 とした割合の平方根を 8 ビットにする
+            let glow = t.glow.as_ref().map(|glow| &glow.levels[0]);
+            let most = glow.map_or(0.0, |(_, _, power)| power.iter().fold(0.0f32, |most, v| most.max(*v)));
+            w.f32(most);
+            if let Some((_, _, power)) = glow.filter(|_| most > 0.0) {
+                w.data.extend(power.iter().map(|v| (libm::sqrtf(v / most) * 255.0 + 0.5) as u8));
+            }
             let data = pack(t);
             w.u32(data.len());
             w.data.extend_from_slice(&data);

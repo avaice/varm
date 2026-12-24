@@ -321,7 +321,7 @@ fn report_views(scene: &Scene, routes: &[Route], shot: &impl Fn(&str, Vec3, f32,
         .flat_map(|m| { let yaw = m.way.x.atan2(m.way.z); [(m.at, yaw), (m.at, yaw + PI)] }).collect();
     let workers = Threads::new();
     let mut renderer = Renderer::new(scene, WIDTH, HEIGHT, 256 << 20);
-    let mut screen = vec![0u32; WIDTH * HEIGHT * 4]; // 後処理は 2 倍に広げて書く
+    let mut screen = vec![0u32; WIDTH * HEIGHT];
     let mut found: Vec<(f32, f32, Vec3, f32)> = Vec::new(); // 平均、黒い画素の割合、場所、向き
     for (at, yaw) in views {
         let camera = Camera::new(at + v3(0.0, EYE, 0.0), yaw, 0.0);
@@ -329,7 +329,7 @@ fn report_views(scene: &Scene, routes: &[Route], shot: &impl Fn(&str, Vec3, f32,
         while !renderer.settled() {
             renderer.draw(scene, &camera, &workers);
         }
-        Post::new().finish(&mut renderer, 0.0, &mut screen, WIDTH * 2, 2, &workers);
+        Post::new().finish(&mut renderer, 0.0, &mut screen, WIDTH, (WIDTH, HEIGHT), &workers);
         let lumas: Vec<f32> = screen.iter().map(|p| (p >> 16 & 255) as f32 * 0.2126 + (p >> 8 & 255) as f32 * 0.7152 + (p & 255) as f32 * 0.0722).collect();
         let mean = lumas.iter().sum::<f32>() / lumas.len() as f32;
         let black = lumas.iter().filter(|l| **l < 16.0).count() as f32 / lumas.len() as f32;
@@ -603,6 +603,10 @@ fn report_materials(level: &Level, scene: &Scene) {
         }
         let entry = uses.entry(name).or_insert_with(|| Use { thin: Vec::new(), stretched: Vec::new(), widest: 0.0, per_solid: HashMap::new() });
         let (short, long) = (face.width.min(face.height), face.width.max(face.height));
+        // 絵の形に比べて、面がどれだけ細長いか
+        let shape = scene.textures.get(face.texture).map_or(1.0, |own| own.wide as f32 / own.tall as f32);
+        let ratio = face.width.max(1e-3) / face.height.max(1e-3) / shape;
+        let stretch = ratio.max(1.0 / ratio);
         entry.widest = entry.widest.max(short);
         *entry.per_solid.entry(part.solid).or_default() += 1;
         if short < 0.25 && long / short.max(1e-3) > 3.0 {
@@ -610,8 +614,8 @@ fn report_materials(level: &Level, scene: &Scene) {
             if short >= 0.03 && long >= 0.5 {
                 entry.thin.push((part.solid, middle, face.width, face.height));
             }
-        } else if long / short.max(1e-3) > 1.6 && face.points.len() == 4 {
-            entry.stretched.push((part.solid, middle, long / short));
+        } else if stretch > 1.6 && face.points.len() == 4 {
+            entry.stretched.push((part.solid, middle, stretch));
         }
     }
     // 模様の濃淡（明るさの標準偏差）。ほぼ 1 色なら、伸びても縁に出ても目立たない

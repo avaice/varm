@@ -20,6 +20,7 @@ pub enum Expression {
     Down,
 }
 
+#[derive(Clone, Copy)]
 pub struct Appearance {
     pub who: Character,
     pub side: usize,
@@ -41,7 +42,6 @@ pub const SKIRT: usize = 3;
 pub const SHIN: usize = 4;
 pub const SHOE: usize = 5;
 pub const FACE: usize = 6;
-pub const FACE_LEVELS: usize = 3;
 pub const PARTS: usize = FACE + FACES.len();
 pub const COUNT: usize = THIGH + 1 + CAST.len() * PARTS;
 // New model banks may append one painted thigh per character. Old indices are unchanged.

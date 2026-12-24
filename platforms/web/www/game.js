@@ -1,5 +1,5 @@
 // VARM のページ。画面、キーとマウス、音、マップの読み込みを wasm につなぐ
-const PIXELS = 640 * 400; // 描く画素の数の上限。画面へは 2 倍にして出す
+const PIXELS = 1280 * 800; // canvas の画素の数の上限。広い窓には、ブラウザが広げて出す
 const RATE = 48000;
 // src/lib.rs のキーの番号の順
 const KEYS = ["KeyW", "KeyS", "KeyD", "KeyA", "ArrowUp", "ArrowDown", "ArrowRight", "ArrowLeft", "Space", "KeyR", "KeyE", "KeyQ", "KeyF", "ShiftLeft", "Enter", "Escape", "Tab", "KeyZ", "KeyX",
@@ -21,12 +21,12 @@ function give(bytes) {
 
 function fit() {
   const { clientWidth, clientHeight } = canvas;
-  const scale = Math.min(devicePixelRatio / 2, Math.sqrt(PIXELS / Math.max(clientWidth * clientHeight, 1)));
+  const scale = Math.min(devicePixelRatio, Math.sqrt(PIXELS / Math.max(clientWidth * clientHeight, 1)));
   return [clientWidth, clientHeight].map((size) => Math.max(Math.floor(size * scale / 4) * 4, 64));
 }
 
 let [width, height] = fit();
-[canvas.width, canvas.height] = [width * 2, height * 2];
+[canvas.width, canvas.height] = [width, height];
 const web = wasm.open(...give(new TextEncoder().encode(maps.join("\n"))), navigator.language.startsWith("ja"), width, height);
 
 // キー
@@ -58,7 +58,7 @@ addEventListener("blur", () => { held = 0; down = aim = false; });
 // マウス
 let down = false, aim = false, ready = false, click = false, asking = false;
 let moved = [0, 0], wheel = 0, pointer = [-1, -1];
-const place = (event) => { pointer = [event.offsetX / canvas.clientWidth * width * 2, event.offsetY / canvas.clientHeight * height * 2]; };
+const place = (event) => { pointer = [event.offsetX / canvas.clientWidth * width, event.offsetY / canvas.clientHeight * height]; };
 canvas.addEventListener("pointermove", (event) => {
   if (locked()) {
     moved[0] += event.movementX;
@@ -90,7 +90,8 @@ document.addEventListener("pointerlockchange", () => {
   if (!locked()) unlocked = performance.now();
 });
 
-async function aim() {
+// 撃つ場面では、マウスを固定する
+async function hold() {
   if (!wasm.aiming(web)) {
     if (locked()) document.exitPointerLock();
   } else if (!locked() && !asking && navigator.userActivation.isActive) {
@@ -163,17 +164,20 @@ function frame(now) {
   const size = fit();
   if (size[0] !== width || size[1] !== height) {
     [width, height] = size;
-    [canvas.width, canvas.height] = [width * 2, height * 2];
+    [canvas.width, canvas.height] = [width, height];
     wasm.resize(web, width, height);
   }
   ready ||= locked() && !down;
+  const start = performance.now();
   const ask = wasm.step(web, held, pressed, ready && locked() && (down || click), aim && locked(), click, locked(), ...moved, wheel, ...pointer, seconds);
   [pressed, click, moved, wheel] = [0, false, [0, 0], 0];
   if (ask >= 0) load(ask);
-  aim(); // 固定が解けて一時停止になってから調べる
+  hold(); // 固定が解けて一時停止になってから調べる
   canvas.style.cursor = wasm.aiming(web) ? "none" : "";
   play(seconds);
   const at = wasm.draw(web);
-  if (at) context.putImageData(new ImageData(new Uint8ClampedArray(wasm.memory.buffer, at, width * height * 16), width * 2, height * 2), 0, 0);
+  if (!at) return;
+  context.putImageData(new ImageData(new Uint8ClampedArray(wasm.memory.buffer, at, width * height * 4), width, height), 0, 0);
+  wasm.spent(web, performance.now() - start);
 }
 requestAnimationFrame(frame);

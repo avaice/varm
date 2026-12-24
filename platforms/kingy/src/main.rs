@@ -54,7 +54,10 @@ const SONGS: [(Option<&str>, &str, f64, f64); 2] = [
     (Some("christmas"), "loading-christmas.pcm", 0.414, 6.0 * 60.0 / 171.98),
 ];
 const OPENING: &str = "opening.bin"; // タイトルで流すオープニング（./dev.sh opening が作る）
-const PICTURES: usize = 32 << 20; // 面の絵に使うメモリ（byte）
+// 1 つのアプリが使えるメモリは、64 ビットの Kingy OS では 384MiB、32 ビットでは 256MiB まで。
+// 32 ビットでは、人物の絵を小さくし、タイトルの背景と、読み込みの間の曲を省く
+const SMALL: bool = cfg!(target_arch = "x86");
+const PICTURES: usize = if SMALL { 20 << 20 } else { 32 << 20 }; // 面の絵に使うメモリ（byte）
 
 const ESC: usize = 0x01;
 const TAB: usize = 0x0F;
@@ -215,20 +218,24 @@ fn main() {
     let (width, height) = kingy::screen_size();
     let scale = kingy::display().1 as u64;
     if let Some((outer_width, outer_height)) = kingy::window_size() {
-        let logical = |pixels: usize| (pixels as u64 * 2 * 100).div_ceil(scale.max(1));
+        let logical = |pixels: usize| (pixels as u64 * 100).div_ceil(scale.max(1));
         kingy::resize_window(logical(WIDTH) + outer_width - width, logical(HEIGHT) + outer_height - height);
     }
     let mut size = kingy::screen_size();
     let mut surface = kingy::surface().expect("no memory for the screen");
     let scratch = Sprite::read(include_bytes!("../../../build/fps/scratch.bin")).expect("scratch.bin is broken");
-    let art = Art::new(GUNS.map(|gun| Sprite::read(gun).expect("gun.bin is broken")), scratch, Models::read(&whole(&format!("{MAPS}{MODELS}")).expect("appdata/bomb/models.bin is missing")).expect("models.bin is broken"));
+    let models = {
+        let data = whole(&format!("{MAPS}{MODELS}")).expect("appdata/bomb/models.bin is missing");
+        if SMALL { Models::small(&data) } else { Models::read(&data) }.expect("models.bin is broken")
+    };
+    let art = Art::new(GUNS.map(|gun| Sprite::read(gun).expect("gun.bin is broken")), scratch, models);
     let lang = if kingy::language() == Language::Japanese { Lang::Ja } else { Lang::En };
     let mut app = App::new(maps(), art, Font::read(FONT).expect("font.ttf is broken"), lang, PICTURES, View::fit(surface.width, surface.height));
-    app.quality_off();
     if let Some(text) = whole(LADDER).and_then(|data| String::from_utf8(data).ok()) {
         app.restore(&text);
     }
     app.clock = kingy::ticks;
+    app.frugal = true;
 
     let mut keys = Keys { held: [false; 256], pressed: [false; 256], extended: false, keyboard: Keyboard::new(), typed: Typed::default() };
     let mut reading: Option<Reading> = None;
@@ -242,7 +249,7 @@ fn main() {
     let mut meter = Meter::new(last, second);
     let mut sound: Vec<i16> = Vec::new();
     let mut songs: Option<Reading> = None; // 読んでいる曲
-    let mut next_song = 0; // 次に読む曲。SONGS の番号
+    let mut next_song = if SMALL { SONGS.len() } else { 0 }; // 次に読む曲。SONGS の番号
     let mut wired = None; // 線を渡したマップ
     loop {
         // オープニングは、試合のマップを読んでいない間に読む。始めたら取りやめる
@@ -250,7 +257,7 @@ fn main() {
             None => prologue = None,
             Some(index) if reading.is_none() => {
                 if prologue.is_none() {
-                    prologue = Prologue::new(index, &app.maps[index]);
+                    prologue = if SMALL { None } else { Prologue::new(index, &app.maps[index]) };
                     if prologue.is_none() {
                         app.opened(None, None);
                     }
@@ -270,8 +277,13 @@ fn main() {
             }
             Some(_) => {}
         }
-        // 曲は、何も読んでいない間に少しずつ読む
-        if reading.is_none() && prologue.is_none() && next_song < SONGS.len() {
+        // 曲は、何も読んでいない間に少しずつ読む。試合の間は持たないので、タイトルに戻ったら、また読む
+        if app.hushed() {
+            next_song = 0;
+        }
+        if app.game().is_some() {
+            songs = None;
+        } else if reading.is_none() && prologue.is_none() && next_song < SONGS.len() {
             if songs.is_none() {
                 songs = Reading::file(0, format!("{MAPS}{}", SONGS[next_song].1));
                 next_song += songs.is_none() as usize;

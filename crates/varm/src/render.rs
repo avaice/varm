@@ -1,15 +1,29 @@
-// マップを描く。行ごとに「どの面が見えるか」の区間を求めてから塗るので、隠れる画素は塗らない
+// マップを描く。行ごとに「どの面が見えるか」の区間（sight）を求めてから塗るので、隠れる画素は塗らない
+use crate::air::{self, Mist};
+use crate::lanes::{Aligned, Job, Lanes};
+use crate::closeup::Closeups;
+use crate::dome;
 use crate::light::pack;
 use crate::math::{Camera, Vec3, small};
-use crate::model::{Batch, Bone, Glow, Mesh};
-use crate::objects::{Held, Panel, Sums, Tint};
-use crate::scene::{Face, Scene};
-use crate::simd::{Cpu, Walk, mix};
-use crate::surface::{DENSITY, LEVELS, Level, Mark, PAGE, PAGE_BITS, Painter, Place};
+use crate::mirror::Mirror;
+use crate::figure::Batch;
+use crate::flare::{Kindle, LAMPS, Lamp, bulbs};
+use crate::model::{Bone, Glow, Mesh, Shape};
+use crate::motes::Mote;
+use crate::puff::{Core, Puff};
+use crate::held::{Held, Mixed, Shine};
+use crate::objects::Props;
+use crate::scene::Scene;
+use crate::shade::Shade;
+use crate::sight::{Border, FOG, FOGS, KEEP, Linear, SKY, Setup, Shapes, Sight, Soften, WALL, stretches};
+use crate::simd::Cpu;
+use crate::store::{SUB, Store};
+use crate::surface::{DENSITY, LEVELS, Mark, PAGE_BITS};
+use crate::twigs::Canopy;
 use crate::work::{BAND, Workers};
-use alloc::vec;
+use alloc::boxed::Box;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
 pub const HALF_WIDTH: f32 = 1.2572; // 横の視野の半分の tan。横は画面の比に関係なく 103 度
 
@@ -17,87 +31,84 @@ pub const HALF_WIDTH: f32 = 1.2572; // 横の視野の半分の tan。横は画�
 pub fn half_height(width: usize, height: usize) -> f32 {
     HALF_WIDTH * height as f32 / width.max(1) as f32
 }
-pub(crate) const NEAR: f32 = 0.05;
-pub(crate) const DEPTH: f32 = (1u32 << 26) as f32; // 奥行きの表は、1/z をこの倍にした整数
-const STEP: usize = 16; // 奥行きの割り算をする間隔（画素）
 
-#[derive(Clone, Copy)]
-pub(crate) struct Span {
-    pub from: u16,
-    pub to: u16,
-    pub face: u16,
+// 描く先の画素。ふだんは自分で持ち、Renderer::on の間だけ、借りた画面を指す
+#[derive(Default)]
+pub struct Canvas {
+    own: Aligned,
+    lent: Option<(*mut u32, usize, usize)>, // 場所、長さ、1 行の画素の数
 }
 
-// 画面の上で直線的に変わる値: x * x + y * y + at
-#[derive(Clone, Copy, Default)]
-pub(crate) struct Linear {
-    x: f32,
-    y: f32,
-    at: f32,
+// 借りている間は、ほかからは触れない
+unsafe impl Send for Canvas {}
+unsafe impl Sync for Canvas {}
+
+impl Canvas {
+    // 自分で持つ画素の数を決める。借りている間は、何もしない
+    pub(crate) fn fit(&mut self, len: usize) {
+        if self.lent.is_none() {
+            self.own.resize(len);
+        }
+    }
 }
 
-impl Linear {
-    pub fn row(self, y: usize) -> (f32, f32) { (self.at + self.y * (small(y) + 0.5) + self.x * 0.5, self.x) }
+impl core::ops::Deref for Canvas {
+    type Target = [u32];
+    fn deref(&self) -> &[u32] {
+        match self.lent {
+            Some((at, len, _)) => unsafe { core::slice::from_raw_parts(at, len) },
+            None => &self.own,
+        }
+    }
 }
 
-// 面の、画面の上での 1/z と s/z と t/z
-#[derive(Clone, Copy, Default)]
-pub(crate) struct Setup {
-    pub w: Linear,
-    s: Linear,
-    t: Linear,
-}
-
-// 面のふち（画面の座標）
-struct Edge {
-    from: (f32, f32),
-    to: (f32, f32),
-    face: u16,
-}
-
-pub(crate) const SKY: u16 = 0x7FFF;
-const KEPT: usize = 4; // この段から上のページは、最初に全部作って手放さない
-const MARKS: usize = 256; // 覚えておく弾痕の数
-const ONE: i32 = 1 << 16; // 固定小数の 1 画素
-pub(crate) const DONE: u16 = 0x8000; // smooth で混ぜ終えた画素の印
-
-// 面の絵の 1 ページ。見えたときに作り、しばらく見えなければ手放す
-struct Page {
-    face: u16,
-    place: Place,
-    used: AtomicU32, // 最後に見えたときの Renderer::frame
-    image: Level,    // まだ作っていなければ空
-}
-
-// 面 1 つのページの並び
-struct Sheet {
-    size: (i32, i32), // 一番細かい段での大きさ（固定小数）の、1 つ手前
-    levels: [(u32, u32); LEVELS], // 段ごとの、最初のページの番号と、横に並ぶ数
-    missing: AtomicBool, // 見えているのに、まだ作っていないページがある
+impl core::ops::DerefMut for Canvas {
+    fn deref_mut(&mut self) -> &mut [u32] {
+        match self.lent {
+            Some((at, len, _)) => unsafe { core::slice::from_raw_parts_mut(at, len) },
+            None => &mut self.own,
+        }
+    }
 }
 
 // ゲームとオープニングが共用する描画命令。OS 版では従来の Renderer に静的に解決する。
 pub trait Draw {
-    fn layered_cloth(&self) -> bool { false }
+    // 次の begin で、手に持った物の裏に隠れて見えない所を塗らないようにする。同じ値で held を呼ぶこと
+    fn covered(&mut self, _gun: &Held, _shift: (f32, f32), _zoom: f32) {}
+    fn haze(&mut self, share: f32); // 次の begin で、霞の濃さに掛ける割合
+    fn lamps(&mut self, lamps: Vec<Lamp>); // 次の begin から始まる絵の間だけ点く明かり
+    fn clock(&mut self, seconds: f32); // 次の begin から始まる絵の時刻。風の揺れに使う
     fn begin(&mut self, scene: &Scene, camera: &Camera, zoom: f32, workers: &impl Workers);
     fn settled(&self) -> bool { true }
     fn quality(&mut self, _filter: bool, _fine: bool, _glow: bool) {}
     fn grade(&mut self, _grade: crate::post::Grade) {}
     fn mark(&mut self, face: usize, mark: Mark);
     fn size_at(&self, camera: &Camera, p: Vec3, size: f32) -> Option<f32>;
+    fn fine(&mut self, _mesh: &Mesh) -> bool { true } // 一番細かい形の絵が使えるか
     fn mesh(&mut self, camera: &Camera, mesh: &Mesh, bone: &Bone, colors: &[Vec3], glow: &Glow);
-    fn bent(&mut self, camera: &Camera, mesh: &Mesh, bone: &Bone, colors: &[Vec3], glow: &Glow, shape: Option<(&dyn Fn(Vec3) -> Vec3, f32)>);
-    fn meshes(&mut self, workers: &impl Workers);
+    fn bent(&mut self, camera: &Camera, mesh: &Mesh, bone: &Bone, colors: &[Vec3], glow: &Glow, shape: Option<(&dyn Shape, f32)>);
+    fn meshes(&mut self, camera: &Camera, workers: &impl Workers);
+    // 床に映る側の目。映る床が見えていなければ None。turn で描く先を替えて、同じ物をもう一度描く
+    fn mirror(&self, _camera: &Camera) -> Option<Camera> { None }
+    fn turn(&mut self) {}
     fn hidden(&self, camera: &Camera, min: Vec3, max: Vec3) -> bool;
-    fn panel(&mut self, camera: &Camera, panel: &Panel);
+    fn shows(&self, camera: &Camera, face: usize, min: Vec3, max: Vec3) -> bool; // 面の、箱に入る所が見えているか
+    fn shade(&mut self, camera: &Camera, shade: &Shade);
     fn disc(&mut self, camera: &Camera, at: Vec3, radius: f32, color: Vec3, cover: f32, light: bool);
-    fn smoke(&mut self, camera: &Camera, at: Vec3, radius: f32, color: Vec3, cover: f32, age: f32, workers: &impl Workers);
+    fn shroud(&mut self, _core: &Core) {} // 煙を、begin の前に知らせておく。CPU 描画では、隠れる物を描かずに済み、煙の手前の人物の輪郭もなめらかになる
+    fn puffs(&mut self, camera: &Camera, puffs: &[Puff], core: Option<&Core>); // ひと続きの、爆発の煙と炎か、煙玉の煙
     fn streak(&mut self, camera: &Camera, from: Vec3, to: Vec3, width: f32, color: Vec3);
-    fn flash(&mut self, at: (f32, f32), size: f32, turn: f32, power: f32);
-    fn held(&mut self, gun: &Held, shift: (f32, f32), zoom: f32, tint: Tint, turn: u8);
+    fn flash(&mut self, at: (f32, f32), size: f32, turn: f32, power: f32); // 手に持った銃の火
+    fn blaze(&mut self, camera: &Camera, at: Vec3, way: Vec3, size: f32, turn: f32, power: f32); // ほかの人の銃の火
+    fn motes(&mut self, camera: &Camera, motes: &[Mote]);
+    fn held(&mut self, gun: &Held, shift: (f32, f32), zoom: f32, shine: &Shine, turn: u8);
 }
 
 impl Draw for Renderer {
+    fn covered(&mut self, gun: &Held, shift: (f32, f32), zoom: f32) { Renderer::covered(self, gun, shift, zoom) }
+    fn haze(&mut self, share: f32) { self.mist.share = Some(share) }
+    fn lamps(&mut self, lamps: Vec<Lamp>) { Renderer::lamps(self, lamps) }
+    fn clock(&mut self, seconds: f32) { self.clock = seconds }
     fn begin(&mut self, scene: &Scene, camera: &Camera, zoom: f32, workers: &impl Workers) {
         self.half = half_height(self.width, self.height) / zoom;
         self.draw(scene, camera, workers);
@@ -105,16 +116,23 @@ impl Draw for Renderer {
     fn settled(&self) -> bool { Renderer::settled(self) }
     fn mark(&mut self, face: usize, mark: Mark) { Renderer::mark(self, face, mark) }
     fn size_at(&self, camera: &Camera, p: Vec3, size: f32) -> Option<f32> { Renderer::size_at(self, camera, p, size) }
+    fn fine(&mut self, mesh: &Mesh) -> bool { Renderer::fine(self, mesh) }
     fn mesh(&mut self, camera: &Camera, mesh: &Mesh, bone: &Bone, colors: &[Vec3], glow: &Glow) { Renderer::mesh(self, camera, mesh, bone, colors, glow) }
-    fn bent(&mut self, camera: &Camera, mesh: &Mesh, bone: &Bone, colors: &[Vec3], glow: &Glow, shape: Option<(&dyn Fn(Vec3) -> Vec3, f32)>) { Renderer::bent(self, camera, mesh, bone, colors, glow, shape) }
-    fn meshes(&mut self, workers: &impl Workers) { Renderer::meshes(self, workers) }
+    fn bent(&mut self, camera: &Camera, mesh: &Mesh, bone: &Bone, colors: &[Vec3], glow: &Glow, shape: Option<(&dyn Shape, f32)>) { Renderer::bent(self, camera, mesh, bone, colors, glow, shape) }
+    fn meshes(&mut self, camera: &Camera, workers: &impl Workers) { Renderer::meshes(self, camera, workers) }
+    fn mirror(&self, camera: &Camera) -> Option<Camera> { Renderer::mirror(self, camera) }
+    fn turn(&mut self) { Renderer::turn(self) }
     fn hidden(&self, camera: &Camera, min: Vec3, max: Vec3) -> bool { Renderer::hidden(self, camera, min, max) }
-    fn panel(&mut self, camera: &Camera, panel: &Panel) { Renderer::panel(self, camera, panel) }
+    fn shows(&self, camera: &Camera, face: usize, min: Vec3, max: Vec3) -> bool { Renderer::shows(self, camera, face, min, max) }
+    fn shade(&mut self, camera: &Camera, shade: &Shade) { Renderer::shade(self, camera, shade) }
     fn disc(&mut self, camera: &Camera, at: Vec3, radius: f32, color: Vec3, cover: f32, light: bool) { Renderer::disc(self, camera, at, radius, color, cover, light) }
-    fn smoke(&mut self, camera: &Camera, at: Vec3, radius: f32, color: Vec3, cover: f32, age: f32, workers: &impl Workers) { Renderer::smoke(self, camera, at, radius, color, cover, age, workers) }
+    fn shroud(&mut self, core: &Core) { Renderer::shroud(self, core) }
+    fn puffs(&mut self, camera: &Camera, puffs: &[Puff], core: Option<&Core>) { Renderer::puffs(self, camera, puffs, core) }
     fn streak(&mut self, camera: &Camera, from: Vec3, to: Vec3, width: f32, color: Vec3) { Renderer::streak(self, camera, from, to, width, color) }
     fn flash(&mut self, at: (f32, f32), size: f32, turn: f32, power: f32) { Renderer::flash(self, at, size, turn, power) }
-    fn held(&mut self, gun: &Held, shift: (f32, f32), zoom: f32, tint: Tint, turn: u8) { Renderer::held(self, gun, shift, zoom, tint, turn) }
+    fn blaze(&mut self, camera: &Camera, at: Vec3, way: Vec3, size: f32, turn: f32, power: f32) { Renderer::blaze(self, camera, at, way, size, turn, power) }
+    fn motes(&mut self, camera: &Camera, motes: &[Mote]) { Renderer::motes(self, camera, motes) }
+    fn held(&mut self, gun: &Held, shift: (f32, f32), zoom: f32, shine: &Shine, turn: u8) { Renderer::held(self, gun, shift, zoom, shine, turn) }
 }
 
 pub struct Renderer {
@@ -122,155 +140,80 @@ pub struct Renderer {
     pub height: usize,
     pub cpu: Cpu,
     pub filter: bool, // 模様を、周りの 4 点を混ぜて塗る。外すと一番近い 1 点で塗る
-    pub sharp: bool,  // 近くの人物がある帯を、縦横 2 倍で塗る
+    pub sharp: bool,  // 人物の輪郭をなめらかにする
     pub all: bool, // 見える面の一覧を使わずに、全部の面を調べる
     pub half: f32, // 縦の視野の半分の tan
-    edges: Vec<Edge>,
-    pub(crate) owners: Vec<u16>, // 画素ごとの、見えている面の番号
-    pub(crate) depth: Vec<u32>, // 画素ごとの 1/z の DEPTH 倍。deep の立っている行だけ正しい
-    pub(crate) deep: Vec<bool>,
-    pub(crate) sums: Sums,
+    pub texels: usize, // 1 枚の間に作る、面の絵の画素の数の目安
+    pub pixels: Canvas, // 色は light::encode した値で、上の 8 ビットは、霞を掛けるのに使う奥行きの番号（air::code）。1 行は stride() 画素
+    pub(crate) sight: Sight,
+    pub(crate) shapes: Shapes,
+    pub(crate) store: Store,
+    pub(crate) mirror: Mirror, // 床に映る側
+    pub(crate) mist: Mist, // 空気に散る光
+    pub(crate) lamps: Vec<Lamp>, // この絵の間だけ点く明かり
+    coming: Vec<Lamp>, // 次の絵で点く明かり
+    pub(crate) airy: bool, // 人物の後に、煙や火を重ねる
+    pub(crate) props: Option<Box<Props>>, // 使っている間だけ None
+    pub(crate) fogs: Vec<Core>, // 次の絵に出る、向こうの見えない煙
+    pub clock: f32, // 絵の時刻（秒）
+    pub(crate) canopy: Canopy, // 今の絵で見える枝先
+    pub(crate) leaves: Option<Arc<air::Air>>, // それがまだ描かれていなければ、枝先の絵の持ち主
     pub(crate) batch: Batch,
-    marks: Vec<(usize, Mark)>, // 弾痕と、付いている面の番号
-    painter: Painter,
-    pages: Vec<Page>,
-    sheets: Vec<Sheet>,
-    frame: u32,
-    missing: AtomicBool, // 見えているのに、まだ作っていないページがある
-    memory: usize,       // ページの大きさの合計
-    limit: usize,        // memory がこれを超えたら、古いページを手放す
-    pub(crate) setups: Vec<Setup>,
-    pub(crate) rows: Vec<Vec<Span>>,
-    spare: Vec<Span>,
-    left: Vec<i64>, // 足している面の、行ごとの左右の端（65536 倍）
-    right: Vec<i64>,
-    pub pixels: Vec<u32>, // 0x00RRGGBB（light::encode した値）
-    balls: Vec<(Vec3, f32)>, // 面を包む球
-    groups: Vec<Group>,
-    grouped: Vec<u16>,       // 面の番号を、まとまりごとに並べたもの
-    seen: Vec<u32>,          // 前の絵で見えていた面（面 1 つが 1 ビット）
-    tiles: Vec<u32>,         // TILE 画素四方ごとの、一番奥の 1/z（ビットのまま）。空が見えていれば 0
-    lens: Lens,
-    points: (Vec<Vec3>, Vec<Vec3>), // add で使い回す
+    pub(crate) held: Vec<Mixed>, // 手に持った物の、今の明るさで混ぜた絵。新しい順
+    pub(crate) closeups: Closeups, // 目の前の人物に使う、細かい模様
+    pub(crate) past: Option<(Camera, f32)>, // 前の絵の、目と視野
+    rush: u32, // 面の絵を急いで作る、残りの枚数
 }
 
-const TILE: usize = 16;
-const ROOM: f32 = 4.0; // 面をまとめる升の一辺（m）
-
-// 近くの面のまとまりと、それを包む球
-struct Group {
-    middle: Vec3,
-    reach: f32,
-    from: usize, // Renderer::grouped の中の範囲
-    to: usize,
-}
-
-// 画面の端の向き
-#[derive(Clone, Copy, Default)]
-struct Lens {
-    wide: f32, // 横の視野の半分の tan
-    tall: f32,
-    wide_length: f32, // (1, wide) の長さ
-    tall_length: f32,
-    scale: f32, // 1 / pitch
-}
-
-// 点を包む球
-fn ball(points: impl Iterator<Item = Vec3> + Clone) -> (Vec3, f32) {
-    let (mut low, mut high) = (crate::math::v3(f32::MAX, f32::MAX, f32::MAX), crate::math::v3(f32::MIN, f32::MIN, f32::MIN));
-    for p in points.clone() {
-        low = crate::math::v3(low.x.min(p.x), low.y.min(p.y), low.z.min(p.z));
-        high = crate::math::v3(high.x.max(p.x), high.y.max(p.y), high.z.max(p.z));
-    }
-    let middle = (low + high) * 0.5;
-    (middle, points.map(|p| (p - middle).length()).fold(0.0, f32::max))
-}
-
-// 面を、球の中心がある升ごとにまとめる。大きい面は 1 つずつ
-fn group(scene: &Scene, balls: &[(Vec3, f32)]) -> (Vec<Group>, Vec<u16>) {
-    let room = |i: usize| {
-        let (middle, reach) = balls[i];
-        let cell = |v: f32| crate::math::floor(v / ROOM) as i32;
-        if reach > ROOM { (1, i as i32, 0, 0) } else { (0, cell(middle.x), cell(middle.y), cell(middle.z)) }
-    };
-    let mut order: Vec<usize> = (0..scene.faces.len()).collect();
-    order.sort_by_key(|i| room(*i));
-    let mut groups = Vec::new();
-    for part in order.chunk_by(|a, b| room(*a) == room(*b)) {
-        let (middle, reach) = ball(part.iter().flat_map(|i| scene.faces[*i].points.iter().copied()));
-        let from = groups.last().map_or(0, |group: &Group| group.to);
-        groups.push(Group { middle, reach, from, to: from + part.len() });
-    }
-    (groups, order.into_iter().map(|i| i as u16).collect())
-}
+// 目が離れた所へ飛んだとき（場面の切り替わりや、死んで味方の目に移ったとき）は、何枚かの間だけ面の絵を急いで作る。
+// 1 枚は少し長くかかるが、全部の景色が替わる瞬間なので目立たず、ぼやけた景色が長く見えるよりよい
+const LEAP: f32 = 2.0; // 1 枚の間にこれより遠くへ動いたら、飛んだとみなす（m）
+const RUSH: (u32, usize) = (6, 350_000); // 続ける枚数と、その間に 1 枚で作る画素の数
 
 impl Renderer {
     // limit は、面の絵に使うメモリの目安（byte）
     pub fn new(scene: &Scene, width: usize, height: usize, limit: usize) -> Renderer {
-        let mut pages = Vec::new();
-        let sheets = scene.faces.iter().enumerate().map(|(i, face)| Sheet::new(i, face, &mut pages)).collect();
-        pages.shrink_to_fit(); // 伸ばした余りを返す
-        let balls: Vec<(Vec3, f32)> = scene.faces.iter().map(|face| ball(face.points.iter().copied())).collect();
-        let (groups, grouped) = group(scene, &balls);
+        let cpu = Cpu::detect();
         let mut renderer = Renderer {
             width: 0,
             height: 0,
-            cpu: Cpu::detect(),
+            cpu,
             filter: true,
             sharp: true,
             all: false,
             half: 0.0,
-            edges: Vec::with_capacity(1024),
-            owners: Vec::new(),
-            depth: Vec::new(),
-            deep: Vec::new(),
-            sums: Sums::new(),
+            texels: 50_000,
+            pixels: Canvas::default(),
+            sight: Sight::new(scene.faces.len()),
+            shapes: Shapes::new(scene),
+            store: Store::new(scene, limit, cpu),
+            mirror: Mirror::new(scene),
+            mist: Mist::default(),
+            lamps: Vec::new(),
+            coming: Vec::new(),
+            airy: false,
+            props: Some(Box::new(Props::new())),
+            fogs: Vec::new(),
+            clock: 0.0,
+            canopy: Canopy::default(),
+            leaves: None,
             batch: Batch::default(),
-            marks: Vec::new(),
-            painter: Painter::new(scene),
-            pages,
-            sheets,
-            frame: 1,
-            missing: AtomicBool::new(false),
-            memory: 0,
-            limit,
-            setups: vec![Setup::default(); scene.faces.len()],
-            rows: Vec::new(),
-            spare: Vec::with_capacity(64),
-            left: Vec::new(),
-            right: Vec::new(),
-            pixels: Vec::new(),
-            balls,
-            groups,
-            grouped,
-            seen: vec![0; scene.faces.len().div_ceil(32)],
-            tiles: Vec::new(),
-            lens: Lens::default(),
-            points: (Vec::with_capacity(32), Vec::with_capacity(32)),
+            held: Vec::new(),
+            closeups: Closeups::new(limit),
+            past: None,
+            rush: 0,
         };
-        for i in 0..renderer.pages.len() {
-            let page = &renderer.pages[i];
-            if page.place.level >= KEPT {
-                let image = renderer.painter.page(scene, &scene.faces[page.face as usize], page.place);
-                renderer.put(i, image);
-            }
-        }
         renderer.resize(width, height);
         renderer
     }
 
+    // width は 4 の倍数
     pub fn resize(&mut self, width: usize, height: usize) {
+        assert!(width % 4 == 0 && width < u16::MAX as usize);
         (self.width, self.height) = (width, height);
         self.half = half_height(width, height);
-        self.owners.resize(width * height, SKY);
-        self.depth.resize(width * height, 0);
-        self.deep.resize(height, false);
-        self.pixels.resize(width * height, 0);
-        self.left.resize(height, 0);
-        self.right.resize(height, 0);
-        self.rows.resize_with(height, || Vec::with_capacity(64));
-        self.tiles.resize(width.div_ceil(TILE) * height.div_ceil(TILE), 0);
-        self.seen.fill(0);
+        self.sight.resize(width, height);
+        self.mirror.resize(width, height); // 自分の画素は、描くときに作る
     }
 
     // 画面の中心から見た 1 画素あたりの傾き
@@ -278,573 +221,555 @@ impl Renderer {
         self.half * 2.0 / self.height as f32
     }
 
+    // pixels の 1 行の画素の数
+    pub fn stride(&self) -> usize {
+        self.pixels.lent.map_or(self.width, |(_, _, stride)| stride)
+    }
+
+    // out（1 行 stride 画素）に直接描けるか。SIMD の命令のため、行の始まりが 16 の倍数の場所になければならない
+    pub fn fits(&self, out: &[u32], stride: usize) -> bool {
+        out.as_ptr() as usize % 16 == 0 && stride % 4 == 0 && stride >= self.width && out.len() >= stride * (self.height - 1) + self.width
+    }
+
+    // work の間、自分の画素の代わりに out に直接描く。画素を 2 か所に持たずに済む分、速い。fits でなければならない
+    pub fn on<R>(&mut self, out: &mut [u32], stride: usize, work: impl FnOnce(&mut Renderer) -> R) -> R {
+        assert!(self.fits(out, stride));
+        self.pixels.lent = Some((out.as_mut_ptr(), out.len(), stride));
+        let result = work(self);
+        self.pixels.lent = None;
+        result
+    }
+
     // 画素ごとの、見えている面の番号
-    pub fn owners(&self) -> &[u16] {
-        &self.owners
+    pub fn owners(&self) -> Vec<u16> {
+        self.sight.rows.iter().flat_map(|row| stretches(row)).flat_map(|(from, to, face)| core::iter::repeat_n(face as u16, to - from)).collect()
     }
 
     pub fn memory(&self) -> usize {
-        self.memory
+        self.store.memory()
     }
 
     // 見えている所が、全部できあがっているか
     pub fn settled(&self) -> bool {
-        !self.missing.load(Relaxed)
+        self.store.settled() && self.closeups.settled() && !self.sight.skipped && !self.mirror.sight.skipped
     }
 
-    fn put(&mut self, index: usize, image: Level) {
-        self.memory += image.pixels.len() * 4;
-        self.memory -= core::mem::replace(&mut self.pages[index].image, image).pixels.len() * 4;
+    // 次の絵の間だけ点く明かり。draw の前に呼ぶ
+    pub fn lamps(&mut self, mut lamps: Vec<Lamp>) {
+        lamps.truncate(LAMPS);
+        self.coming = lamps;
     }
 
-    // 面に弾痕を付ける。古いものは、ページを作り直すときに消える
+    // 面に弾痕を付ける
     pub fn mark(&mut self, face: usize, mark: Mark) {
-        if self.marks.len() == MARKS {
-            self.marks.remove(0);
-        }
-        self.marks.push((face, mark));
-        let first = self.sheets[face].levels[0].0 as usize;
-        for page in self.pages[first..].iter_mut().take_while(|page| page.face as usize == face) {
-            if !page.image.pixels.is_empty() {
-                mark.stamp(&mut page.image, page.place);
-            }
-        }
+        self.store.mark(face, mark);
     }
 
-    // 見えたのに無かったページを、粗いものから作る。1 枚が遅くならないよう、残りは次に回す
-    fn fill(&mut self, scene: &Scene, workers: &impl Workers) {
-        // ページは面の順に並んでいる。足りない面のページだけ調べる
-        let ends = self.sheets.iter().skip(1).map(|sheet| sheet.levels[0].0 as usize).chain([self.pages.len()]);
-        let lacking = self.sheets.iter().zip(ends).filter(|(sheet, _)| sheet.missing.swap(false, Relaxed));
-        let mut wanted: Vec<usize> = lacking.flat_map(|(sheet, end)| sheet.levels[0].0 as usize..end).filter(|i| {
-            let page = &self.pages[*i];
-            page.image.pixels.is_empty() && page.used.load(Relaxed) == self.frame
-        }).collect();
-        wanted.sort_by_key(|i| LEVELS - self.pages[*i].place.level);
-        let mut left = self.width * self.height / 2;
-        let count = wanted.iter().take_while(|i| {
-            let more = left > 0;
-            left = left.saturating_sub(self.pages[**i].place.width * self.pages[**i].place.height);
-            more
-        }).count();
-        let mut made: Vec<(usize, Level)> = wanted[..count].iter().map(|i| (*i, Level::default())).collect();
-        workers.each(made.iter_mut().collect(), |(i, image)| {
-            let page = &self.pages[*i];
-            *image = self.painter.page(scene, &scene.faces[page.face as usize], page.place);
-            self.marks.iter().filter(|(face, _)| *face == page.face as usize).for_each(|(_, mark)| mark.stamp(image, page.place));
-        });
-        made.into_iter().for_each(|(i, image)| self.put(i, image));
-        if self.memory > self.limit {
-            self.drop_old();
-        }
-    }
-
-    fn drop_old(&mut self) {
-        let age = |page: &Page| self.frame.wrapping_sub(page.used.load(Relaxed));
-        let mut old: Vec<(u32, usize)> = self.pages.iter().enumerate()
-            .filter(|(_, page)| !page.image.pixels.is_empty() && page.place.level < KEPT && age(page) > 0)
-            .map(|(i, page)| (age(page), i)).collect();
-        old.sort_unstable();
-        while self.memory > self.limit / 8 * 7 {
-            let Some((_, i)) = old.pop() else { break };
-            self.put(i, Level::default());
-        }
+    // 見える面の区間を求める
+    fn look(&mut self, scene: &Scene, camera: &Camera) {
+        // 見える面の一覧があれば、その中の面だけ調べる
+        let listed = scene.visible(camera.eye).filter(|_| !self.all);
+        self.sight.half = self.half;
+        self.sight.look(scene, &self.shapes, camera, listed);
     }
 
     pub fn draw(&mut self, scene: &Scene, camera: &Camera, workers: &impl Workers) {
-        self.deep.fill(false);
-        self.frame = self.frame.wrapping_add(1);
-        self.missing.store(false, Relaxed);
-        self.spans(scene, camera);
+        self.store.begin();
+        self.closeups.begin();
+        self.lamps = core::mem::take(&mut self.coming);
+        self.airy = !(self.lamps.is_empty() && self.fogs.is_empty());
+        self.batch.clear();
+        // 目が動いている間は、小さな物が見えるようになるのが何枚か遅れてもよい
+        let past = self.past.replace((*camera, self.half));
+        let hurry = past != Some((*camera, self.half));
+        self.sight.hurry = hurry;
+        let leapt = past.is_none_or(|(old, _)| (old.eye - camera.eye).length() > LEAP || old.forward.dot(camera.forward) < 0.3);
+        self.rush = if leapt { RUSH.0 } else { self.rush.saturating_sub(1) };
+        let (width, height, pitch) = (self.width, self.height, self.pitch());
+        self.sight.screens.clear();
+        self.sight.screens.extend(self.fogs.drain(..).filter_map(|core| core.screen(camera, width, height, pitch)).take(FOGS));
+        self.look(scene, camera);
+        self.sight.shut.clear();
+        self.sprout(scene, camera);
+        let half = (self.half * width as f32 / height as f32, self.half);
+        self.mist.begin(scene, camera, half);
+        let bulbs = bulbs(&self.lamps, camera, half, (width, height));
+        let floor = self.mirror.choose(&self.sight, camera);
+        self.pixels.fit(self.width * self.height);
+        let stride = self.stride();
         let mut pixels = core::mem::take(&mut self.pixels);
-        let mut owners = core::mem::take(&mut self.owners);
-        let size = self.width * BAND;
-        workers.each(pixels.chunks_mut(size).zip(owners.chunks_mut(size)).enumerate().collect(), |(band, (pixels, owners))| {
-            for (i, (line, owners)) in pixels.chunks_mut(self.width).zip(owners.chunks_mut(self.width)).enumerate() {
-                self.paint(band * BAND + i, line, owners, scene, camera);
+        let mut late = core::mem::take(&mut self.mirror.late);
+        late.clear();
+        late.resize(self.height, false);
+        workers.each(pixels.chunks_mut(stride * BAND).zip(late.chunks_mut(BAND)).enumerate().collect(), |(band, (pixels, late))| {
+            let (sight, lit) = (&self.sight, bulbs.iter().any(|bulb| bulb.reaches(band)));
+            self.cpu.run(Paint { sight, store: &self.store, mirror: floor.map(|_| &self.mirror), scene, camera, smooth: self.filter, turned: false, blend: !lit, top: band * BAND, stride, pixels, late });
+            if lit {
+                self.cpu.run(Kindle { scene, sight, bulbs: &bulbs, band, stride, pixels });
+                self.cpu.run(Soften { sight, top: band * BAND, stride, pixels, late });
             }
         });
-        (self.pixels, self.owners) = (pixels, owners);
-        if !self.settled() {
-            self.fill(scene, workers);
+        // 帯の境目のふちは、上下の帯がそろってから混ぜる
+        for y in (BAND..self.height).step_by(BAND).filter(|y| !late[y - 1] && !late[*y]) {
+            let (above, below) = pixels.split_at_mut(y * stride);
+            self.cpu.run(Border { sight: &self.sight, y, above: &mut above[(y - 1) * stride..], below });
         }
+        self.pixels = pixels;
+        self.mirror.late = late;
+        match floor {
+            Some(floor) => self.reflect(scene, camera, floor, hurry, workers),
+            None => self.mirror.sight.skipped = false,
+        }
+        let texels = if self.rushing() { self.texels.max(RUSH.1) } else { self.texels };
+        self.store.fill(scene, texels, self.cpu, workers);
     }
 
-    // camera から見えている面の印を、bits（面 1 つが 1 ビット）に足す。絵は描かない
-    pub fn seen(&mut self, scene: &Scene, camera: &Camera, bits: &mut [u32]) {
-        self.spans(scene, camera);
-        for span in self.rows.iter().flatten() {
-            bits[span.face as usize / 32] |= 1 << (span.face % 32);
-        }
+    // 今描いた絵で、面の絵を急いで作ったか。1 枚が長くかかっても、描く大きさは変えなくてよい
+    pub fn rushing(&self) -> bool {
+        self.rush > 0
     }
 
-    // 行ごとの、見えている面の区間を求める。
-    // 前の絵で見えていた面を先に足し、その奥に隠れる面は、形を調べずに捨てる
-    fn spans(&mut self, scene: &Scene, camera: &Camera) {
-        self.rows.iter_mut().for_each(Vec::clear);
-        self.edges.clear();
-        let (pitch, wide, tall) = (self.pitch(), self.pitch() * self.width as f32 * 0.5, self.pitch() * self.height as f32 * 0.5);
-        self.lens = Lens { wide, tall, wide_length: libm::sqrtf(1.0 + wide * wide), tall_length: libm::sqrtf(1.0 + tall * tall), scale: 1.0 / pitch };
-        // 見える面の一覧があれば、その中の面だけ調べる
-        let listed = scene.visible(camera.eye).filter(|_| !self.all);
-        let mut seen = core::mem::take(&mut self.seen);
-        for (i, word) in seen.iter().enumerate() {
-            let mut bits = *word & listed.map_or(!0, |words| words[i]);
-            while bits != 0 {
-                let index = i * 32 + bits.trailing_zeros() as usize;
-                bits &= bits - 1;
-                self.add(index, &scene.faces[index], camera);
+}
+
+// 絵は描かずに、どこが見えるかだけを調べる。光を焼く前のマップで使う
+pub struct Scout {
+    sight: Sight,
+    shapes: Shapes,
+}
+
+impl Scout {
+    // half は、縦の視野の半分の tan
+    pub fn new(scene: &Scene, width: usize, height: usize, half: f32) -> Scout {
+        let mut sight = Sight::new(scene.faces.len());
+        sight.resize(width, height);
+        sight.half = half;
+        Scout { sight, shapes: Shapes::new(scene) }
+    }
+
+    // camera から見えている面の印を、bits（面 1 つが 1 ビット）に足す。
+    // 見えている所は、面の番号と、面の上の位置（m）にして、間引いて spot に渡す
+    pub fn seen(&mut self, scene: &Scene, camera: &Camera, bits: &mut [u32], mut spot: impl FnMut(usize, f32, f32)) {
+        const GAP: usize = 6; // 調べる画素と行の間隔
+        self.sight.look(scene, &self.shapes, camera, None);
+        self.sight.spot(bits);
+        for y in (0..self.sight.height).step_by(GAP) {
+            for (from, to, face) in stretches(&self.sight.rows[y]).filter(|(from, to, face)| from < to && *face < FOG as usize) {
+                let setup = &self.sight.setups[face];
+                let [w, s, t] = [setup.w, setup.s, setup.t].map(|line| line.row(y));
+                for x in (from..to).step_by(GAP).chain([to - 1]) {
+                    let at = |(first, step): (f32, f32)| first + step * x as f32;
+                    spot(face, at(s) / at(w), at(t) / at(w));
+                }
             }
         }
-        self.cover();
-        let (groups, grouped) = (core::mem::take(&mut self.groups), core::mem::take(&mut self.grouped));
-        for group in &groups {
-            if self.gone(camera, group.middle, group.reach) {
-                continue;
-            }
-            for index in grouped[group.from..group.to].iter().map(|index| *index as usize) {
-                let face = &scene.faces[index];
-                let bit = |words: &[u32]| words[index / 32] >> (index % 32) & 1 != 0;
-                if bit(&seen) || listed.is_some_and(|words| !bit(words)) || face.normal.dot(camera.eye) - face.distance <= 1e-4 {
+    }
+}
+
+// 1 つの帯（BAND 行）を塗る
+pub(crate) struct Paint<'a> {
+    pub sight: &'a Sight,
+    pub store: &'a Store,
+    pub mirror: Option<&'a Mirror>, // 床に景色が映るとき
+    pub scene: &'a Scene,
+    pub camera: &'a Camera,
+    pub smooth: bool,
+    pub turned: bool, // 床に映る側か
+    pub blend: bool, // 面のふちをなめらかにする。明かりが当たる帯では、当てた後にする
+    pub top: usize,
+    pub stride: usize,
+    pub pixels: &'a mut [u32],
+    // 行ごとの、景色の映る床が見えるか。その床の画素には、奥行きの番号の代わりに、つやの強さを入れておく。
+    // そういう行のふちは、景色を足した後（Renderer::polish）でなめらかにする。床に映る側では使わない
+    pub late: &'a mut [bool],
+}
+
+const COLOR: i32 = 0xFF_FFFF; // 画素のうち、色のビット
+
+impl Job for Paint<'_> {
+    type Out = ();
+    #[inline(always)]
+    fn run<L: Lanes>(self) {
+        if self.smooth { self.rows::<L, true>() } else { self.rows::<L, false>() }
+    }
+}
+
+impl Paint<'_> {
+    #[inline(always)]
+    fn rows<L: Lanes, const SMOOTH: bool>(self) {
+        let Paint { sight, store, mirror, scene, camera, turned, blend, top, stride, pixels, late, .. } = self;
+        let (pitch, width, height) = (sight.pitch(), sight.width as f32, sight.height as f32);
+        let mut brush = Brush::<L, SMOOTH>::new(store);
+        let domes = store.dome().then(|| domes(camera, pitch, width, height));
+        for (i, y) in (top..sight.height.min(top + BAND)).enumerate() {
+            let line = &mut pixels[i * stride..][..sight.width];
+            let row = &sight.rows[y][..];
+            let mut glossy = false;
+            let mut cuts = None; // この行での、空の絵の面の区切り
+            for (from, to, face) in stretches(row) {
+                if face == WALL as usize {
+                    // 画面では、この後ろに隠れる所。床に映る側では、ぼかすときに混ざるので消しておく
+                    if turned {
+                        line[from..to].fill(0);
+                    }
                     continue;
                 }
-                let (middle, reach) = self.balls[index];
-                if !self.gone(camera, middle, reach) {
-                    self.add(index, face, camera);
-                }
-            }
-        }
-        (self.groups, self.grouped) = (groups, grouped);
-        seen.fill(0);
-        for span in self.rows.iter().flatten() {
-            seen[span.face as usize / 32] |= 1 << (span.face % 32);
-        }
-        self.seen = seen;
-    }
-
-    // 今ある区間から、升ごとの一番奥の 1/z を求める
-    fn cover(&mut self) {
-        let across = self.width.div_ceil(TILE);
-        self.tiles.fill(u32::MAX);
-        for (y, row) in self.rows.iter().enumerate() {
-            let tiles = &mut self.tiles[y / TILE * across..][..across];
-            let mut x = 0;
-            let gap = |tiles: &mut [u32], from: usize, to: usize| {
-                if from < to {
-                    tiles[from / TILE..=(to - 1) / TILE].fill(0);
-                }
-            };
-            for span in row {
-                let (from, to) = (span.from as usize, span.to as usize);
-                gap(tiles, x, from);
-                x = to;
-                let (at, step) = self.setups[span.face as usize].w.row(y);
-                // 奥行きは区間の中で直線的に変わるので、端のどちらかが一番奥。長い区間は分けて調べる
-                let mut a = from;
-                let mut wa = at + step * small(a);
-                while a < to {
-                    let b = ((a / (TILE * 4) + 1) * (TILE * 4)).min(to);
-                    let wb = at + step * small(b - 1);
-                    // 0 以上の小数の大小は、ビットのままで比べられる
-                    let far = if (wa.to_bits() | wb.to_bits()) >> 31 != 0 { 0 } else { wa.to_bits().min(wb.to_bits()) };
-                    tiles[a / TILE..=(b - 1) / TILE].iter_mut().for_each(|tile| *tile = (*tile).min(far));
-                    (a, wa) = (b, wb + step);
-                }
-            }
-            gap(tiles, x, self.width);
-        }
-    }
-
-    // middle を中心とする半径 reach の球が、画面の外にあるか、今ある区間に全部隠れているか
-    fn gone(&self, camera: &Camera, middle: Vec3, reach: f32) -> bool {
-        let Lens { wide, tall, wide_length, tall_length, scale } = self.lens;
-        let p = middle - camera.eye;
-        let (x, y, z) = (p.dot(camera.right), p.dot(camera.up), p.dot(camera.forward));
-        if z + reach < NEAR || z * wide - libm::fabsf(x) < -reach * wide_length || z * tall - libm::fabsf(y) < -reach * tall_length {
-            return true;
-        }
-        let near = z - reach;
-        if near < NEAR {
-            return false;
-        }
-        // 球の中の点は、奥行きが near から z + reach、横が x ± reach の中にある
-        let (close, far) = (scale / near, scale / (z + reach));
-        let range = |at: f32, half: f32, size: usize| {
-            let (low, high) = (at - reach, at + reach);
-            let (low, high) = ((low * close).min(low * far) + half, (high * close).max(high * far) + half);
-            ((low.max(0.0) as usize).min(size - 1) / TILE, (high.max(0.0) as usize).min(size - 1) / TILE)
-        };
-        let (left, right) = range(x, self.width as f32 * 0.5, self.width);
-        let (top, bottom) = range(-y, self.height as f32 * 0.5, self.height);
-        let depth = (1.001 / near).to_bits();
-        let across = self.width.div_ceil(TILE);
-        (top..=bottom).all(|row| self.tiles[row * across + left..=row * across + right].iter().all(|tile| depth < *tile))
-    }
-
-    // 面の見える範囲を、行ごとの区間に足す
-    fn add(&mut self, index: usize, face: &Face, camera: &Camera) {
-        let height = face.normal.dot(camera.eye) - face.distance;
-        if height <= 1e-4 {
-            return;
-        }
-        // 面を包む球から、画面の端までの距離（内側が正）。外にあれば捨て、端に掛からなければ切らない
-        let Lens { wide, tall, wide_length, tall_length, .. } = self.lens;
-        let (middle, reach) = self.balls[index];
-        let p = middle - camera.eye;
-        let (x, y, z) = (p.dot(camera.right), p.dot(camera.up), p.dot(camera.forward));
-        let inside = [z - NEAR, (z * wide - x) / wide_length, (z * wide + x) / wide_length, (z * tall - y) / tall_length, (z * tall + y) / tall_length];
-        if inside.iter().any(|far| *far < -reach) {
-            return;
-        }
-        let (mut points, mut clipped) = core::mem::take(&mut self.points);
-        points.clear();
-        points.extend(face.points.iter().map(|p| {
-            let p = *p - camera.eye;
-            crate::math::v3(p.dot(camera.right), p.dot(camera.up), p.dot(camera.forward))
-        }));
-        for (side, _) in inside.iter().enumerate().filter(|(_, far)| **far < reach * 1.01 + 1e-3) {
-            clip(&points, &mut clipped, |p| match side {
-                0 => p.z - NEAR,
-                1 => p.z * wide - p.x,
-                2 => p.z * wide + p.x,
-                3 => p.z * tall - p.y,
-                _ => p.z * tall + p.y,
-            });
-            core::mem::swap(&mut points, &mut clipped);
-            if points.len() < 3 {
-                break;
-            }
-        }
-        if points.len() >= 3 {
-            self.outline(index, face, camera, height, &mut points);
-        }
-        self.points = (points, clipped);
-    }
-
-    // 画面の中に切った面の形から、区間を足す
-    fn outline(&mut self, index: usize, face: &Face, camera: &Camera, height: f32, points: &mut [Vec3]) {
-        let scale = 1.0 / self.pitch();
-        let on_screen = |p: Vec3| (self.width as f32 * 0.5 + p.x / p.z * scale, self.height as f32 * 0.5 - p.y / p.z * scale);
-        let (mut high, mut low) = (f32::MAX, f32::MIN);
-        points.iter_mut().for_each(|p| {
-            (p.x, p.y) = on_screen(*p);
-            (high, low) = (high.min(p.y), low.max(p.y));
-        });
-        let (top, bottom) = (first(high, self.height), first(low, self.height));
-        self.left[top..bottom.max(top)].fill(i64::MAX);
-        self.right[top..bottom.max(top)].fill(i64::MIN);
-        let mut from = points[points.len() - 1];
-        for &to in points.iter() {
-            let (a, b) = if from.y <= to.y { (from, to) } else { (to, from) };
-            from = to;
-            self.edges.push(Edge { from: (a.x, a.y), to: (b.x, b.y), face: index as u16 });
-            let (above, below) = (first(a.y, self.height), first(b.y, self.height));
-            if above < below {
-                // 行ごとの端は、整数で足していく
-                let slope = (b.x - a.x) / (b.y - a.y);
-                let mut x = ((a.x + (small(above) + 0.5 - a.y) * slope) * 65536.0) as i64;
-                let step = (slope * 65536.0) as i64;
-                for (left, right) in self.left[above..below].iter_mut().zip(&mut self.right[above..below]) {
-                    (*left, *right) = ((*left).min(x), (*right).max(x));
-                    x += step;
-                }
-            }
-        }
-        if top >= bottom {
-            return;
-        }
-
-        // 画素 (x, y) の先の点は eye + ray / w。ray は x, y の一次式
-        let along = |axis: Vec3| {
-            let (x, y) = (axis.dot(camera.right) * self.pitch(), -axis.dot(camera.up) * self.pitch());
-            Linear { x, y, at: axis.dot(camera.forward) - x * self.width as f32 * 0.5 - y * self.height as f32 * 0.5 }
-        };
-        let n = along(face.normal);
-        let w = Linear { x: -n.x / height, y: -n.y / height, at: -n.at / height };
-        let offset = camera.eye - face.origin;
-        let mapped = |axis: Vec3| {
-            let (l, k) = (along(axis), axis.dot(offset));
-            Linear { x: l.x + w.x * k, y: l.y + w.y * k, at: l.at + w.at * k }
-        };
-        self.setups[index] = Setup { w, s: mapped(face.s), t: mapped(face.t) };
-
-        for y in top..bottom {
-            let first = |v: i64| ((v + 32767) >> 16).clamp(0, self.width as i64) as usize;
-            let (from, to) = (first(self.left[y]), first(self.right[y]));
-            if from < to {
-                self.insert(y, Span { from: from as u16, to: to as u16, face: index as u16 });
-            }
-        }
-    }
-
-    // 区間を足す。重なる所は、手前（1/z が大きい）の面を残す
-    fn insert(&mut self, y: usize, mut new: Span) {
-        let old = core::mem::take(&mut self.rows[y]);
-        let mut out = core::mem::take(&mut self.spare);
-        out.clear();
-        let (at, step) = self.setups[new.face as usize].w.row(y);
-        for o in &old {
-            if new.from >= new.to || o.to <= new.from {
-                push(&mut out, *o);
-                continue;
-            }
-            if o.from >= new.to {
-                push(&mut out, new);
-                new.from = new.to;
-                push(&mut out, *o);
-                continue;
-            }
-            if new.from < o.from {
-                push(&mut out, Span { to: o.from, ..new });
-                new.from = o.from;
-            } else if o.from < new.from {
-                push(&mut out, Span { to: new.from, ..*o });
-            }
-            let (from, to) = (new.from, new.to.min(o.to));
-            let (other, other_step) = self.setups[o.face as usize].w.row(y);
-            let (gap, slope) = (at - other, step - other_step);
-            let (a, b) = (gap + slope * small(from as usize), gap + slope * small(to as usize - 1));
-            // 符号はビットで見る（小数の比較は遅い）
-            let (a, b) = (a.to_bits(), b.to_bits());
-            let (none, minus) = (|v: u32| v << 1 == 0, |v: u32| v >> 31 != 0);
-            if none(a) && none(b) {
-                // 同じ平面に重なる面は、足した順によらず、番号の小さい方を残す
-                push(&mut out, Span { from, to, face: new.face.min(o.face) });
-            } else if (none(a) || minus(a)) && (none(b) || minus(b)) {
-                push(&mut out, Span { from, to, face: o.face });
-            } else if (none(a) || !minus(a)) && (none(b) || !minus(b)) {
-                push(&mut out, Span { from, to, face: new.face });
-            } else {
-                let middle = ((-gap / slope) as u16 + 1).clamp(from, to);
-                let (near, far) = if !minus(a) { (new.face, o.face) } else { (o.face, new.face) };
-                push(&mut out, Span { from, to: middle, face: near });
-                push(&mut out, Span { from: middle, to, face: far });
-            }
-            if o.to > to {
-                push(&mut out, Span { from: to, ..*o });
-            }
-            new.from = to;
-        }
-        push(&mut out, new);
-        self.rows[y] = out;
-        self.spare = old;
-    }
-
-    // 見えている面のふちだけ、隣の面の色を混ぜてギザギザを消す。pixels は仕上げた後の色
-    pub fn smooth(&mut self, pixels: &mut [u32]) {
-        // 面を足した順によらず、同じ絵にする
-        self.edges.sort_by_key(|edge| edge.face);
-        for edge in self.edges.iter().filter(|edge| self.seen[edge.face as usize / 32] >> (edge.face % 32) & 1 != 0) {
-            let (dx, dy) = (edge.to.0 - edge.from.0, edge.to.1 - edge.from.1);
-            let flat = dx.abs() > dy.abs(); // 横に近い線は上下の画素と、縦に近い線は左右の画素と混ぜる
-            let (a, b) = if flat { ((edge.from.0, edge.from.1), (edge.to.0, edge.to.1)) } else { ((edge.from.1, edge.from.0), (edge.to.1, edge.to.0)) };
-            let (a, b) = if a.0 <= b.0 { (a, b) } else { (b, a) };
-            let (length, width, along, across) = if flat { (self.width, self.height, 1, self.width) } else { (self.height, self.width, self.width, 1) };
-            let (from, to) = (first(a.0, length), first(b.0, length));
-            if from >= to {
-                continue;
-            }
-            // 線の位置は、65536 倍の整数で進める
-            let slope = (b.1 - a.1) / (b.0 - a.0);
-            let mut next = ((a.1 + (small(from) + 0.5 - a.0) * slope) * 65536.0) as i64;
-            let step = (slope * 65536.0) as i64;
-            for i in from..to {
-                let at = next;
-                next += step;
-                if at < 0 || at >= (width as i64) << 16 {
+                if (FOG as usize..WALL as usize).contains(&face) {
+                    // 煙を重ねるとき、下の色は使わない。手前の物のふちに混ざる分だけ、近い色にしておく
+                    line[from..to].fill(sight.screens[face - FOG as usize].color);
                     continue;
                 }
-                let (j, part) = ((at >> 16) as usize, (at & 0xFFFF) as u32);
-                // 線が画素の中心より手前なら 1 つ前の画素が、奥なら次の画素がはみ出している
-                let back = part < 0x8000;
-                if if back { j == 0 } else { j + 1 == width } {
+                if face == SKY as usize && domes.is_none() {
+                    let across = camera.up * ((height * 0.5 - y as f32) * pitch) + camera.forward;
+                    background(line, from, to, scene, |x| camera.right * ((x as f32 - width * 0.5) * pitch) + across);
                     continue;
                 }
-                let here = i * along + j * across;
-                let other = if back { here - across } else { here + across };
-                let (mine, theirs) = (self.owners[here], self.owners[other] & !DONE);
-                if mine & DONE != 0 || mine == theirs || (mine != edge.face && theirs != edge.face) {
-                    continue;
+                let floor = mirror.is_some_and(|mirror| mirror.shows(face));
+                glossy |= floor;
+                let veil = if floor { Veil::Gloss } else if face == SKY as usize { Veil::Sky } else { Veil::Depth };
+                let mut at = from;
+                while at < to {
+                    let (setup, face, end) = match &domes {
+                        Some(domes) if face == SKY as usize => {
+                            let cuts = cuts.get_or_insert_with(|| sides(camera, pitch, width, height, y));
+                            let (end, side) = cuts.iter().find(|(end, _)| *end > at).copied().unwrap_or((to, 0));
+                            (&domes[side], store.faces + side, end.min(to))
+                        }
+                        _ => (&sight.setups[face], face, to),
+                    };
+                    unsafe { brush.texture(setup, face, line, y, (at, end), veil) };
+                    at = end;
                 }
-                let amount = if back { part } else { 0x10000 - part };
-                pixels[here] = mix(pixels[here], pixels[other], amount >> 8);
-                self.owners[here] |= DONE;
+            }
+            if glossy {
+                late[i] = true;
+            }
+            if blend {
+                sight.soften::<L>(top, i, stride, pixels, late);
             }
         }
     }
+}
 
-    fn paint(&self, y: usize, line: &mut [u32], owners: &mut [u16], scene: &Scene, camera: &Camera) {
-        let (pitch, width) = (self.pitch(), self.width as f32);
-        let across = camera.up * ((self.height as f32 * 0.5 - y as f32) * pitch) + camera.forward;
-        let ray = |x: usize| camera.right * ((x as f32 - width * 0.5) * pitch) + across;
-        owners.fill(SKY);
-        let mut x = 0;
-        for span in &self.rows[y] {
-            owners[span.from as usize..span.to as usize].fill(span.face);
-            background(line, x, span.from as usize, scene, ray);
-            self.texture(&mut line[span.from as usize..span.to as usize], span.from as usize, y, span.face as usize);
-            x = span.to as usize;
-        }
-        background(line, x, self.width, scene, ray);
+// 画素の上の 8 ビットに入れるもの
+#[derive(Clone, Copy, PartialEq)]
+enum Veil {
+    Depth, // 面の奥行きの番号
+    Sky,
+    Gloss, // ページにある、つやの強さ
+}
+
+const LEAVES: usize = 64; // 帯ごとに覚えておくページの数
+const AHEAD: usize = 4; // 模様は、この行数だけ先で読む所を、先に運び始める
+const SHIFT: u32 = PAGE_BITS + SUB; // 面の絵の上の位置から、ページの番号を取り出すときにずらす数
+
+// 塗るのに使うページ 1 枚
+struct Leaf<L: Lanes> {
+    spot: u32,  // 段と、その中の縦横の番号
+    face: u32,  // 面の番号。まだ作っていなくて粗い段で代わりをしていれば、その差の 65536 倍を足したもの
+    up: u32,    // 粗い段との差
+    lacking: usize, // 粗い段で代わりをしているときの、本当のページの番号（Store::lacked）
+    corner: (i32, i32), // 左上の、up を掛けた後の位置
+    above: *const u32,
+    below: *const u32,
+    wide: i32,   // 1 行の画素の数
+    start: L::V, // corner を、sample の at の形にしたもの
+    limit: L::V,
+    stride: L::V,
+}
+
+// 1 つの帯を塗る筆
+struct Brush<'a, L: Lanes, const SMOOTH: bool> {
+    store: &'a Store,
+    order: L::Order,
+    leaves: [Leaf<L>; LEAVES],
+}
+
+// 面の絵の上の位置と、1 画素ごとに進む量（小数は SUB ビット）
+#[derive(Clone, Copy)]
+struct Walk {
+    u: i32,
+    v: i32,
+    du: i32,
+    dv: i32,
+    code: u32, // 奥行きの番号（air::codes）
+    more: u32,
+    ahead: u32, // AHEAD 行先までに進む画素の数（下の 16 ビットが横、上が縦）
+}
+
+impl<'a, L: Lanes, const SMOOTH: bool> Brush<'a, L, SMOOTH> {
+    #[inline(always)]
+    fn new(store: &'a Store) -> Self {
+        let none = core::ptr::null();
+        let leaves = core::array::from_fn(|_| Leaf { spot: !0, face: !0, up: 0, lacking: 0, corner: (0, 0), above: none, below: none, wide: 0, start: L::zero(), limit: L::zero(), stride: L::zero() });
+        Brush { store, order: L::order(), leaves }
     }
 
-    // 1 区間を塗る。奥行きの割り算は STEP 画素ごとで、間は直線でつなぐ
-    fn texture(&self, line: &mut [u32], x: usize, y: usize, face: usize) {
-        let (setup, sheet) = (&self.setups[face], &self.sheets[face]);
-        let [(w, dw), (s, ds), (t, dt)] = [setup.w, setup.s, setup.t].map(|l| {
-            let (at, step) = l.row(y);
-            (at + step * small(x), step)
-        });
-        // 模様の上の位置を、一番細かい段の 16.16 にする。小数から整数への変換と比較は遅いので、数を抑える
-        let whole = |v: f32| (v * (DENSITY * 65536.0)) as i64;
-        let z = 1.0 / w;
-        let mut start = (whole(s * z), whole(t * z));
-        let (mut done, mut passed) = (0, 0.0f32);
-        while done < line.len() {
-            let left = line.len() - done;
-            // 最後の 1 つは区間の中で終える（はみ出すと、奥行きが壊れることがある）
-            let (count, span) = if left > STEP { (STEP, STEP) } else { (left, (left - 1).max(1)) };
-            let far = if left > STEP { passed + STEP as f32 } else { passed + small(left - 1) };
-            let z = 1.0 / (w + dw * far);
-            let (ps, pt) = ((s + ds * far) * z, (t + dt * far) * z);
-
-            // 1 画素で模様がどれだけ進むかで、段を選ぶ。どれも 0 以上なので、大小はビットで比べる
-            let (sx, tx) = ((ds - ps * dw) * z, (dt - pt * dw) * z);
-            let (sy, ty) = ((setup.s.y - ps * setup.w.y) * z, (setup.t.y - pt * setup.w.y) * z);
-            let (across, down) = (sx * sx + tx * tx, sy * sy + ty * ty);
-            let (long, short) = if across.to_bits() > down.to_bits() { (across, down) } else { (down, across) };
-            let floor = long * 0.04;
-            let short = if short.to_bits() > floor.to_bits() { short } else { floor };
-            let area = (short * long) * (DENSITY * DENSITY * DENSITY * DENSITY); // 画素の面積の 2 乗
-            let level = ((area.to_bits() >> 23) as i32 - 127 + 2) >> 2; // log2(area) / 4 を四捨五入
-            let level = level.clamp(0, LEVELS as i32 - 1) as usize;
-
-            let end = (whole(ps), whole(pt));
-            let fixed = |v: i64, size: i32| (v >> level).clamp(0, (size >> level) as i64) as i32;
-            let (u, v) = (fixed(start.0, sheet.size.0), fixed(start.1, sheet.size.1));
-            let (u1, v1) = (fixed(end.0, sheet.size.0), fixed(end.1, sheet.size.1));
-            // 両端とも面の中で、割り算は 0 の側に丸めるので、間も外に出ない
-            let walk = Walk { u, v, du: (u1 - u) / span as i32, dv: (v1 - v) / span as i32 };
-            self.stretch(&mut line[done..done + count], sheet, level, walk);
-            start = end;
-            done += count;
-            passed += STEP as f32;
-        }
-    }
-
-    // ページの境目で区切りながら塗る
-    fn stretch(&self, mut line: &mut [u32], sheet: &Sheet, level: usize, mut walk: Walk) {
-        const SHIFT: u32 = PAGE_BITS + 16;
-        // 今のページの中にいる画素の数
-        let steps = |at: i32, step: i32, left: usize| {
-            let page = at >> SHIFT;
-            if (at + step * (left as i32 - 1)) >> SHIFT == page {
-                return left;
-            }
-            let room = if step > 0 { (page << SHIFT) + (ONE << PAGE_BITS) - 1 - at } else { at - (page << SHIFT) };
-            (room / step.abs()) as usize + 1
+    // 1 区間を塗る。奥行きの割り算は何画素かごとで、間は直線でつなぐ。
+    // 右端の先は、次の区間が塗り直すので、4 の倍数の所まではみ出してよい。line は 16 の倍数の場所から始まり、長さは 4 の倍数
+    #[inline(always)]
+    unsafe fn texture(&mut self, setup: &Setup, face: usize, line: &mut [u32], y: usize, (from, to): (usize, usize), veil: Veil) {
+        debug_assert!(from < to && to <= line.len() && line.len() % 4 == 0);
+        let line = line.as_mut_ptr();
+        let all = L::allf;
+        let row = |l: Linear| (all(l.row(y).0), all(l.x), all(l.y));
+        let ((w, dw, wy), (s, ds, sy), (t, dt, ty)) = (row(setup.w), row(setup.s), row(setup.t));
+        // 1/z で割った、面の上の位置
+        let place = |x: L::V| {
+            let z = L::divf(all(1.0), L::addf(w, L::mulf(dw, x)));
+            (z, L::mulf(L::addf(s, L::mulf(ds, x)), z), L::mulf(L::addf(t, L::mulf(dt, x)), z))
         };
-        while !line.is_empty() {
-            let count = steps(walk.u, walk.du, line.len()).min(steps(walk.v, walk.dv, line.len()));
-            let (column, row) = (walk.u >> SHIFT, walk.v >> SHIFT);
-            // まだ作っていなければ、粗い段で代わりをする
-            let mut up = 0;
-            let page = loop {
-                let (first, columns) = sheet.levels[level + up];
-                let page = &self.pages[first as usize + (row >> up) as usize * columns as usize + (column >> up) as usize];
-                page.used.store(self.frame, Relaxed);
-                if !page.image.pixels.is_empty() {
-                    break page;
+        // 奥行きの割り算をする間隔。奥行きの変わり方が緩い区間では、広くしても 1/2 点までしかずれない
+        let (at, by) = setup.w.row(y);
+        let near = (at + by * small(from)).min(at + by * small(to - 1));
+        let step = if by.abs() * 2048.0 <= near { 64 } else if by.abs() * 512.0 <= near { 32 } else { 16 };
+        let (start, wide) = (from & !(step - 1), step as f32);
+        let mut ends = L::setf([1.0, 2.0, 3.0, 4.0].map(|i| start as f32 + wide * i));
+        let last = all((to - 1) as f32); // 区間の中で終える（はみ出すと、奥行きが壊れることがある）
+        let mut before_x = all(from as f32);
+        let (before_z, mut before_s, mut before_t) = place(before_x);
+        // 奥行きの番号。空とつやでは、どこでも同じ値
+        let (own, same) = (L::all32(if veil == Veil::Depth { !0 } else { 0 }), L::all32(if veil == Veil::Sky { air::code(air::SKY) as i32 } else { 0 }));
+        let coded = |z: L::V| L::or(L::and(air::codes::<L>(z), own), same);
+        let keep = L::all32(if veil == Veil::Gloss { !0 } else { COLOR });
+        let mut before_code = coded(before_z);
+        let sheet = &self.store.sheets[face];
+        let (size_u, size_v) = (all(sheet.last.0), all(sheet.last.1));
+        let low = L::all32(0xFFFF);
+        let round = L::all32(if SMOOTH { 1 << (SUB - 8) } else { 1 << (SUB - 1) }); // 四捨五入の分。混ぜないときは半画素
+        let (phase, turn_at) = (all((y % 4) as f32), L::all32(125 << 23));
+        // 左端は、4 の倍数の所から塗って、はみ出した分を元に戻す
+        let back = from % 4;
+        let first = unsafe { line.add(from - back) };
+        let kept = unsafe { L::load_a(first.cast()) };
+        let mut lead = L::setf([back as f32, 0.0, 0.0, 0.0]);
+        let (mut x, mut stop, mut behind) = (from - back, start + step, back as u32);
+        'span: loop {
+            // 区切り 4 つ分をまとめて計算する
+            let at = L::minf(ends, last);
+            let (z, ps, pt) = place(at);
+            // 1 画素で模様がどれだけ進むかで、段を選ぶ
+            let slope = |d: L::V, p: L::V, dw: L::V| L::mulf(L::subf(d, L::mulf(p, dw)), z);
+            let square = |a: L::V, b: L::V| L::addf(L::mulf(a, a), L::mulf(b, b));
+            let across = square(slope(ds, ps, dw), slope(dt, pt, dw));
+            let (down_s, down_t) = (slope(sy, ps, wy), slope(ty, pt, wy));
+            let down = square(down_s, down_t);
+            let long = L::maxf(across, down);
+            let short = L::maxf(L::minf(across, down), L::mulf(long, all(0.04)));
+            let area = L::mulf(L::mulf(short, long), all(DENSITY * DENSITY * DENSITY * DENSITY)); // 画素の面積の 2 乗
+            // log2(area) / 4 を四捨五入
+            let level = L::sar32::<25>(L::sub32(area, turn_at));
+            let level = L::min16(L::max16(level, L::zero()), L::all32(LEVELS as i32 - 1));
+            // 段ごとの細かさでの位置を、固定小数にする
+            let part = L::shl32::<23>(L::sub32(L::all32(127), level));
+            let scale = L::mulf(part, all(DENSITY * (1 << SUB) as f32));
+            let (limit_u, limit_v) = (L::mulf(size_u, part), L::mulf(size_v, part));
+            let fixed = |p: L::V, limit: L::V| L::minf(L::maxf(L::mulf(p, scale), L::zero()), limit);
+            let (u0, v0) = (fixed(L::slide(before_s, ps), limit_u), fixed(L::slide(before_t, pt), limit_v));
+            let (u1, v1) = (fixed(ps, limit_u), fixed(pt, limit_v));
+            let turn = L::divf(all(1.0), L::maxf(L::subf(at, L::slide(before_x, at)), all(1.0)));
+            let (du, dv) = (L::mulf(L::subf(u1, u0), turn), L::mulf(L::subf(v1, v0), turn));
+            // 始めと終わりで同じページにいるか
+            let page = |v: L::V| L::sar32::<{ SHIFT as i32 }>(L::whole(v));
+            let (column, line_v) = (page(u0), page(v0));
+            let stays = L::signs(L::and(L::same32(column, page(u1)), L::same32(line_v, page(v1))));
+            let spots = L::get32(L::or(L::or(column, L::shl32::<14>(line_v)), L::shl32::<28>(level)));
+            // sample の at の形（16 ビットずつ、下の 7 ビットが小数）にする
+            let pair = |u: L::V, v: L::V| L::or(L::and(L::shr32::<{ SUB as i32 - 7 }>(u), low), L::without(L::shl32::<{ 23 - SUB as i32 }>(v), low));
+            let lead_in = |p: L::V, d: L::V| L::add32(L::whole(L::subf(p, L::mulf(d, lead))), round);
+            let starts = L::get32(pair(lead_in(u0, du), lead_in(v0, dv)));
+            let (iu, iv) = (L::whole(du), L::whole(dv));
+            let ones = L::get32(pair(iu, iv));
+            let fours = L::get32(pair(L::shl32::<2>(iu), L::shl32::<2>(iv)));
+            // 4 画素の組ごとに 1 か所しか頼まないので、行ごとに 1 画素ずつ横へずらし、縦に進む模様でも、もれがないようにする
+            let ahead = |down: L::V, across: L::V| L::whole(L::mulf(L::addf(L::mulf(L::mulf(down, scale), all(AHEAD as f32)), L::mulf(across, phase)), all(1.0 / (1 << SUB) as f32)));
+            let aheads = L::get32(L::or(L::and(ahead(down_s, du), low), L::shl32::<16>(ahead(down_t, dv))));
+            // 番号の差は、符号付きの 32 ビットからあふれるので、4 分の 1 にして計算する
+            let code = coded(z);
+            let first_code = L::slide(before_code, code);
+            let gap = L::sub32(L::shr32::<2>(code), L::shr32::<2>(first_code));
+            let mores = L::get32(L::shl32::<2>(L::whole(L::mulf(L::small(gap), turn))));
+            let codes = L::get32(first_code);
+            for i in 0..4 {
+                let end = stop.min(to);
+                let leaf = &self.leaves[slot(spots[i], face)];
+                unsafe {
+                    if leaf.spot == spots[i] && leaf.face == face as u32 && stays >> i & 1 != 0 {
+                        let code = codes[i].wrapping_sub(mores[i].wrapping_mul(behind));
+                        self.sample(leaf, line.add(x), line.add(end), L::sub16(L::all32(starts[i] as i32), leaf.start), L::all32(ones[i] as i32), L::all32(fours[i] as i32), (code, mores[i], keep), aheads[i]);
+                    } else {
+                        let whole = |v: L::V| L::get32(L::whole(v))[i] as i32;
+                        self.stretch(face, spots[i] >> 28, line, (x.max(from), end), Walk { u: whole(u0), v: whole(v0), du: whole(du), dv: whole(dv), code: codes[i], more: mores[i], ahead: aheads[i] }, keep);
+                    }
                 }
-                self.missing.store(true, Relaxed);
-                sheet.missing.store(true, Relaxed);
-                up += 1;
-            };
-            // ページの画素 0 は、余分の 1 画素
-            let local = |at: i32, page: i32| (at >> up) - (page >> up << SHIFT) + ONE / 2;
-            let inside = Walk { u: local(walk.u, column), v: local(walk.v, row), du: walk.du >> up, dv: walk.dv >> up };
-            let (now, rest) = line.split_at_mut(count);
-            // 位置はページの中にあり、まわりに 1 画素ずつ余分があるので、隣の画素も必ずある
+                (x, behind) = (end, 0);
+                stop += step;
+                if x == to {
+                    break 'span;
+                }
+            }
+            (before_x, before_s, before_t, before_code) = (at, ps, pt, code);
+            ends = L::addf(ends, all(wide * 4.0));
+            lead = L::zero();
+        }
+        if back != 0 {
             unsafe {
-                if self.filter { self.cpu.sample(now, &page.image, inside) } else { self.cpu.nearest(now, &page.image, inside) }
+                let mask = L::load_a(KEEP[back].0.as_ptr().cast());
+                L::store_a(first.cast(), L::pick(mask, kept, L::load_a(first.cast())));
             }
-            line = rest;
-            walk.u = walk.u.wrapping_add(walk.du * count as i32);
-            walk.v = walk.v.wrapping_add(walk.dv * count as i32);
         }
     }
-}
 
-impl Sheet {
-    fn new(index: usize, face: &Face, pages: &mut Vec<Page>) -> Sheet {
-        let size = |length: f32| ((length * DENSITY * ONE as f32) as i32 - 1).max(0);
-        let size = (size(face.width), size(face.height));
-        let levels = core::array::from_fn(|level| {
-            let first = pages.len() as u32;
-            let count = |size: i32| (size >> level >> 16) as usize + 1; // 画素の数
-            let (width, height) = (count(size.0), count(size.1));
-            for row in 0..height.div_ceil(PAGE) {
-                for column in 0..width.div_ceil(PAGE) {
-                    let place = Place { level, column, row, width: (width - column * PAGE).min(PAGE), height: (height - row * PAGE).min(PAGE) };
-                    pages.push(Page { face: index as u16, place, used: AtomicU32::new(0), image: Level::default() });
+    // x から end までを、ページの境目で区切りながら塗る。ページがまだなければ、粗い段で代わりをする
+    #[inline(always)]
+    unsafe fn stretch(&mut self, face: usize, level: u32, line: *mut u32, (mut x, end): (usize, usize), mut walk: Walk, keep: L::V) {
+        const SIZE: i32 = 1 << SHIFT;
+        let size = self.store.sheets[face].size;
+        loop {
+            // 計算の誤差で、面の端をわずかに越えることがある
+            (walk.u, walk.v) = (walk.u.clamp(0, size.0 >> level), walk.v.clamp(0, size.1 >> level));
+            let left = (end - x) as i32;
+            let spot = level << 28 | ((walk.v >> SHIFT) as u32) << 14 | (walk.u >> SHIFT) as u32;
+            // 今のページの中にいる画素の数
+            let steps = |at: i32, step: i32| {
+                if (at ^ at.wrapping_add(step.wrapping_mul(left - 1))) as u32 >> SHIFT == 0 {
+                    return left;
                 }
+                let inside = at & SIZE - 1;
+                ((if step > 0 { SIZE - 1 - inside } else { inside }) as u32 / step.unsigned_abs().max(1)) as i32 + 1
+            };
+            let count = left.min(steps(walk.u, walk.du)).min(steps(walk.v, walk.dv));
+            let slot = slot(spot, face);
+            if self.leaves[slot].spot != spot || self.leaves[slot].face & 0xFFFF != face as u32 {
+                self.leaves[slot] = self.leaf(spot, face);
             }
-            (first, width.div_ceil(PAGE) as u32)
-        });
-        Sheet { size, levels, missing: AtomicBool::new(false) }
+            let leaf = &self.leaves[slot];
+            let up = leaf.up;
+            if up > 0 {
+                self.store.lacked(leaf.lacking, count as usize);
+            }
+            let inside = Walk { u: (walk.u >> up) - leaf.corner.0, v: (walk.v >> up) - leaf.corner.1, du: walk.du >> up, dv: walk.dv >> up, ..walk };
+            let back = x % 4;
+            let round = if SMOOTH { 1 << (SUB - 8) } else { 1 << (SUB - 1) };
+            let pair = |u: i32, v: i32| L::all32((v >> (SUB - 7)) << 16 | (u >> (SUB - 7)) & 0xFFFF);
+            let before = |at: i32, step: i32| at.wrapping_sub(step.wrapping_mul(back as i32)).wrapping_add(round);
+            let start = pair(before(inside.u, inside.du), before(inside.v, inside.dv));
+            let code = walk.code.wrapping_sub(walk.more.wrapping_mul(back as u32));
+            unsafe {
+                let first = line.add(x - back);
+                let kept = L::load_a(first.cast());
+                self.sample(leaf, first, line.add(x + count as usize), start, pair(inside.du, inside.dv), pair(inside.du.wrapping_mul(4), inside.dv.wrapping_mul(4)), (code, walk.more, keep), walk.ahead);
+                let mask = L::load_a(KEEP[back].0.as_ptr().cast());
+                L::store_a(first.cast(), L::pick(mask, kept, L::load_a(first.cast())));
+            }
+            x += count as usize;
+            if x >= end {
+                return;
+            }
+            walk.u = walk.u.wrapping_add(walk.du.wrapping_mul(count));
+            walk.v = walk.v.wrapping_add(walk.dv.wrapping_mul(count));
+            walk.code = walk.code.wrapping_add(walk.more.wrapping_mul(count as u32));
+        }
     }
-}
 
-fn push(spans: &mut Vec<Span>, span: Span) {
-    if span.from >= span.to {
-        return;
+    // ページを探す
+    #[inline(never)]
+    fn leaf(&self, spot: u32, face: usize) -> Leaf<L> {
+        let (level, column, row) = (spot >> 28, (spot & 0x3FFF) as i32, (spot >> 14 & 0x3FFF) as i32);
+        let (page, up, lacking) = self.store.find(&self.store.sheets[face], level as usize, column as usize, row as usize);
+        let (width, height) = (page.width as i32 + 2, page.height as i32 + 2);
+        assert!(page.pixels().len() >= (width * height) as usize);
+        // ページの画素 0 は、余分の 1 画素。その分と、点の真ん中の半画素をずらす
+        const HALF: i32 = 1 << (SUB - 1);
+        let corner = (((column >> up) << SHIFT) - HALF, ((row >> up) << SHIFT) - HALF);
+        Leaf {
+            spot,
+            face: face as u32 | up << 16,
+            up,
+            lacking,
+            corner,
+            above: page.pixels().as_ptr(),
+            below: page.pixels()[width as usize..].as_ptr(),
+            wide: width,
+            start: L::all32((corner.1 >> (SUB - 7)) << 16 | (corner.0 >> (SUB - 7)) & 0xFFFF),
+            limit: L::all32((height - 2) << 16 | (width - 2)),
+            stride: L::all32(width << 16 | 1),
+        }
     }
-    match spans.last_mut() {
-        Some(last) if last.face == span.face && last.to == span.from => last.to = span.to,
-        _ => spans.push(span),
-    }
-}
 
-// 奥行き（1/z）を、区間から 1 行分書き出す
-pub(crate) fn deepen(line: &mut [u32], spans: &[Span], setups: &[Setup], y: usize) {
-    line.fill(0);
-    for span in spans {
-        let (at, step) = setups[span.face as usize].w.row(y);
-        let (mut w, step) = (((at + step * small(span.from as usize)) * (DEPTH * 256.0)) as i64, (step * (DEPTH * 256.0)) as i64);
-        for near in &mut line[span.from as usize..span.to as usize] {
-            *near = (w >> 8).max(0) as u32;
-            w += step;
+    // 1 ページの中を、to から end まで塗る。位置はページの中に収めるので、at がどんな値でも外は読まない。
+    // 上の 8 ビットには、奥行きの番号 code（1 画素ごとに more 増える）を入れる。ページの画素のうち、keep のビットは残す
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn sample(&self, leaf: &Leaf<L>, mut to: *mut u32, end: *mut u32, at: L::V, one: L::V, four: L::V, (code, more, keep): (u32, u32, L::V), ahead: u32) {
+        // 0, 1, 2, 3 画素先
+        let mut at = L::add16(at, L::add16(L::low32s(L::zero(), one), L::low64(L::zero(), L::add16(one, one))));
+        let more = L::all32(more as i32);
+        let mut code = L::add32(L::all32(code as i32), L::add32(L::low32s(L::zero(), more), L::low64(L::zero(), L::add32(more, more))));
+        let more = L::shl32::<2>(more);
+        let color = L::all32(COLOR);
+        let (above, below, limit, stride, order) = (leaf.above, leaf.below, leaf.limit, leaf.stride, self.order);
+        let ahead = above.wrapping_offset(((ahead as i32 >> 16) * leaf.wide + ahead as i16 as i32) as isize);
+        loop {
+            unsafe {
+                let colors = if SMOOTH { L::four(above, below, at, limit, stride, order, Some(ahead)) } else { L::near(above, at, limit, stride) };
+                L::store_a(to.cast(), L::or(L::and(colors, keep), L::without(code, color)));
+                to = to.add(4);
+            }
+            at = L::add16(at, four);
+            code = L::add32(code, more);
+            if to >= end {
+                return;
+            }
         }
     }
 }
 
-// 中心が v 以降にある最初の画素
-pub(crate) fn first(v: f32, limit: usize) -> usize {
-    (crate::math::ceil(v - 0.5).max(0.0) as usize).min(limit)
+// ページを覚えておく場所
+#[inline(always)]
+fn slot(spot: u32, face: usize) -> usize {
+    (spot ^ spot >> 11 ^ spot >> 28 ^ face as u32 * 37) as usize % LEAVES
 }
 
-fn clip(from: &[Vec3], to: &mut Vec<Vec3>, side: impl Fn(Vec3) -> f32) {
-    to.clear();
-    let Some(mut a) = from.last().copied() else { return };
-    let mut da = side(a);
-    for &b in from {
-        let db = side(b);
-        if (da >= 0.0) != (db >= 0.0) {
-            to.push(a + (b - a) * (da / (da - db)));
+// 空の絵の面を、目のまわりの、一辺 2m の立方体の面とみなした値
+fn domes(camera: &Camera, pitch: f32, width: f32, height: f32) -> [Setup; 5] {
+    const HALF: f32 = dome::SIDE as f32 / DENSITY / 2.0; // 絵の幅の半分（面の絵の上の m）
+    dome::FACES.map(|[out, right, down]| {
+        let along = |axis: Vec3| {
+            let (x, y) = (axis.dot(camera.right) * pitch, -axis.dot(camera.up) * pitch);
+            Linear { x, y, at: axis.dot(camera.forward) - (x * width + y * height) * 0.5 }
+        };
+        Setup { w: along(out), s: along((out + right) * HALF), t: along((out + down) * HALF) }
+    })
+}
+
+// 行 y を左から見て、空の絵の面が変わる所。(右端, 面の番号) の並び
+fn sides(camera: &Camera, pitch: f32, width: f32, height: f32, y: usize) -> [(usize, usize); 7] {
+    let step = camera.right * pitch;
+    let start = camera.forward + camera.up * ((height * 0.5 - y as f32 - 0.5) * pitch) - step * (width * 0.5 - 0.5);
+    // 面が変わるのは、向きの成分のうちの 2 つが、同じ大きさになる所
+    let mut ends = [width as usize; 7];
+    let gap = |v: Vec3| [v.x - v.z, v.x + v.z, v.y - v.x, v.y + v.x, v.y - v.z, v.y + v.z];
+    for (end, (at, by)) in ends.iter_mut().zip(gap(start).into_iter().zip(gap(step))) {
+        let x = -at / by;
+        if x > 0.0 && x < width {
+            *end = (x as usize + 1).min(width as usize);
         }
-        if db >= 0.0 {
-            to.push(b);
-        }
-        (a, da) = (b, db);
     }
+    ends.sort_unstable();
+    let mut from = 0;
+    ends.map(|end| {
+        let middle = start + step * ((from + end) as f32 * 0.5 - 0.5);
+        from = end;
+        (end, dome::place(middle).0)
+    })
 }
 
-// 何もない所は空。ray は、行の中の x から向きを求める
+// 何もない所は空。空の絵がないマップでは、滑らかな色だけを塗る。ray は、行の中の x から向きを求める
 fn background(line: &mut [u32], from: usize, to: usize, scene: &Scene, ray: impl Fn(usize) -> Vec3) {
     let mut x = from;
     while x < to {
         let end = (x / 8 * 8 + 8).min(to);
-        line[x..end].fill(pack(scene.sky.color(ray(x / 8 * 8 + 4).unit(), scene.sun)));
+        line[x..end].fill(pack(scene.sky.color(ray(x / 8 * 8 + 4).unit(), scene.sun)) | air::code(air::SKY));
         x = end;
     }
 }

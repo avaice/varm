@@ -6,7 +6,7 @@
 
 ## 作り方
 
-[harbor.json](harbor.json) と平面図は [harbor.py](harbor.py) が、`hb_` で始まる模様は [harbor.swift](../textures/harbor.swift) が書く。直すときはこの 2 つを直して作り直す。
+[harbor.json](harbor.json) と平面図は [harbor.py](harbor.py) が書く。`hb_` で始まる模様は、[harbor.swift](../textures/harbor.swift) が看板、字、小物を描き、[relief.py](../textures/relief.py) がれんが、コンテナ、町の建物の壁、海を、凹凸から描く。直すときはこれらを直して、下の順に作り直す。
 
 ```bash
 python3 crates/tools/maps/harbor.py
@@ -14,6 +14,10 @@ python3 crates/tools/maps/harbor.py
 
 ```bash
 swiftc -O crates/tools/textures/harbor.swift -o build/fps/harbor-textures && build/fps/harbor-textures crates/tools/textures
+```
+
+```bash
+python3 crates/tools/textures/relief.py
 ```
 
 ## 道

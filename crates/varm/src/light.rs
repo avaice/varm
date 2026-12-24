@@ -1,8 +1,11 @@
 // 明るさの 8 ビットへの詰め方。暗い所に多く割り当てるため、3 乗根で持つ
+use crate::lanes::Lanes;
 use crate::math::{Vec3, v3};
 
 pub const MAX: f32 = 4.0; // 8 ビットで表せる一番明るい値
 pub const LINEAR_BITS: u32 = 14; // 仕上げの計算は、この細かさの整数で行う
+
+pub const SPREAD: f32 = 0.012; // 日の光の来る向きの広がり（真ん中から端まで）。焼いた影も、人物の影も、ふちがこの分だけぼける
 
 // 凹凸に光を当てるための 3 方向（接線、従接線、法線の成分）。焼いた光はこの 3 方向ごとに持つ
 pub const BASIS: [Vec3; 3] = [
@@ -20,8 +23,21 @@ pub fn decode(value: u8) -> f32 {
     v * v * v * MAX
 }
 
+// 4 つまとめて 3 乗根の times 倍。ビットの並びから見当をつけ、ニュートン法を 1 回（誤差は 0.2% まで）
+#[inline(always)]
+pub(crate) fn cbrt<L: Lanes>(v: L::V, times: f32) -> L::V {
+    // ビットの並びを 3 で割る。上の 16 ビットだけで足りる
+    let guess = L::add32(L::high16(v, L::all32(0x5555_0000)), L::all32(709_921_077 + (1 << 15)));
+    L::addf(L::mulf(guess, L::allf(times * 2.0 / 3.0)), L::mulf(L::mulf(v, L::allf(times / 3.0)), L::over(L::mulf(guess, guess))))
+}
+
 pub fn pack(color: Vec3) -> u32 {
     (encode(color.x) as u32) << 16 | (encode(color.y) as u32) << 8 | encode(color.z) as u32
+}
+
+pub fn unpack(color: u32) -> Vec3 {
+    let part = |shift: u32| decode((color >> shift) as u8);
+    v3(part(16), part(8), part(0))
 }
 
 // 空の色
@@ -59,19 +75,4 @@ fn unit(place: u32) -> f32 {
 pub fn expand(color: u32) -> [f32; 3] {
     let unit = unit(color >> 27);
     [18, 9, 0].map(|shift| (color >> shift & 511) as f32 * unit)
-}
-
-// 明るさ（1/2^24 刻みの整数）から表を引くときの番号。上の 1 のビットの位置と、その下の 8 ビットで決まる
-pub(crate) fn slot(v: i64) -> usize {
-    let v = v.clamp(1 << 4, 1 << 26) as u32;
-    let high = 31 - v.leading_zeros();
-    let low = if high >= 8 { v >> (high - 8) } else { v << (8 - high) } & 255;
-    (high << 8 | low) as usize
-}
-
-pub(crate) const SLOTS: usize = 27 << 8;
-
-// slot の番号に当たる明るさ（区切りの真ん中）
-pub(crate) fn slot_value(slot: usize) -> f32 {
-    ((256 + (slot & 255)) as f32 + 0.5) * libm::powf(2.0, (slot >> 8) as f32 - 32.0)
 }

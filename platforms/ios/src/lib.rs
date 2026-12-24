@@ -99,15 +99,15 @@ fn fast_cores() -> usize {
 }
 
 fn open(root: PathBuf, save: PathBuf, layer: *mut c_void, width: usize, height: usize, japanese: bool) -> Result<Ios, String> {
-    let guns: Vec<Sprite> = GUNS.iter().map(|name| read(root.join(format!("{name}.bin")), Sprite::read)).collect::<Result<_, _>>()?;
-    let art = Art::new(guns.try_into().ok().unwrap(), read(root.join("scratch.bin"), Sprite::read)?, read(root.join("models.bin"), Models::read)?);
+    let guns: Vec<Sprite> = GUNS.iter().map(|name| read(root.join(format!("{name}-fine.bin")), Sprite::read)).collect::<Result<_, _>>()?;
+    let art = Art::new(guns.try_into().ok().unwrap(), read(root.join("scratch-fine.bin"), Sprite::read)?, read(root.join("models.bin"), Models::read)?);
     let font = read(root.join("font.ttf"), |data| Font::read(data.to_vec()))?;
     let mut maps: Vec<String> = std::fs::read_dir(root.join("maps")).map_err(|e| e.to_string())?
         .filter_map(|entry| Some(entry.ok()?.file_name().to_str()?.strip_suffix(".bin")?.to_string())).collect();
     maps.sort();
     let (width, height) = (width / 4 * 4, height / 4 * 4);
     let lang = if japanese { Lang::Ja } else { Lang::En };
-    let mut app = App::new(maps, art, font, lang, MEMORY, View { width, height, scale: 1 });
+    let mut app = App::new(maps, art, font, lang, MEMORY, View::fit(width, height));
     app.touch = true;
     for (map, file, first, bar) in SONGS {
         app.song(map, read(root.join(file), song)?, first, bar);
@@ -244,7 +244,7 @@ pub extern "C" fn varm_frame(ios: &mut Ios, touch: &Touch, width: u32, height: u
     };
     let app = &mut ios.app;
     let (width, height) = ((width as usize).max(64) / 4 * 4, (height as usize).max(64) / 4 * 4);
-    app.resize(View { width, height, scale: 1 });
+    app.resize(View::fit(width, height));
     app.safe(left as usize, right as usize, (hole_right > 0.0).then_some([hole_left, hole_top, hole_right, hole_bottom]));
     ios.screen.resize(width * height, 0);
 
