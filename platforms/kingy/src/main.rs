@@ -18,7 +18,7 @@ use varm::math::{Vec3, v3};
 use varm::model::Models;
 use varm::player::Input;
 use varm::scene::Scene;
-use varm::screen::Font;
+use varm::screen::{Font, Screen, Side};
 use varm::sprite::Sprite;
 use varm::weapon::WEAPONS;
 use varm::work::Alone;
@@ -447,11 +447,12 @@ fn main() {
             if meter.frames > 0.0 {
                 let [step, draw, post, out] = meter.spent;
                 let text = format!("{:.1} fps  step {step:.1}  draw {draw:.1}  post {post:.1}  out {out:.1} ms  {:.2} GHz", meter.frames, meter.clock / 1e9);
-                let logical = |at: usize| (at * 100 / surface.scale) as u64;
-                let wide = kingy::ui::text_width(text.as_bytes(), kingy::ui::FontSize::Small);
-                let (left, top) = (logical(x + width).saturating_sub(wide + 8), logical(y + height).saturating_sub(20));
-                kingy::rect(left.saturating_sub(4), top.saturating_sub(2), wide + 8, 20, 0);
-                kingy::print_small(text.as_bytes(), left, top, 15);
+                let unit = surface.scale as f32 / 100.0;
+                let mut screen = Screen::new(&mut surface.pixels()[y * stride + x..], width, height, stride, &app.font);
+                let (right, top) = (width as f32 - 4.0 * unit, height as f32 - 18.0 * unit);
+                let wide = app.font.width(&text, 12.0 * unit) + 8.0 * unit;
+                screen.fill(width as f32 - wide, top - 2.0 * unit, wide, 20.0 * unit, 0, 1.0);
+                screen.text(&text, (right, top), 12.0 * unit, 0xffffff, 1.0, Side::Right);
             }
             surface.present(x, y, width, height); // 大きさが変わっていたら、次の周で借り直す
             let shown = kingy::ticks();

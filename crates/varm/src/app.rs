@@ -285,7 +285,7 @@ pub struct App {
     pub note: Option<String>, // 読み込みの途中や失敗の知らせ
     radio_lang: Lang,
     art: Rc<Art>,
-    font: Font,
+    pub font: Font,
     emblems: Emblems, // ランクの印
     kills: Kills, // 倒した印
     logo: Logo,
